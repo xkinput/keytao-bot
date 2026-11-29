@@ -807,6 +807,21 @@ class SingleReviewTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(result["needsManualReview"])
         self.assertEqual(result["reviewDisposition"], "SEAL")
 
+    async def test_unlisted_single_code_still_requires_matching_confirmed_sound_and_missing_shape(self):
+        from keytao_bot.utils.explicit_code import select_explicit_candidate_inventory
+
+        missing_shape = await self.prepare()
+        known_shape = await self.prepare(single_encoding(shape="io"))
+        for review, code in (
+            (missing_shape, "abuvio"),
+            ({**missing_shape, "encodeServiceConfirmed": False}, "qxuvio"),
+            (known_shape, "qxuvio"),
+        ):
+            with self.subTest(code=code, chars=review["chars"]):
+                inventory, failure = select_explicit_candidate_inventory(review, code)
+                self.assertIsNone(inventory)
+                self.assertTrue(failure)
+
     async def test_occupancy_and_existing_are_single_table_only(self):
         result = await self.prepare(single_encoding(shape="io"), occupants={
             "qx": [{"word": "抢", "code": "qx", "type": "Single", "weight": 10}],

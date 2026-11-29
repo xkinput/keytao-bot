@@ -198,12 +198,24 @@ def readings_match(left: str, right: str) -> bool:
     return bool(left.strip() and right.strip() and normalized(left) == normalized(right))
 
 
+def _confirmed_single_without_shape(review) -> bool:
+    chars = review.get("chars")
+    return (
+        review.get("type") == "Single"
+        and review.get("encodeServiceConfirmed") is True
+        and isinstance(chars, list) and len(chars) == 1
+        and isinstance(chars[0], dict) and chars[0].get("char") == review["word"]
+        and "shapeCode" in chars[0] and chars[0]["shapeCode"] is None
+    )
+
+
 def select_explicit_candidate_inventory(review, code: str, pinyin: str = ""):
-    """Bind the requested candidate to one reviewed reading, ignoring other chains."""
+    """Bind the requested code to one reviewed reading."""
     matches = []
     failures = []
     valid_unlisted_code = False
-    for group in review.get("pronunciations") or []:
+    groups = review.get("pronunciations") or []
+    for group in groups:
         if not isinstance(group, dict):
             continue
         statuses = group.get("candidateStatuses")
@@ -241,7 +253,9 @@ def select_explicit_candidate_inventory(review, code: str, pinyin: str = ""):
             failures.append(validation.reason)
             continue
         if code not in codes:
-            # Scheme validity supplies diagnostics, never group membership.
+            # Leave the unlisted code out of the inventory so binding marks it for manual review.
+            if len(groups) == 1 and validation.manual_reason and _confirmed_single_without_shape(review):
+                return inventory, ""
             valid_unlisted_code = True
             continue
         matches.append((reading, inventory))

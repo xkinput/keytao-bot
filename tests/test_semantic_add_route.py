@@ -202,10 +202,12 @@ class SemanticAddRouteTests(unittest.IsolatedAsyncioTestCase):
         self.codes["笒"] = "cnuvio"
         self.readings["笒"] = "cén"
         self.review_changes.update(
-            type="Single", needsManualReview=True,
+            type="Single", recommendedCode="cn", reviewDisposition="SEAL",
+            needsManualReview=True, encodeServiceConfirmed=True,
+            chars=[{"char": "笒", "pinyin": "cén", "phoneticCode": "cn", "shapeCode": None}],
             pronunciations=[{
-                "pinyin": "cén", "recommendedCode": "cnuvio",
-                "candidateStatuses": [{"code": "cnuvio", "occupied": False, "words": []}],
+                "pinyin": "cén", "recommendedCode": "cn", "codes": ["cn"],
+                "candidateStatuses": [{"code": "cn", "occupied": False, "words": []}],
             }],
         )
         for message, routes in (
@@ -230,8 +232,13 @@ class SemanticAddRouteTests(unittest.IsolatedAsyncioTestCase):
                 self.assertIsNone(await self.answer("确认", self.other))
                 self.assertIs(self.store.get_record(self.author), record)
         self.assertEqual(self.client.create.await_count, 3)
-        self.assertIn("添加到草稿：笒 cnuvio", await self.answer("确认"))
+        response = await self.answer("确认")
+        self.assertIn("添加到草稿：笒 cnuvio", response)
+        self.assertIn("形码 uvio 未能核验，需管理员复核", response)
         self.assertEqual(self.added_pairs(), [("笒", "cnuvio")])
+        self.assertIs(self.writes[0][1]["needs_manual_review"], True)
+        self.assertIn("形码 uvio 未能核验", self.writes[0][1]["remark"])
+        self.assertEqual([args["code"] for name, args in self.calls if name == "keytao_lookup_by_code"], ["cnuvio"])
         self.assertIsNone(await self.answer("确认"))
         self.assertEqual(len(self.writes), 1)
 
