@@ -374,6 +374,43 @@ def resolve_model_add(request, message):
                    submit_after=request.submit_after and len(words) == len(codes) == 1)
 
 
+def model_add_literal_pair(message: str) -> Optional[Tuple[str, str]]:
+    """Find one quoted dictionary entry and one complete code for semantic routing."""
+    from ..harness.semantic_parser import _FRAME_QUOTE_RE
+    from ..utils.explicit_code import _HAN_WORD, _MAX_CODE_LENGTH
+
+    source = unicodedata.normalize("NFKC", trusted_mutation_source(_strip_command_message_prefixes(message)))
+    codes = re.findall(r"[a-z0-9_-]+", source.lower())
+    if len(codes) != 1 or not codes[0].isalpha() or len(codes[0]) > _MAX_CODE_LENGTH:
+        return None
+    code = codes[0]
+    quoted = [
+        next(group for group in match.groups() if group is not None).strip()
+        for match in _FRAME_QUOTE_RE.finditer(source)
+    ]
+    words = [value for value in quoted if value.lower() != code]
+    return (words[0], code) if len(words) == 1 and re.fullmatch(_HAN_WORD, words[0]) else None
+
+
+def enabled_semantic_routes(message: str, *, fast_op: str = "none") -> frozenset[str]:
+    configured = os.getenv("KEYTAO_SEMANTIC_ROUTE_OPS")
+    if (
+        configured is None and fast_op == "none" and os.getenv("KEYTAO_SEMANTIC_SHADOW") != "1"
+        and model_add_literal_pair(message) is not None
+    ):
+        return frozenset({"add"})
+    return SEMANTIC_ROUTE_OPS.intersection(token.strip() for token in (configured or "").split(","))
+
+
+def model_add_can_offer_confirmation(request, message: str) -> bool:
+    return bool(
+        request.frame == "direct" and request.refers_to_pending is False
+        and not (request.relation or request.code_selector or request.submit_after)
+        and len(request.operands) == len(request.codes) == 1
+        and model_add_literal_pair(message) == (request.operands[0], request.codes[0])
+    )
+
+
 def render_understood_pending_answer(request, state, prompt: str, message: str = "") -> str:
     """Round-trip a model answer through the existing ticket's closed parsers."""
     from ..harness.semantic_parser import _pending_values

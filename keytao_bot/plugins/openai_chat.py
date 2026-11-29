@@ -497,6 +497,7 @@ from .chat_routing import (
     _verified_bot_reply_matches_record,
     command_intent_memoizer,
 )
+from .pending_card_helpers import enabled_semantic_routes, model_add_can_offer_confirmation
 
 
 # ---------------------------------------------------------------------------
@@ -5658,10 +5659,7 @@ async def _stage_understand_operation_early(ctx: TurnContext) -> bool:
             ctx.bot, ctx.event, ctx.user_id, ctx.memory_context, response, ctx.QQMessageSegment,
         )
         return True
-    enabled = _chat_commands.SEMANTIC_ROUTE_OPS & {
-        token.strip() for token in os.getenv("KEYTAO_SEMANTIC_ROUTE_OPS", "").split(",")
-    }
-    if not enabled or not ctx.normalized_message_text.strip():
+    if not ctx.normalized_message_text.strip() or not enabled_semantic_routes(ctx.normalized_message_text):
         return False
     handled = await _stage_understand_operation(ctx)
     ctx.operation_understood_early = True
@@ -5718,11 +5716,9 @@ async def _stage_understand_operation(ctx: TurnContext) -> bool:
         ctx.operation_request = None
         logger.warning(f"[operation_request] failed: {exc}")
 
-    route_ops = _chat_commands.SEMANTIC_ROUTE_OPS & {
-        token.strip() for token in os.getenv("KEYTAO_SEMANTIC_ROUTE_OPS", "").split(",")
-    }
     fast_request = ctx.operation_request
     fast_op = fast_request.op if fast_request is not None else "none"
+    route_ops = enabled_semantic_routes(ctx.normalized_message_text, fast_op=fast_op)
     if (
         fast_request is not None and fast_request.op == "delete" and "delete" in route_ops
         and not ctx.reply_reference.is_reply
@@ -5860,14 +5856,24 @@ async def _stage_understand_operation(ctx: TurnContext) -> bool:
             ctx, understood_confirm=True,
         ):
             return True
+        add_requires_confirmation = False
         if validated.op == "add" and "add" in route_ops:
             if (not isinstance(pending_decision, dict)
                 or pending_decision.get("refers_to_pending") is not False
                 or not isinstance(pending_decision.get("submit_after"), bool)
                 or any(not value.startswith("frame_backstop:") for value in violations)):
                 return False
-            validated = _chat_commands.resolve_model_add(validated, message)
-            if validated is None or not _chat_commands.render_understood_command(validated):
+            resolved_add = _chat_commands.resolve_model_add(validated, message)
+            if resolved_add is None:
+                if (
+                    complete_fast_command or not high_confidence
+                    or not model_add_can_offer_confirmation(validated, message)
+                ):
+                    return False
+                add_requires_confirmation = True
+            else:
+                validated = resolved_add
+            if not _chat_commands.render_understood_command(validated):
                 return False
             ctx.operation_request = validated
         owned_ticket = bool(
@@ -6211,7 +6217,10 @@ async def _stage_understand_operation(ctx: TurnContext) -> bool:
                     ctx.bot, ctx.event, ctx.user_id, ctx.memory_context, ctx.response, ctx.QQMessageSegment,
                 )
                 return True
-            direct = high_confidence and _chat_commands.semantic_direct_exec_allowed(validated, violations)
+            direct = (
+                not add_requires_confirmation and high_confidence
+                and _chat_commands.semantic_direct_exec_allowed(validated, violations)
+            )
             named_words = validated.operands
             resolved, options, explanation = await _chat_commands.resolve_model_replace(
                 validated, ctx.platform, ctx.user_id,

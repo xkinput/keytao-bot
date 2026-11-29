@@ -198,6 +198,76 @@ class SemanticAddRouteTests(unittest.IsolatedAsyncioTestCase):
         self.set_model()
         await self.assert_fallback("把燃面加到rfmm")
 
+    async def test_model_understands_natural_add_with_a_literal_word_and_code(self):
+        self.codes["笒"] = "cnuvio"
+        self.readings["笒"] = "cén"
+        self.review_changes.update(
+            type="Single", needsManualReview=True,
+            pronunciations=[{
+                "pinyin": "cén", "recommendedCode": "cnuvio",
+                "candidateStatuses": [{"code": "cnuvio", "occupied": False, "words": []}],
+            }],
+        )
+        for message, routes in (
+            ("@喵喵 加字「笒」编码「cnuvio」", None),
+            ("麻烦用 cnuvio 把「笒」收录进草稿。", "add,direct_exec"),
+            ("词库里请收下“笒”，用 CNuvio 作编码。", None),
+        ):
+            with self.subTest(message=message):
+                if routes is None:
+                    os.environ.pop("KEYTAO_SEMANTIC_ROUTE_OPS", None)
+                else:
+                    os.environ["KEYTAO_SEMANTIC_ROUTE_OPS"] = routes
+                self.store.delete(self.author)
+                self.set_model(("笒",), ("cnuvio",))
+                handled, ctx = await self.stage(message)
+                self.assertTrue(handled, ctx.response)
+                self.assertEqual(ctx.operation_request.op, "add")
+                self.assertIn("确认", ctx.response)
+                self.assertEqual(self.calls, [])
+                record = self.store.get_record(self.author)
+                self.assertEqual(record.state.args["command_text"], "添加 笒 cnuvio")
+                self.assertIsNone(await self.answer("确认", self.other))
+                self.assertIs(self.store.get_record(self.author), record)
+        self.assertEqual(self.client.create.await_count, 3)
+        self.assertIn("添加到草稿：笒 cnuvio", await self.answer("确认"))
+        self.assertEqual(self.added_pairs(), [("笒", "cnuvio")])
+        self.assertIsNone(await self.answer("确认"))
+        self.assertEqual(len(self.writes), 1)
+
+    async def test_natural_add_only_offers_confirmation_for_grounded_direct_intent(self):
+        for message, fields in (
+            ("他说加字「笒」编码「cnuvio」", {}),
+            ("不要加字「笒」编码 cnuvio", {}),
+            ("可以加字「笒」编码 cnuvio 吗？", {}),
+            ("收录「笒字」，用 cnuvio", {}),
+            ("收录「笒」，用 cnuvio2", {}),
+            ("收录「笒」，用 cnuvio２", {}),
+            ("收录「笒」，用 cnuvio 或 cnuvia", {}),
+            ("收录「笒」和「琴」，用 cnuvio", {}),
+            ("收录「笒」，用 cnuvio", {"submit_after": True}),
+            ("收录「笒」，用 cnuvio", {"confidence": "low"}),
+        ):
+            with self.subTest(message=message, fields=fields):
+                self.set_model(("笒",), ("cnuvio",), **fields)
+                await self.assert_fallback(message)
+
+        os.environ["KEYTAO_SEMANTIC_ROUTE_OPS"] = ""
+        self.client.create.reset_mock()
+        await self.assert_fallback("加字「笒」编码「cnuvio」")
+        self.client.create.assert_not_awaited()
+
+        os.environ.pop("KEYTAO_SEMANTIC_ROUTE_OPS")
+        ctx = await self.assert_fallback("添加：「燃面」 rfmm")
+        self.assertEqual(ctx.operation_request.op, "add")
+        self.client.create.assert_not_awaited()
+
+        query = raw_operation(op="query", operands=["笒"], codes=["cnuvio"], frame="none")
+        self.client.create.return_value.choices[0].message.content = json.dumps(query)
+        ctx = await self.assert_fallback("加字「笒」编码「cnuvio」")
+        self.assertEqual(ctx.operation_request.op, "query")
+        self.client.create.assert_awaited_once()
+
     async def test_closed_leading_add_phrases_allow_spaced_and_glued_exact_pairs(self):
         for prefix in (
             "加词", "添加", "加", "加个词", "加一下", "帮我加词", "帮我添加",
