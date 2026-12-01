@@ -5557,6 +5557,10 @@ async def _stage_understand_operation_early(ctx: TurnContext) -> bool:
         remember_conversation(ctx.conv_key, ctx.memory_context, ctx.normalized_message_text, direct_reply)
         await _finish_ai_chat_response(ctx.bot, ctx.event, ctx.user_id, ctx.memory_context, direct_reply, ctx.QQMessageSegment)
         return True
+    named_shift_add = _authorization_grammar.parse_eviction_modified_add(ctx.normalized_message_text)
+    if named_shift_add is not None and named_shift_add.modifier == "顺延" and not named_shift_add.code:
+        ctx.operation_understood_early = True
+        return False
     record = conversation_state_store.get_record(ctx.conv_key) if ctx.conv_key is not None else None
     if (
         record is not None and not record.execution_id

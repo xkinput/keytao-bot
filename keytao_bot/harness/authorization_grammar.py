@@ -10,6 +10,7 @@ from keytao_bot.utils.pending_confirmation import (
     ADD_OPERATION_VERB_FORMS,
     ADD_OPERATION_VERB_PATTERN,
     POLICY_BLOCK_TEMPLATE_PREFIX,
+    parse_pending_assent_phrase,
     parse_pending_candidate_selection,
     render_remediation_reply,
 )
@@ -918,6 +919,13 @@ _EVICTION_ADD_BY_OCCUPANT_RE = re.compile(
     rf"(?P<modifier>{_EVICTION_MODIFIER_PATTERN})$",
     re.IGNORECASE,
 )
+_SHIFT_ADD_WORD = r"[\u3400-\u9fff]{1,16}"
+_SHIFT_ADD_OPERAND = rf'(?:「{_SHIFT_ADD_WORD}」|“{_SHIFT_ADD_WORD}”|"{_SHIFT_ADD_WORD}"|{_SHIFT_ADD_WORD})'
+_NAMED_SHIFT_ADD_RE = re.compile(
+    rf"(?:(?P<add_clause>{ADD_OPERATION_VERB_PATTERN}\s*(?P<word>{_SHIFT_ADD_OPERAND}))|"
+    rf"(?P<word_first>{_SHIFT_ADD_OPERAND})\s*(?:添加|加入|新增))\s*[，,；;]\s*"
+    rf"(?:顺延\s*(?P<occupant>{_SHIFT_ADD_OPERAND})|(?P<occupant_first>{_SHIFT_ADD_OPERAND})\s*顺延)"
+)
 _OCCUPY_SLOT_ADD_RE = re.compile(
     rf"^[「“](?P<word>[\u3400-\u9fff]{{1,16}})[」”]\s*占\s*"
     rf"(?P<code>{_POSITIONAL_REORDER_CODE_PATTERN})"
@@ -1547,6 +1555,23 @@ def parse_eviction_modified_add(message: str) -> Optional[EvictionModifiedAdd]:
             modifier=occupant_match.group("modifier").strip(),
         )
         return parsed if parsed.word != parsed.named_occupant else None
+
+    shift_match = _NAMED_SHIFT_ADD_RE.fullmatch(source)
+    if shift_match is not None:
+        word = (shift_match["word"] or shift_match["word_first"]).strip('「」“”"')
+        occupant = (shift_match["occupant"] or shift_match["occupant_first"]).strip('「」“”"')
+        add_clause = shift_match["add_clause"]
+        if (
+            word != occupant and not _QUESTION_RE.search(source)
+            and not _NEGATIVE_MODAL_RE.search(source)
+            and not _NEGATED_NON_POSITIONAL_MUTATION_RE.search(source)
+            and not _POSITIONAL_REPORTED_CONTEXT_RE.search(source)
+            and not (add_clause and parse_pending_assent_phrase(add_clause).matched)
+            and looks_like_lexical_review_target(word)
+            and looks_like_lexical_review_target(occupant)
+        ):
+            return EvictionModifiedAdd(word, "", occupant, "顺延")
+        return None
 
     positional = _positional_create_operands(source)
     if positional is not None:

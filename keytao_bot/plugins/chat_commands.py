@@ -1477,7 +1477,11 @@ async def _try_handle_shift_modified_add_command(
     ):
         note_rule_use("C:_try_handle_shift_modified_add_command:re.fullmatch:explicitly_named_occupant")
         explicitly_named_occupant = ""
-    command = explicit_shift_modified_add_item(message_text)
+    infer_code = bool(
+        parsed_command is not None and parsed_command.modifier == "顺延"
+        and not parsed_command.code and explicitly_named_occupant
+    )
+    command = {"word": parsed_command.word} if infer_code else explicit_shift_modified_add_item(message_text)
     if command is None:
         incomplete = unnamed_eviction_modified_add_item(message_text)
         if incomplete is None:
@@ -1523,19 +1527,40 @@ async def _try_handle_shift_modified_add_command(
         return None
     word = str(command.get("word") or "").strip()
     code = str(command.get("code") or "").strip().lower()
+    if infer_code:
+        active = draft_operation_coordinator.find_for_actor((platform, user_id))
+        if active is not None:
+            return _active_operation_message_for_request(active, platform, user_id)
+    reviewed_scopes = [] if infer_code else None
     refreshed = await _try_handle_simple_single_word_query(
-        f"加词 {word}",
+        word if infer_code else f"加词 {word}",
         platform,
         user_id,
         conv_key,
         space_key,
         owner_label,
+        _prepared_scopes=reviewed_scopes,
     )
     record = conversation_state_store.get_record(conv_key)
-    state = record.state if record is not None else None
+    state = record.state if not infer_code and record is not None else None
+    if reviewed_scopes:
+        try:
+            state = _pending_add_word_from_payload(json.loads(json.dumps(reviewed_scopes[0]["reviewedState"])))
+        except (TypeError, ValueError, KeyError):
+            return f"暂时无法核验「{word}」的候选编码，本次未写入。"
     if not isinstance(state, PendingAddWord) or not state.server_candidates:
         return refreshed
     candidates = dict(state.server_candidates)
+    if infer_code:
+        matches = [
+            candidate for candidate, occupied in candidates.items()
+            if occupied and tuple(state.server_occupied_words.get(candidate, ())) == (explicitly_named_occupant,)
+        ]
+        if not matches:
+            return f"无法在「{word}」的候选编码中锁定「{explicitly_named_occupant}」的唯一占位，本次未写入。"
+        if len(matches) > 1:
+            return f"「{explicitly_named_occupant}」有多个匹配编码（{'、'.join(matches)}）。请指定目标编码，本次未写入。"
+        code = matches[0]
     if code not in candidates:
         return (
             f"{code} 不是「{word}」本轮服务端审词记录中的候选编码；"
@@ -1618,6 +1643,7 @@ async def _try_handle_shift_modified_add_command(
             if explicitly_named_occupant
             else ()
         ),
+        expected_occupants_by_code={code: [named_occupant]} if infer_code else None,
     )
     if response.startswith(OPERATION_COMPLETE_PREFIX):
         conversation_state_store.complete_execution(record)
@@ -5761,7 +5787,7 @@ async def _execute_shift_to_code(
                             expected_occupants_by_code
                         ),
                     }
-                    if additional_shift_items and expected_occupants_by_code
+                    if expected_occupants_by_code
                     else {}
                 ),
                 **(

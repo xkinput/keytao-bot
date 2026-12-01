@@ -1782,6 +1782,74 @@ class B25SessionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.http.writes, [])
         self.assertIsNone(self.replay.store.get_record(self.replay.author))
 
+    async def test_named_add_and_shift_recovers_code_and_keeps_occupant(self):
+        self.configure_audit_move({
+            "火漆": (["hlqk", "hlqko", "hlqkoa"], "huo qi"),
+            "火器": (["hlqk", "hlqko", "hlqkoo"], "huo qi"),
+            "胡碴": (["hlws"], "hu cha"),
+        }, [("火气", "hlqk"), ("火器", "hlqko"), ("火力全开", "hlqkoa")])
+        for message in ('添加“火漆”，顺延“火器”', '“火漆”添加，“火器”顺延'):
+            with self.subTest(message=message):
+                self.replay.store.delete(self.replay.author)
+                self.http.rows.clear()
+                self.http.writes.clear()
+                await self.seed("胡碴")
+                await self.replay.turn({"message": message, "to_me": True}, raw_operation(op="other", operands=[], codes=[]))
+                reply = self.replay.last_response
+                if not self.http.writes:
+                    record = self.replay.store.get_record(self.replay.author)
+                    self.assertIsNotNone(record, reply)
+                    self.assertIsInstance(record.state, PendingToolConfirm, reply)
+                    self.assertEqual(record.state.function_name, "keytao_shift_phrase_code", reply)
+                    await self.replay.turn({"message": "确认", "to_me": True}, raw_operation())
+                self.assertCountEqual([(row["action"], row["word"], row["code"]) for row in self.http.rows],
+                                      [("Delete", "火器", "hlqko"), ("Create", "火漆", "hlqko"),
+                                       ("Create", "火器", "hlqkoo")], reply)
+                self.assertEqual(len(self.http.writes), 1, reply)
+                self.assertEqual(self.http.submissions, 0)
+
+    async def test_named_add_and_shift_with_ambiguous_code_leaves_no_add_card(self):
+        self.configure_audit_move({"火漆": (["hlqk", "hlqko", "hlqkoa"], "huo qi")},
+                                  [("火器", "hlqk"), ("火器", "hlqko")])
+        await self.replay.turn({"message": "添加火漆，火器顺延", "to_me": True}, raw_operation())
+        self.assertIn("hlqk、hlqko", self.replay.last_response)
+        self.assertEqual(self.http.writes, [])
+        self.assertIsNone(self.replay.store.get_record(self.replay.author))
+
+    async def test_named_add_and_shift_rechecks_occupant_before_preview(self):
+        self.configure_audit_move({"火漆": (["hlqk", "hlqko", "hlqkoa"], "huo qi")},
+                                  [("火器", "hlqko")])
+        with patch.object(harness._draft_tools, "_lookup_codes_raw", AsyncMock(return_value={
+            "success": True, "results": [{"code": "hlqko", "phrases": []}],
+        })):
+            await self.replay.turn({"message": "添加火漆，顺延火器", "to_me": True}, raw_operation())
+        self.assertIn("hlqko 的占用者已变化", self.replay.last_response)
+        self.assertEqual(self.http.writes, [])
+        self.assertIsNone(self.replay.store.get_record(self.replay.author))
+
+    async def test_named_add_and_shift_does_not_offer_add_only_at_end_of_chain(self):
+        self.configure_audit_move({
+            "火漆": (["hlqk", "hlqko", "hlqkoa"], "huo qi"),
+            "火力全开": (["hlqkoa"], "huo li quan kai"),
+        }, [("火力全开", "hlqkoa")])
+        await self.replay.turn({"message": "添加火漆，顺延火力全开", "to_me": True}, raw_operation())
+        self.assertIn("没有可用的后续编码", self.replay.last_response)
+        self.assertEqual(self.http.writes, [])
+        self.assertIsNone(self.replay.store.get_record(self.replay.author))
+
+    def test_named_add_and_shift_rejects_questions_and_reported_or_negated_commands(self):
+        for message in (
+            "他说添加“火漆”，顺延“火器”",
+            "不添加火漆，火器顺延",
+            "添加火漆，火器别顺延",
+            "添加火漆，火器甭顺延",
+            "添加火漆，顺延火器吗",
+            "加入并提交，顺延火器",
+            "“火漆”添加，“火器”顺延，再提交",
+        ):
+            with self.subTest(message=message):
+                self.assertIsNone(parse_eviction_modified_add(message))
+
     async def test_sentence_mode_replies_distinguish_two_schemes(self):
         for message in ("键道也是用上好用的整句了吗", "键道6的语句模式"):
             with self.subTest(message=message):

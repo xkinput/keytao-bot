@@ -6961,11 +6961,11 @@ async def keytao_shift_phrase_code(
             }
 
     expected_occupants = _expected_occupants_by_code
-    if multi_shift_items:
+    if multi_shift_items or expected_occupants is not None:
         if not isinstance(expected_occupants, dict) or set(
             str(code or "").strip().lower() for code in expected_occupants
         ) != set(target_codes):
-            return {"success": False, "message": "多目标顺延缺少占用者绑定"}
+            return {"success": False, "message": "顺延计划缺少完整的占位记录"}
         for requested_target_code in target_codes:
             expected = tuple(dict.fromkeys(
                 str(value or "").strip()
@@ -6982,9 +6982,10 @@ async def keytao_shift_phrase_code(
                     "success": False,
                     "message": (
                         f"编码 {requested_target_code} 的占用者已变化；"
-                        "多目标顺延计划未建立，本次未写入"
+                        "本次未生成顺延计划，未写入草稿。"
                     ),
                 }
+    if multi_shift_items:
         plan = _build_multi_code_shift_plan(
             target_items=target_specs,
             code_phrase_map=code_phrase_map,
@@ -7005,6 +7006,11 @@ async def keytao_shift_phrase_code(
         )
     if not plan.get("success"):
         return plan
+
+    if expected_occupants is not None and not multi_shift_items:
+        shifted_at_target = {row["word"] for row in plan["shifted"] if row["fromCode"] == target_code}
+        if not set(expected_occupants.get(target_code, ())) <= shifted_at_target:
+            return {"success": False, "message": f"{target_code} 的占位词没有可用的后续编码，本次未写入。"}
 
     plan_items = [
         dict(item)
