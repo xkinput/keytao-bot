@@ -1541,8 +1541,8 @@ async def _try_handle_shift_modified_add_command(
         owner_label,
         _prepared_scopes=reviewed_scopes,
     )
-    record = conversation_state_store.get_record(conv_key)
-    state = record.state if not infer_code and record is not None else None
+    record = None if infer_code else conversation_state_store.get_record(conv_key)
+    state = record.state if record is not None else None
     if reviewed_scopes:
         try:
             state = _pending_add_word_from_payload(json.loads(json.dumps(reviewed_scopes[0]["reviewedState"])))
@@ -1645,7 +1645,7 @@ async def _try_handle_shift_modified_add_command(
         ),
         expected_occupants_by_code={code: [named_occupant]} if infer_code else None,
     )
-    if response.startswith(OPERATION_COMPLETE_PREFIX):
+    if record is not None and response.startswith(OPERATION_COMPLETE_PREFIX):
         conversation_state_store.complete_execution(record)
     return response
 

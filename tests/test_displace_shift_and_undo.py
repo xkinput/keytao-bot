@@ -1788,13 +1788,19 @@ class B25SessionTests(unittest.IsolatedAsyncioTestCase):
             "火器": (["hlqk", "hlqko", "hlqkoo"], "huo qi"),
             "胡碴": (["hlws"], "hu cha"),
         }, [("火气", "hlqk"), ("火器", "hlqko"), ("火力全开", "hlqkoa")])
-        for message in ('添加“火漆”，顺延“火器”', '“火漆”添加，“火器”顺延'):
-            with self.subTest(message=message):
+        for message, has_prior_candidate in (
+            ('添加“火漆”，顺延“火器”', False),
+            ('“火漆”添加，“火器”顺延', True),
+        ):
+            with self.subTest(message=message, has_prior_candidate=has_prior_candidate):
                 self.replay.store.delete(self.replay.author)
                 self.http.rows.clear()
                 self.http.writes.clear()
-                await self.seed("胡碴")
-                await self.replay.turn({"message": message, "to_me": True}, raw_operation(op="other", operands=[], codes=[]))
+                if has_prior_candidate:
+                    await self.seed("胡碴")
+                    await self.replay.turn({"message": message, "to_me": True}, raw_operation(op="other", operands=[], codes=[]))
+                else:
+                    await self.turn(message, await self.greeting())
                 reply = self.replay.last_response
                 if not self.http.writes:
                     record = self.replay.store.get_record(self.replay.author)
@@ -1807,6 +1813,9 @@ class B25SessionTests(unittest.IsolatedAsyncioTestCase):
                                        ("Create", "火器", "hlqkoo")], reply)
                 self.assertEqual(len(self.http.writes), 1, reply)
                 self.assertEqual(self.http.submissions, 0)
+                self.assertIn("火漆", self.replay.last_response)
+                self.assertIn("hlqkoo", self.replay.last_response)
+                self.assertNotIn("失败", self.replay.last_response)
 
     async def test_named_add_and_shift_with_ambiguous_code_leaves_no_add_card(self):
         self.configure_audit_move({"火漆": (["hlqk", "hlqko", "hlqkoa"], "huo qi")},
