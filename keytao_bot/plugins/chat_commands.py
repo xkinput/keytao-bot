@@ -10029,12 +10029,15 @@ def parse_reviewed_displacement(
         rf'{verb}(?P<after_verb>\s*)(?P<occupant>{operand})',
         rf'(?P<word>{operand})\s+(?P<selector>[1-9][0-9]{{0,2}})\s*[,，]?\s*'
         rf'(?P<verb>顺延|{verb})\s*(?P<occupant>{operand})',
-        rf'(?:添加|加入)\s*(?P<word>{operand})\s*(?P<selector>[a-z]{{1,6}})\s*[,，]\s*'
+        rf'(?P<add_clause>(?:添加|加入)\s*(?P<word>{operand})\s*(?P<selector>[a-z]{{1,6}})?)\s*[,，]\s*'
         rf'{verb}\s*(?P<occupant>{operand})',
     )
     for pattern in patterns:
         match = re.fullmatch(pattern, source)
         if match is not None:
+            add_clause = match.groupdict().get("add_clause")
+            if add_clause and not match["selector"] and parse_pending_assent_phrase(add_clause).matched:
+                return None
             target = match["word"].strip('「」“”『』"')
             occupant = match["occupant"].strip('「」“”『』"')
             if (
@@ -10116,7 +10119,9 @@ async def try_handle_reviewed_displacement(
         codes = [code for code in codes if 0 <= index < len(candidates) and candidates[index][0] == code]
     elif selector:
         codes = [code for code in codes if code == selector]
-    if len(codes) != 1:
+    if len(codes) > 1:
+        return f"「{occupant}」占用了「{word}」的多个候选编码（{'、'.join(codes)}）。请指定要顶替的编码，本次未写入。"
+    if not codes:
         return "没找到要执行的操作，本次未写入。"
     code = codes[0]
     receipt_start = len(current_draft_delivery_claims.get() or [])

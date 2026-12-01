@@ -155,6 +155,16 @@ class GeneralCapTests(unittest.IsolatedAsyncioTestCase):
         finally:
             end_turn_metrics(token)
 
+    async def test_correct_written_form_question_only_exposes_research_tools(self):
+        search = {"type": "function", "function": {"name": "web_search"}}
+        lookup = {"type": "function", "function": {"name": "keytao_lookup_by_word"}}
+        _, bodies, dispatch, _ = await self.run_fake(
+            [fake_response(content="Fixture answer.")], schema=search, extra_schemas=(lookup,),
+            message="胡茬和胡碴，哪个是正确写法？",
+        )
+        self.assertEqual(bodies[0]["tools"], [search])
+        dispatch.assert_not_awaited()
+
     async def test_failure_uses_existing_deterministic_fallback(self):
         fallback = AsyncMock(return_value="Fixture fallback.")
         reply, bodies, dispatch, _ = await self.run_fake([

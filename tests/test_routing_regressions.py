@@ -2801,7 +2801,8 @@ class QueryPrecedenceTests(unittest.IsolatedAsyncioTestCase):
                     self.assertIn(word, reply)
 
     async def test_chat_matrix_has_natural_reply_and_no_exposed_tools(self):
-        for message in ("早", "晚安", "谢谢", "在吗", "辛苦了", "晚安，明早见", "今天的云像棉花糖", "哈哈哈"):
+        for message in ("早", "晚安", "谢谢", "在吗", "辛苦了", "晚安，明早见", "今天的云像棉花糖",
+                        "哈哈哈", "键道六打字贼爽"):
             with self.subTest(message=message):
                 self.calls.clear()
                 reply, model_calls = await self.delivered(message)

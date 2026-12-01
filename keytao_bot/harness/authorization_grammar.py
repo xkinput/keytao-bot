@@ -366,7 +366,7 @@ _MULTI_ADD_VERB_RE = re.compile(ADD_OPERATION_VERB_PATTERN)
 _MULTI_ADD_ADDRESS_CLAUSES = frozenset({"喵喵"})
 
 _ORTHOGRAPHY_QUESTION_RE = re.compile(
-    r"[哪那]一?[个种]\s*(?:(?:才)?(?:是|算)\s*(?:正字|规范(?:字形|用字|写法|字))|"
+    r"[哪那]一?[个种]\s*(?:(?:才)?(?:是|算)\s*(?:正字|规范(?:字形|用字|写法|字)|正确(?:的)?写法)|"
     r"写法\s*(?:才|更)?(?:正确|规范))[？?。.!！~～]*\s*$"
 )
 _HOWTO_INTERROGATIVE_RE = re.compile(

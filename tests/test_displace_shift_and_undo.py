@@ -1749,6 +1749,49 @@ class B25SessionTests(unittest.IsolatedAsyncioTestCase):
         await self.seed()
         await self.finish_replacement('添加“守时”edekoo，顶替“首诗”')
 
+    async def test_named_replacement_without_code_ignores_unrelated_candidate(self):
+        self.configure_audit_move({
+            "火漆": (["hlqk", "hlqko", "hlqkoa"], "huo qi"),
+            "胡碴": (["hlws"], "hu cha"),
+        }, [("火气", "hlqk"), ("火器", "hlqko"), ("火力全开", "hlqkoa")])
+        for message in ("添加火漆，顶替火器", "添加“火漆”，顶替“火器”"):
+            with self.subTest(message=message):
+                self.replay.store.delete(self.replay.author)
+                self.http.rows.clear()
+                self.http.writes.clear()
+                await self.seed("胡碴")
+                await self.replay.turn({"message": message, "to_me": True}, raw_operation())
+                reply = self.replay.last_response
+                if not self.http.writes:
+                    record = self.replay.store.get_record(self.replay.author)
+                    self.assertIsNotNone(record, reply)
+                    self.assertIsInstance(record.state, PendingToolConfirm, reply)
+                    await self.replay.turn({"message": "确认", "to_me": True}, raw_operation())
+                self.assertEqual([(row["action"], row["word"], row["code"]) for row in self.http.rows],
+                                 [("Delete", "火器", "hlqko"), ("Create", "火漆", "hlqko")], reply)
+                self.assertNotIn("胡碴", reply)
+                self.assertEqual(len(self.http.writes), 1)
+                self.assertEqual(self.http.submissions, 0)
+
+    async def test_named_replacement_without_code_asks_when_two_codes_match(self):
+        self.configure_audit_move({"火漆": (["hlqk", "hlqko"], "huo qi")},
+                                  [("火器", "hlqk"), ("火器", "hlqko")])
+        await self.replay.turn({"message": "添加火漆，顶替火器", "to_me": True}, raw_operation())
+        self.assertIn("hlqk、hlqko", self.replay.last_response)
+        self.assertIn("请指定要顶替的编码", self.replay.last_response)
+        self.assertEqual(self.http.writes, [])
+        self.assertIsNone(self.replay.store.get_record(self.replay.author))
+
+    async def test_sentence_mode_replies_distinguish_two_schemes(self):
+        for message in ("键道也是用上好用的整句了吗", "键道6的语句模式"):
+            with self.subTest(message=message):
+                await self.replay.turn({"message": message, "to_me": True}, raw_operation())
+                self.assertIn("顶功", self.replay.last_response)
+                self.assertIn("键道6语句流", self.replay.last_response)
+                self.assertIn("https://github.com/xkinput/keytao-app", self.replay.last_response)
+                self.assertEqual(self.http.requests, [])
+                self.assertIsNone(self.replay.store.get_record(self.replay.author))
+
     async def test_g3_replacement_verbs_and_optional_prefix(self):
         for verb in ("替代", "取代", "顶替", "替换", "换掉"):
             with self.subTest(verb=verb):

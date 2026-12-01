@@ -1616,6 +1616,20 @@ def _private_help_reply(message: str, space_type: str) -> Optional[str]:
     return None
 
 
+def _scheme_sentence_mode_reply(message: str) -> Optional[str]:
+    source = unicodedata.normalize("NFKC", _strip_command_message_prefixes(message)).strip().rstrip("?。.!！")
+    if re.fullmatch(
+        r"(?:星空)?键道(?:6|六)?\s*(?:(?:的\s*)?(?:语句模式|语句流|整句模式|整句输入)|"
+        r".{0,14}(?:整句(?:输入)?|语句流)(?:了)?(?:吗|么))",
+        source,
+    ):
+        return (
+            "「键道6」默认用顶功，逐个字词上屏。想打完整句再选词，可以在 KeyTao 的方案库切换到「键道6语句流」。\n"
+            "https://github.com/xkinput/keytao-app"
+        )
+    return None
+
+
 def _is_scheme_concept_question(message: str) -> bool:
     """Keep the documentation correction on scheme questions, not word facts."""
     source = unicodedata.normalize("NFKC", _strip_command_message_prefixes(message)).strip()
@@ -5532,8 +5546,11 @@ async def _stage_understand_operation_early(ctx: TurnContext) -> bool:
         ctx.normalized_message_text = source
         _current_turn_message.set(source)
         ctx.command_intent_cache, ctx.command_intent_for = command_intent_memoizer(ctx.message_text, source)
-    direct_reply = clarification or _ambiguous_draft_cancel_reply(ctx.normalized_message_text) or (
-        _chat_routing.explicit_add_sentence_rejection(ctx.normalized_message_text)
+    direct_reply = (
+        clarification
+        or _ambiguous_draft_cancel_reply(ctx.normalized_message_text)
+        or _chat_routing.explicit_add_sentence_rejection(ctx.normalized_message_text)
+        or _scheme_sentence_mode_reply(ctx.normalized_message_text)
     )
     if direct_reply:
         ctx.response = direct_reply
