@@ -10,6 +10,8 @@ from typing import Dict, List, Optional
 from nonebot.log import logger
 
 from keytao_bot.utils import http_client
+from keytao_bot.utils.dictionary_status import DICTIONARY_STATUS_TOPICS, keytao_dictionary_status
+from keytao_bot.utils.phrase_history import keytao_phrase_history
 from keytao_bot.utils.keytao_encoding import (
     build_alternate_pronunciation_codes as _build_alternate_pronunciation_codes,
     build_phrase_pronunciation_codes as _build_phrase_pronunciation_codes,
@@ -878,6 +880,44 @@ TOOLS = [
     {
         "type": "function",
         "function": {
+            "name": "keytao_phrase_history",
+            "description": (
+                "按词或精确编码实时查公开词条履历和当前词库。用户问某词何时收录、曾经怎么打、"
+                "某次增删改的审核或 Git 同步进度时必须查。search_by=word 查询词条原文，"
+                "search_by=code 查询完整编码。依据 summary 回答并附来源，缺少旧码或方案包版本时不推测。"
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "search_by": {"type": "string", "enum": ["word", "code"]},
+                    "query": {"type": "string", "minLength": 1, "maxLength": 50},
+                },
+                "required": ["search_by", "query"],
+                "additionalProperties": False,
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "keytao_dictionary_status",
+            "description": (
+                "实时查询键道词库公开动态，回答近期更新、方案包、Git 同步或待审数量时必须调用。"
+                "overview=概况，updates=近期同步记录及最新发布，sync=最近同步及关联批次，"
+                "pending=当前已提交待审的公开批次总数。按 summary 引用日期、状态和链接，"
+                "区分批次提案统计、同步完成与方案包发布。"
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {"topic": {"type": "string", "enum": list(DICTIONARY_STATUS_TOPICS)}},
+                "required": ["topic"],
+                "additionalProperties": False,
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
             "name": "keytao_word_commonness",
             "description": "只读查询1至12个词的本地语料频次、词典收录和常用度比较。BCC 现代频次优先取口语/多领域的最高每百万频次，jieba 作为回退或参考。古代汉语/近代汉语另列历史补充，仅双方现代四频道未收录且词典与 jieba 无明确方向时破平，按返回的判定及说明展示。并列保留，无数据逐词标明，不把缺失当零。不调用模型或网络，不修改词库或草稿。",
             "parameters": {
@@ -1000,6 +1040,8 @@ TOOLS = [
 
 # Tool registry for dynamic calling
 TOOL_FUNCTIONS = {
+    "keytao_dictionary_status": keytao_dictionary_status,
+    "keytao_phrase_history": keytao_phrase_history,
     "keytao_word_commonness": keytao_word_commonness,
     "keytao_lookup_by_codes_batch": keytao_lookup_by_codes_batch,
     "keytao_lookup_by_words_batch": keytao_lookup_by_words_batch,

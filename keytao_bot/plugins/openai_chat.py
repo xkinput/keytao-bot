@@ -63,6 +63,8 @@ from ..harness.tools import (
 )
 from ..utils.history_store import HistoryGenerationToken, get_history_store
 from ..utils.conversational_reply import enforce_conversational_reply
+from ..utils.dictionary_status import dictionary_status_reply
+from ..utils.phrase_history import phrase_history_reply
 from ..utils.draft_mutation_store import (
     get_default_draft_mutation_claim_store,
 )
@@ -1612,7 +1614,12 @@ async def _try_handle_encoding_rule_question(
 
 def _private_help_reply(message: str, space_type: str) -> Optional[str]:
     if space_type == "private" and message.strip() in {"/start", "/help"}:
-        return "我是喵喵，可以帮你查词、加词、改码、删词、提交键道词库草稿；绑定请在「我的资料」生成绑定码，使用 /bind 绑定码 完成绑定。"
+        return (
+            "我是喵喵，可以帮你查词、加词、改码、删词、提交键道词库草稿。"
+            "发送「词库动态」可查看词库更新、Git 同步和待审数量。"
+            "用「词条履历 吃席」可以查词的修改记录。"
+            "绑定请在「我的资料」生成绑定码，使用 /bind 绑定码 完成绑定。"
+        )
     return None
 
 
@@ -1699,6 +1706,12 @@ async def get_ai_response_core(
         if web_text_turn:
             from ..utils.commonness_query import commonness_query_reply
 
+            source = _strip_command_message_prefixes(message)
+            public_reply = await phrase_history_reply(
+                source, reference=lambda: _chat_commands._get_latest_assistant_message(history),
+            ) or await dictionary_status_reply(source)
+            if public_reply is not None:
+                return public_reply
             owner = memory_context.conversation_address if memory_context else ConversationAddress.private(platform, user_id)
             commonness_reply = await commonness_query_reply(message, platform, user_id, owner)
             if commonness_reply is not None:
@@ -5532,6 +5545,21 @@ async def _stage_understand_operation_early(ctx: TurnContext) -> bool:
     """Await enabled routing before command stages; retain the legacy shadow slot."""
     if ctx.operation_understood_early:
         return False
+    def phrase_reference() -> str:
+        if ctx.reply_reference.is_reply:
+            return ctx.reply_reference.text if ctx.reply_reference.is_to_bot else ""
+        return _chat_commands._get_latest_assistant_message(ctx.history if ctx.history is not None else get_history(ctx.conv_key))
+
+    public_reply = await phrase_history_reply(
+        ctx.normalized_message_text, reference=phrase_reference,
+    ) or await dictionary_status_reply(ctx.normalized_message_text)
+    if public_reply is not None:
+        ctx.response = public_reply
+        remember_conversation(ctx.conv_key, ctx.memory_context, ctx.normalized_message_text, public_reply)
+        await _finish_ai_chat_response(
+            ctx.bot, ctx.event, ctx.user_id, ctx.memory_context, public_reply, ctx.QQMessageSegment,
+        )
+        return True
     if _authorization_grammar.is_orthography_question(ctx.normalized_message_text):
         ctx.operation_understood_early = True
         ctx.released_pending_turn = ctx.semantic_pending_released = True

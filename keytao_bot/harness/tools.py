@@ -522,6 +522,8 @@ MODEL_TOOL_RESULT_LARGE_RAW_WHITELIST = frozenset({
 })
 MODEL_TOOL_RESULT_SMALL_RAW_WHITELIST = frozenset({
     "get_current_datetime",
+    "keytao_dictionary_status",
+    "keytao_phrase_history",
 })
 
 
