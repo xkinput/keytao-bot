@@ -13,6 +13,7 @@ import secrets
 import threading
 import time
 import unicodedata
+from urllib.parse import quote
 import httpx
 from collections import OrderedDict
 from typing import Dict, List, Optional, Tuple
@@ -2011,10 +2012,15 @@ def _bind_approved_item_ids(items: List[Dict], review: Dict) -> List[int]:
         item_id for item_id in (review.get("approvedItemIds") or [])
         if type(item_id) is int and item_id > 0
     }
+    verified_moves = set(review.get("verifiedMoveItemIds") or [])
     approved = [
         item for item in items
         if isinstance(item, dict) and type(item.get("id")) is int
-        and item["id"] in proof_ids and not review_flags.item_requires_manual_review(item)
+        and item["id"] in proof_ids
+        and (
+            not review_flags.item_requires_manual_review(item)
+            or (item["id"] in verified_moves and item.get("verifiedMoveReview") is True)
+        )
     ]
     create_codes: Dict[Tuple[str, str], set[str]] = {}
     for item in approved:
@@ -2165,7 +2171,7 @@ async def _audit_current_draft_for_auto_approval(
                 for item in items
                 if isinstance(item, dict)
             ]
-            approved_item_ids = _bind_approved_item_ids(snapshot_items, review)
+            approved_item_ids = _bind_approved_item_ids(items, review)
             snapshot_digest = hashlib.sha256(json.dumps(
                 {
                     "batchId": batch_id,
@@ -2204,6 +2210,31 @@ async def _audit_current_draft_for_auto_approval(
             reason = f"确定性来源审查超过 {audit_timeout:.0f} 秒"
             logger.warning(f"[auto_review] deterministic audit timed out: {reason}")
             deterministic_audit = await _fallback_draft_audit_with_encode(items, reason)
+        verified_ids = set(deterministic_audit.get("verifiedMoveItemIds") or [])
+        if locked_items and verified_ids and all(item.get("id") in verified_ids for item in locked_items):
+            locked_pairs = {(item.get("word"), item.get("type") or "Phrase") for item in locked_items}
+            missing_ids = [
+                item["id"] for item in items if item.get("id") in verified_ids
+                and (item.get("word"), item.get("type") or "Phrase") in locked_pairs
+                and item.get("verifiedMoveReview") is not True
+            ]
+            if missing_ids:
+                try:
+                    for offset in range(0, len(missing_ids), 12):
+                        response = await http_client.keytao_request(
+                            "POST", f"/api/bot/batches/{quote(batch_id, safe='')}/auto-review",
+                            json_body={"prIds": missing_ids[offset:offset + 12]}, timeout=180.0, retries=0,
+                        )
+                        payload = response.json() if response.status_code == 200 else None
+                        if not isinstance(payload, dict) or payload.get("success") is not True:
+                            break
+                except (KeytaoApiError, httpx.HTTPError, ValueError) as error:
+                    logger.warning(f"[auto_review] move re-review unavailable: {type(error).__name__}")
+                refreshed = await keytao_list_draft_items(platform, platform_id, batch_id=batch_id)
+                if refreshed.get("success") and refreshed.get("batchId") == batch_id and refreshed.get("contentVersion") == content_version:
+                    items = refreshed.get("items", [])
+            signed_ids = {item.get("id") for item in items if item.get("verifiedMoveReview") is True}
+            locked_items = [item for item in locked_items if item.get("id") not in signed_ids]
         if locked_items:
             deterministic_audit["manualReviewLocked"] = True
             deterministic_audit["autoApprove"] = False

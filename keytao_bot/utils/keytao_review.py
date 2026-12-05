@@ -7259,35 +7259,50 @@ def _normalized_pair_code(item_or_code: Any) -> str:
     return str(item_or_code or "").strip().lower()
 
 
-def _find_move_pairs(items: Sequence[Dict]) -> Dict[Tuple[str, str], Dict]:
-    """Map ``(word, old_code)`` -> the Create item that re-adds it at a new code.
+def _move_key(item: Dict) -> Tuple[str, str, str]:
+    return (
+        _normalized_pair_word(item),
+        _normalized_pair_code(item),
+        str(item.get("type") or "Phrase").strip() or "Phrase",
+    )
+
+
+def _find_move_pairs(items: Sequence[Dict]) -> Dict[Tuple[str, str, str], Dict]:
+    """Map ``(word, old_code, type)`` to the corresponding Create item.
 
     Keys are normalised through the two helpers above so every producer and
     every consumer agrees; previously the delete side kept the raw code while
     lookups used the lower-cased one, so an upper-case draft code never matched.
     """
-    creates_by_word: Dict[str, List[Dict]] = {}
+    creates_by_entry: Dict[Tuple[str, str], List[Dict]] = {}
+    deletes_by_entry: Dict[Tuple[str, str], List[Dict]] = {}
     for item in items:
-        if item.get("action") == "Create":
-            creates_by_word.setdefault(_normalized_pair_word(item), []).append(item)
-    pairs: Dict[Tuple[str, str], Dict] = {}
-    for item in items:
-        if item.get("action") != "Delete":
+        word, _, phrase_type = _move_key(item)
+        entry = (word, phrase_type)
+        if item.get("action") == "Create" and not (item.get("oldWord") or item.get("old_word")):
+            creates_by_entry.setdefault(entry, []).append(item)
+        if item.get("action") == "Delete":
+            deletes_by_entry.setdefault(entry, []).append(item)
+    pairs: Dict[Tuple[str, str, str], Dict] = {}
+    for entry, deleted in deletes_by_entry.items():
+        candidates = creates_by_entry.get(entry, [])
+        if len(deleted) != 1 or len(candidates) != 1:
             continue
-        word = _normalized_pair_word(item)
-        old_code = _normalized_pair_code(item)
-        for created in creates_by_word.get(word, []):
-            new_code = _normalized_pair_code(created)
-            if new_code and new_code != old_code:
-                pairs[(word, old_code)] = created
-                break
+        word, old_code, phrase_type = _move_key(deleted[0])
+        new_code = _normalized_pair_code(candidates[0])
+        if (
+            word and old_code != new_code
+            and re.fullmatch(r"[a-z]{1,12}", old_code)
+            and re.fullmatch(r"[a-z]{1,12}", new_code)
+        ):
+            pairs[(word, old_code, phrase_type)] = candidates[0]
     return pairs
 
 
 def _find_priority_comparisons(items: Sequence[Dict]) -> List[Dict[str, str]]:
     moves: List[Dict[str, str]] = []
     move_pairs = _find_move_pairs(items)
-    for (word, old_code), created in move_pairs.items():
+    for (word, old_code, _), created in move_pairs.items():
         new_code = _normalized_pair_code(created)
         if new_code:
             moves.append({"word": word, "oldCode": old_code, "newCode": new_code})
@@ -7388,6 +7403,7 @@ class _ItemOutcome:
         "issues",
         "sealed_issues",
         "lookup_transient",
+        "verified_move",
         "approved_items",
         "skipped_items",
         "common_known_items",
@@ -7407,6 +7423,7 @@ class _ItemOutcome:
         # relitigate a decision that code already sealed.
         self.sealed_issues: List[str] = []
         self.lookup_transient = False
+        self.verified_move = False
         self.approved_items: List[str] = []
         self.skipped_items: List[str] = []
         self.common_known_items: List[Dict[str, Any]] = []
@@ -7707,7 +7724,7 @@ def _css_change_reason_allows_pass(comparison: Dict) -> bool:
 async def _audit_single_item(
     config: ReviewHttpConfig,
     item: Dict,
-    move_pairs: Dict[Tuple[str, str], Dict],
+    move_pairs: Dict[Tuple[str, str, str], Dict],
     review_tasks: Dict[Tuple[str, ...], Any],
     progress: Optional[_AuditProgress] = None,
 ) -> _ItemOutcome:
@@ -7723,15 +7740,26 @@ async def _audit_single_item(
         outcome.issues.append("存在词或编码为空的草稿条目")
         return outcome
 
+    conflict_info = item.get("conflictInfo")
+    if item.get("hasConflict") or (isinstance(conflict_info, dict) and conflict_info.get("hasConflict")):
+        issue = f"「{word}」@{code} 存在冲突，需要管理员审核"
+        outcome.issues.append(issue)
+        outcome.sealed_issues.append(issue)
+        return outcome
+
     if action == "Delete":
-        if (word, code) in move_pairs:
+        if _move_key(item) in move_pairs:
             outcome.approved_items.append(f"调码删除原位：{word}@{code}")
             return outcome
         outcome.issues.append(f"纯删除「{word}」@{code} 必须由管理员审核")
         return outcome
 
+    sources = [
+        old_code for (_, old_code, _), created in move_pairs.items() if created is item
+    ]
+    move_source = sources[0] if phrase_type == "Phrase" and len(sources) == 1 else ""
     preaudit_issue = manual_preaudit_issue_for_item(item)
-    if preaudit_issue:
+    if preaudit_issue and not move_source:
         outcome.issues.append(preaudit_issue)
         outcome.sealed_issues.append(preaudit_issue)
         return outcome
@@ -7932,6 +7960,34 @@ async def _audit_single_item(
             outcome.issues.append(issue)
             outcome.sealed_issues.append(issue)
             return outcome
+    if (
+        move_source
+        and not review.get("requiresManualPronunciationReview")
+        and not manual_review_reason(item)
+        and _has_exact_existing_phrase(review.get("existing"), word, move_source, phrase_type)
+        and any(
+            {move_source, code}.issubset(reading.get("codes") or [])
+            for reading in review.get("pronunciations") or []
+            if isinstance(reading, dict)
+        )
+    ):
+        if any(
+            _move_key(occupant) not in move_pairs
+            for status in _pronunciation_statuses_for_code(review, code)
+            if status.get("code") == code and len(code) < 6
+            for occupant in _same_type_chain_phrases(status, phrase_type)
+        ):
+            issue = f"「{word}」搬移目标 {code} 已被占用，需要管理员审核"
+            outcome.issues.append(issue)
+            outcome.sealed_issues.append(issue)
+            return outcome
+        outcome.verified_move = True
+        outcome.approved_items.append(f"调码移入新位：{word}@{code}")
+        return outcome
+    if preaudit_issue:
+        outcome.issues.append(preaudit_issue)
+        outcome.sealed_issues.append(preaudit_issue)
+        return outcome
     if not review.get("autoReviewable"):
         if phrase_type == "Single" and review.get("type") == "Single":
             reason = str(review.get("manualReviewReason") or review.get("autoReviewReason") or "单字字形收录需复核").strip()
@@ -8145,7 +8201,16 @@ async def audit_draft_items(config: ReviewHttpConfig, items: Sequence[Dict]) -> 
     sealed_item_ids: List[int] = []
     transient_lookup_item_ids: List[int] = []
     sealed_item_reasons: Dict[int, str] = {}
+    verified_move_item_ids: List[int] = []
+    outcomes_by_item = {id(item): outcome for item, outcome in zip(items, outcomes)}
     for item, outcome in zip(items, outcomes):
+        target = move_pairs.get(_move_key(item)) if item.get("action") == "Delete" else None
+        target_outcome = outcomes_by_item[id(target)] if target is not None else None
+        if target_outcome is not None and (target_outcome.issues or not target_outcome.approved_items):
+            issue = f"「{_normalized_pair_word(item)}」搬移目标未通过审核，原位删除需要管理员审核"
+            outcome.issues.append(issue)
+            outcome.sealed_issues.append(issue)
+            outcome.approved_items.clear()
         issues.extend(outcome.issues)
         sealed_issues.extend(outcome.sealed_issues)
         approved_items.extend(outcome.approved_items)
@@ -8160,6 +8225,8 @@ async def audit_draft_items(config: ReviewHttpConfig, items: Sequence[Dict]) -> 
             and outcome.approved_items and not (outcome.issues or outcome.sealed_issues or outcome.skipped_items)
         ):
             approved_item_ids.append(item_id)
+            if outcome.verified_move or (target_outcome is not None and target_outcome.verified_move):
+                verified_move_item_ids.append(item_id)
         skipped_items.extend(outcome.skipped_items)
         common_known_items.extend(outcome.common_known_items)
         semantic_context_items.extend(outcome.semantic_context_items)
@@ -8233,6 +8300,7 @@ async def audit_draft_items(config: ReviewHttpConfig, items: Sequence[Dict]) -> 
         "transientLookupItemIds": transient_lookup_item_ids,
         "approvedItems": approved_items,
         "approvedItemIds": approved_item_ids,
+        "verifiedMoveItemIds": verified_move_item_ids,
         "skippedItems": skipped_items,
         "commonKnownItems": common_known_items,
         "semanticContextAutoPassItems": semantic_context_items,

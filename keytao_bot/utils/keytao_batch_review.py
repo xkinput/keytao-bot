@@ -23,6 +23,8 @@ from .keytao_review import (
     LOOKUP_FAILURE_REASON,
     NO_PRONUNCIATION_CHAIN_TYPES,
     ReviewHttpConfig,
+    _find_move_pairs,
+    _move_key,
     _pronunciation_lookup_incomplete_reason,
     _query_commonness_reference,
     audit_draft_items,
@@ -287,24 +289,8 @@ def _message_content_to_text(content: Any) -> str:
     return str(content or "").strip()
 
 
-def _move_pairs(items: Sequence[ReviewItem]) -> set[Tuple[str, str]]:
-    creates_by_word: Dict[str, List[ReviewItem]] = {}
-    for item in items:
-        if item.get("action") == "Create":
-            creates_by_word.setdefault(_string(item.get("word")), []).append(item)
-
-    pairs: set[Tuple[str, str]] = set()
-    for item in items:
-        if item.get("action") != "Delete":
-            continue
-        word = _string(item.get("word"))
-        code = _string(item.get("code")).lower()
-        for created in creates_by_word.get(word, []):
-            new_code = _string(created.get("code")).lower()
-            if new_code and new_code != code:
-                pairs.add((word, code))
-                break
-    return pairs
+def _move_pairs(items: Sequence[ReviewItem]) -> set[Tuple[str, str, str]]:
+    return set(_find_move_pairs(items))
 
 
 def _collect_code_strings(value: Any, result: Optional[List[str]] = None) -> List[str]:
@@ -529,7 +515,7 @@ async def _fallback_audit_with_encode_inner(config: ReviewHttpConfig, items: Seq
             issues.append("存在词或编码为空的草稿条目")
             continue
         if action == "Delete":
-            if (word, code) in move_pairs:
+            if _move_key(item) in move_pairs:
                 approved_items.append(f"调码删除原位：{word}@{code}")
             else:
                 issues.append(f"纯删除「{word}」@{code} 必须由管理员审核")
@@ -615,7 +601,7 @@ def _fallback_audit_for_llm(items: Sequence[ReviewItem], reason: str) -> Dict[st
         if not word or not code:
             issues.append("存在词或编码为空的草稿条目")
             continue
-        if action == "Delete" and (word, code) not in move_pairs:
+        if action == "Delete" and _move_key(item) not in move_pairs:
             issues.append(f"纯删除「{word}」@{code} 必须由管理员审核")
             continue
         approved_items.append(f"{action}：{word}@{code} 交由 LLM 结合语言常识、编码链和本地冲突继续复审")
@@ -720,6 +706,7 @@ def _reviewed_word_entry(
 
 def _item_seal_reasons(items: Sequence[ReviewItem], audit: Dict[str, Any]) -> Dict[int, str]:
     sealed_ids = set(audit.get("sealedItemIds") or [])
+    verified_moves = set(audit.get("verifiedMoveItemIds") or [])
     reasons_by_id = audit.get("sealedItemReasons") or {}
     issues = audit.get("structuredManualReviewIssues") or []
     reasons = {}
@@ -727,7 +714,7 @@ def _item_seal_reasons(items: Sequence[ReviewItem], audit: Dict[str, Any]) -> Di
         item_id = int(item["id"])
         word, code = _string(item.get("word")), _string(item.get("code"))
         reason = _string(reasons_by_id.get(item_id) or reasons_by_id.get(str(item_id)))
-        if item_requires_manual_review(item):
+        if item_id not in verified_moves and item_requires_manual_review(item):
             reason = manual_review_reason(item) or reason or manual_preaudit_issue_for_item(item)
         if not reason and word and "sealedItemReasons" not in audit:
             # Older audits identify the item in the issue text.
@@ -929,7 +916,7 @@ def _fallback_review_from_llm_error(
 
         if audit_summary:
             reasons.append(f"确定性审查：{audit_summary}")
-        if action == "Delete" and (word, code) not in move_pairs:
+        if action == "Delete" and _move_key(pr) not in move_pairs:
             status = "manual_review"
             title = "纯删除需要管理员确认"
             suggestions.insert(0, "纯删除需要管理员确认，请核实该词确实应删除。")
@@ -1108,7 +1095,7 @@ def _normalize_llm_review(
                     *[line for line in evidence if not _contains_generic_encoding_guess([line])],
                 ]
 
-        pure_delete = pr.get("action") == "Delete" and (word, code) not in move_pairs
+        pure_delete = pr.get("action") == "Delete" and _move_key(pr) not in move_pairs
         if pure_delete:
             status = "manual_review"
             reasons.insert(0, "这是纯删除操作，需要管理员确认。")
@@ -1409,6 +1396,7 @@ def _compact_audit_for_items(audit: Dict[str, Any], items: Sequence[ReviewItem])
             "reviewVerdictSite",
             "structuredManualReviewIssues",
             "sealedItemIds",
+            "verifiedMoveItemIds",
             "lookupFailed",
         )
         if key in audit
@@ -1629,6 +1617,8 @@ async def _call_llm(
         "读音和含义明确、目标编码在 deterministicAudit 对应读音的候选链中时，标为 pass；"
         "此时 sources 填“语言常识”，evidence 写明依据。"
         "遇到编码不在该读音的候选链中、读音存疑、冲突或疑似错字等实质疑点时，标为 manual_review。"
+        "deterministicAudit.verifiedMoveItemIds 已核验同批原词原位及目标编码。"
+        "这些条目属于原词搬移，配对条目可能在其他分片；无需重复要求新词收录证据或仅凭旧预审标记拦截。"
         "只有读音、编码和常用度/语言常识证据一致时才建议通过；证据不足、歧义或纯删除要标为人工确认或复核。"
         "注意提交资格与自动通过资格不是一回事：只有编码/结构硬冲突、重复写入或确定无效的修改才应表述为阻止提交；"
         "manual_review/needs_attention 表示可以提交给管理员，但不能由本喵自动通过。建议中必须使用这一准确口径。"
@@ -1934,6 +1924,15 @@ async def review_keytao_batch_with_llm(
         items_only=items_only, suggested_orders=suggested_orders,
         target_pr_ids=target_ids,
     )
+    if not warnings:
+        verified_moves = set(audit.get("verifiedMoveItemIds") or [])
+        passed_moves = [
+            item["prId"] for item in ai_review["items"]
+            if item["status"] == "pass" and item["prId"] in verified_moves
+            and item.get("reviewRecord", {}).get("source") == "bot-llm"
+        ]
+        if passed_moves:
+            ai_review["verifiedMoveItemIds"] = passed_moves
     result = {
         "success": True,
         "aiReview": ai_review,

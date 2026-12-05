@@ -2,6 +2,7 @@
 
 from contextlib import closing
 import hashlib
+from importlib.util import module_from_spec, spec_from_file_location
 import json
 from pathlib import Path
 import sqlite3
@@ -219,6 +220,103 @@ class BatchReviewOutputTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual("attention", item["status"])
         self.assertEqual("词典收录 2", item["reviewRecord"]["commonness"]["authority"])
         self.assertEqual(["日常词", "冷词"], item["suggestedOrder"]["orderedWords"])
+
+    async def test_existing_phrase_move_revalidates_add_preaudit(self):
+        source = {"id": 5134, "action": "Delete", "word": "较妥", "code": "jctl"}
+        new_word = {"id": 5133, "action": "Create", "word": "交托", "code": "jctl"}
+        destination = {"id": 5135, "action": "Create", "word": "较妥", "code": "jctlv"}
+
+        async def prepare(config, word):
+            return {
+                "success": True,
+                "autoReviewable": word == "交托",
+                "existing": [source] if word == "较妥" else [],
+                "pronunciations": [{
+                    "codes": ["jctl", "jctlv"],
+                    "sources": [{"category": "dictionary"}] if word == "交托" else [],
+                }],
+            }
+
+        with (
+            patch.object(review, "prepare_reviewed_word", side_effect=prepare),
+            patch.object(review, "_review_code_chain_priority", return_value={}),
+            patch.object(batch_review, "_review_chunk_size", return_value=1),
+        ):
+            for marker in ({"needsManualReview": True}, {"remark": "自动审核：该词需管理员审核"}):
+                with self.subTest(marker=marker):
+                    items = [source, new_word, {**destination, **marker}]
+                    audit = await review.audit_draft_items(review.ReviewHttpConfig("offline", ""), items)
+                    self.assertTrue(audit["autoApprove"], audit["issues"])
+                    self.assertEqual([5134, 5135], audit["verifiedMoveItemIds"])
+                    result = await batch_review.review_keytao_batch_with_llm(
+                        {"pullRequests": items}, precomputed_audit=audit,
+                        items_only=True,
+                    )
+                    self.assertEqual(
+                        {5134: "pass", 5133: "pass", 5135: "pass"},
+                        {item["prId"]: item["status"] for item in result["aiReview"]["items"]},
+                    )
+                    self.assertEqual([5134, 5135], result["aiReview"]["verifiedMoveItemIds"])
+
+                    self.create_completion.side_effect = RuntimeError("offline")
+                    try:
+                        fallback = await batch_review.review_keytao_batch_with_llm(
+                            {"pullRequests": items}, precomputed_audit=audit, items_only=True,
+                        )
+                        self.assertNotIn("verifiedMoveItemIds", fallback["aiReview"])
+                    finally:
+                        self.create_completion.side_effect = self.fake_completion
+
+            for replacement in (
+                None,
+                {**destination, "code": "zzzz"},
+                {**destination, "code": "jctl!"},
+                {**destination, "type": "Single"},
+                {**destination, "action": "Change", "oldWord": "交托"},
+                {**destination, "word": "缺少证据", "needsManualReview": True},
+                {**destination, "hasConflict": True},
+            ):
+                with self.subTest(replacement=replacement):
+                    items = [source] if replacement is None else [source, replacement]
+                    audit = await review.audit_draft_items(review.ReviewHttpConfig("offline", ""), items)
+                    self.assertFalse(audit["autoApprove"])
+                    self.assertNotIn(5134, audit["approvedItemIds"])
+                    self.assertEqual([], audit["verifiedMoveItemIds"])
+                    result = await batch_review.review_keytao_batch_with_llm(
+                        {"pullRequests": items}, precomputed_audit=audit, items_only=True,
+                    )
+                    self.assertEqual("manual_review", result["aiReview"]["items"][0]["status"])
+
+    async def test_direct_submit_rechecks_server_move_proof(self):
+        tools_path = Path(__file__).resolve().parents[1] / "keytao_bot/skills/keytao-draft/tools.py"
+        spec = spec_from_file_location("move_submit_tools", tools_path)
+        tools = module_from_spec(spec)
+        spec.loader.exec_module(tools)
+        items = [
+            {"id": 5134, "action": "Delete", "word": "较妥", "code": "jctl"},
+            {"id": 5133, "action": "Create", "word": "交托", "code": "jctl"},
+            {"id": 5135, "action": "Create", "word": "较妥", "code": "jctlv", "needsManualReview": True},
+        ]
+        snapshot = {"success": True, "batchId": "batch", "contentVersion": 7, "items": items}
+        audit = {"success": True, "autoApprove": True, "verdict": "pass",
+                 "approvedItemIds": [5134, 5133, 5135], "verifiedMoveItemIds": [5134, 5135]}
+        for passed in (True, False):
+            with self.subTest(passed=passed):
+                refreshed = {**snapshot, "items": [
+                    {**item, "verifiedMoveReview": True} if passed and item["id"] in (5134, 5135) else item
+                    for item in items
+                ]}
+                with (
+                    patch.object(tools, "keytao_list_draft_items", AsyncMock(side_effect=[snapshot, refreshed])),
+                    patch.object(tools, "audit_draft_items", AsyncMock(side_effect=lambda *_: dict(audit))),
+                    patch.object(tools.http_client, "keytao_request", AsyncMock(return_value=SimpleNamespace(
+                        status_code=200, json=lambda: {"success": True},
+                    ))) as request,
+                ):
+                    result = await tools._audit_current_draft_for_auto_approval("qq", "123", "batch")
+                    self.assertIs(result["autoApprove"], passed)
+                    self.assertEqual(result["approvedItemIds"], [5133, 5134, 5135] if passed else [5133])
+                    self.assertEqual(request.await_args.kwargs["json_body"], {"prIds": [5134, 5135]})
 
     async def test_target_filter_keeps_the_full_audit_and_move_pair_context(self):
         items = [
