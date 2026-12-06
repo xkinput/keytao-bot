@@ -5366,6 +5366,13 @@ async def _perform_add_to_draft_and_submit(
     )
     if pending_items and isinstance(submit_result.data, dict):
         submit_result.data.setdefault("pendingItems", pending_items)
+    draft_result_data = dict(submit_result.data or create_data)
+    if submit_batch_id and not create_data.get("batchIdProvisional"):
+        draft_result_data["batchId"] = submit_batch_id
+        draft_result_data.pop("batchIdProvisional", None)
+        draft_result_data.pop("batchUrlStatus", None)
+        if create_data.get("batchUrl"):
+            draft_result_data["batchUrl"] = create_data["batchUrl"]
     if submit_result.pending_state is not None:
         return DraftActionResult(
             with_pending_reminder(_append_batch_url_if_missing((
@@ -5374,7 +5381,7 @@ async def _perform_add_to_draft_and_submit(
                 + submit_result.text
             ), create_data, submit_result.data or {})),
             pending_state=submit_result.pending_state,
-            data=submit_result.data or create_data,
+            data=draft_result_data,
         )
     if submit_result.success:
         vote_reply = submitted_vote_receipt(submit_result.data or {})
@@ -5416,7 +5423,7 @@ async def _perform_add_to_draft_and_submit(
             create_data,
             submit_result.data or {},
         )),
-        data=submit_result.data or create_data,
+        data=draft_result_data,
     )
 
 
@@ -8106,7 +8113,7 @@ def _submit_preview_matches_authorized_items(
     )
 
 
-async def _submit_preview_is_authors_own(submit_data: Dict) -> bool:
+async def _submit_preview_is_authors_own(submit_data: Dict, platform: str, user_id: str) -> bool:
     """Bind row authorship to the actor-owned, versioned server submit ticket."""
     from ..utils import http_client
 
@@ -8124,7 +8131,14 @@ async def _submit_preview_is_authors_own(submit_data: Dict) -> bool:
     try:
         # The submit endpoint checks creatorId against the authenticated actor;
         # its projected snapshot omits userId, so read it from the same batch.
-        data = await http_client.keytao_json("GET", f"/api/batches/{batch_id}", timeout=10.0)
+        path = f"/api/bot/batches/{batch_id}"
+        data = await http_client.keytao_json(
+            "GET", path,
+            params={"platform": platform, "platformId": user_id},
+            headers=http_client.get_bot_headers(platform, user_id, method="GET", path=path),
+            timeout=10.0,
+            retries=1 if platform == "web" else 4,  # Web delegation nonces are single-use.
+        )
         batch = data.get("batch")
         if (not isinstance(batch, dict) or batch.get("id") != batch_id
                 or type(batch.get("contentVersion")) is not int or batch["contentVersion"] != version
@@ -8355,7 +8369,7 @@ async def _perform_submit_current_draft(
             auto_confirm and not confirmed and expected and remaining
             and (authorized_content_version is None
                  or submit_data.get("contentVersion") == authorized_content_version)
-            and await _submit_preview_is_authors_own(submit_data)
+            and await _submit_preview_is_authors_own(submit_data, platform, user_id)
         )
         can_auto_confirm = (
             auto_confirm

@@ -1297,11 +1297,13 @@ class b18_rest_real_tools_DraftHTTP:
         if path.endswith("/latest-draft"):
             return OfflineResponse({**common, "exists": True, "pullRequestCount": len(self.rows), "isNew": False})
         if path.endswith("/latest-draft/items"):
-            return OfflineResponse({**common, "items": self.rows, "count": len(self.rows)})
-        if path.startswith("/api/pull-requests/"):
-            row = next(row for row in self.rows if row["id"] == int(path.rsplit("/", 1)[1]))
-            return OfflineResponse({"pullRequest": {**row, "batchId": self.batch_id,
-                "batch": {"id": self.batch_id, "status": "Submitted" if self.submissions else "Draft"}}})
+            items = [
+                {**row, "persistedWeight": row.get("weight"), "targetPhraseId": row.get("targetPhraseId"),
+                 "targetFingerprint": row.get("targetFingerprint"), "userId": 42}
+                for row in self.rows
+            ]
+            return OfflineResponse({**common, "batchStatus": "Draft", "creatorId": 42,
+                                    "items": items, "count": len(items)})
         if path.endswith("/preview"):
             changes = [{"phraseType": row["type"], "codes": [row["code"]],
                         "diffs": [{"type": "remove" if row["action"] == "Delete" else "add", "phrase": row}],
@@ -1460,8 +1462,9 @@ class OfflineQQBot:
 
 class b19_partial_reply_binding_DraftHTTP(b18_rest_real_tools_DraftHTTP):
     def _response(self, method, url, kwargs):
-        if method == "GET" and urlsplit(url).path == f"/api/batches/{self.batch_id}":
-            self.requests.append((method, urlsplit(url).path, {}))
+        path = urlsplit(url).path
+        if method == "GET" and path in {f"/api/batches/{self.batch_id}", f"/api/bot/batches/{self.batch_id}"}:
+            self.requests.append((method, path, kwargs.get("params") or {}))
             return OfflineResponse({"batch": {
                 "id": self.batch_id, "status": "Draft", "creatorId": 42,
                 "contentVersion": self.version,
@@ -3511,7 +3514,13 @@ class DraftServer:
             if name == "keytao_list_draft_items":
                 if self.submitted:
                     raise AssertionError("post-submit draft read")
-                return {**result, "items": copy.deepcopy(self.items), "count": len(self.items)}
+                items = [
+                    {**item, "persistedWeight": item.get("weight"),
+                     "targetPhraseId": item.get("_targetPhraseId"),
+                     "targetFingerprint": item.get("_targetFingerprint"), "userId": 7}
+                    for item in copy.deepcopy(self.items)
+                ]
+                return {**result, "batchStatus": "Draft", "creatorId": 7, "items": items, "count": len(items)}
             if name == "keytao_shift_phrase_code":
                 if self.remove_old_on_shift:
                     self.items = []
@@ -3556,10 +3565,6 @@ def CompletedUndoTests_setUp(self):
     self.capture_token = completed_draft_undo.current_operation_capture.set(None)
     self.key = harness.ConversationAddress.group("qq", "s56-group", "s56-undo")
     self.server = DraftServer()
-    async def raw_item(item_id):
-        return next(({**copy.deepcopy(item), "batchId": self.server.batch_id} for item in self.server.items if item["id"] == item_id), {})
-    self.raw_patch = patch.object(completed_draft_undo, "_fetch_raw_item", side_effect=raw_item)
-    self.raw_patch.start()
     async def restore_request(identity, batch_id, items, **ticket):
         self.server.restore_calls.append((items, ticket))
         result = {"success": True, "batchId": batch_id, "contentVersion": self.server.version}
@@ -3580,7 +3585,6 @@ def CompletedUndoTests_setUp(self):
 def CompletedUndoTests_tearDown(self):
     completed_draft_undo.current_operation_capture.reset(self.capture_token)
     self.store_patch.stop()
-    self.raw_patch.stop()
     self.restore_patch.stop()
     self.directory.cleanup()
 

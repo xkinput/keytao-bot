@@ -302,8 +302,8 @@ _BIND_HELP_TEXT = (
     "1. 登录：https://keytao.vercel.app\n"
     "2. 打开【我的资料】：https://keytao.vercel.app/profile\n"
     "3. 在【机器人账号绑定】生成并复制绑定码\n"
-    "4. 使用 /bind 命令和页面生成的实际绑定码完成绑定\n\n"
-    "群聊中请 @我 或回复我的消息。"
+    "4. 发送 /bind 和页面生成的实际绑定码完成绑定\n\n"
+    "建议私聊发送，群聊直接发送 /bind 绑定码也无需 @我。"
 )
 
 

@@ -2328,12 +2328,19 @@ class CompletedUndoTests(unittest.TestCase):
             self.assertEqual(completed_draft_undo._semantic_rows(self.server.items), completed_draft_undo._semantic_rows([s56_undo_row(1, "旧", "jq")]))
         asyncio.run(run())
 
-    def test_raw_metadata_mismatch_blocks_write_without_guessing_original_state(self):
+    def test_missing_persisted_weight_blocks_write_without_guessing_original_state(self):
         async def run():
             completed_draft_undo.start_operation_turn(self.key)
-            with patch.object(completed_draft_undo, "_fetch_raw_item", AsyncMock(return_value={**s56_undo_row(1, "旧", "jq"), "batchId": "other-batch"})):
-                name = "keytao_shift_phrase_code"
-                result = await completed_draft_undo.invoke_with_operation_journal(name, {"confirmed_plan_digest": "a" * 64}, self.server.get(name), self.server.get)
+            actual = self.server.get
+            async def incomplete(**args):
+                data = await actual("keytao_list_draft_items")(**args)
+                del data["items"][0]["persistedWeight"]
+                return data
+            name = "keytao_shift_phrase_code"
+            result = await completed_draft_undo.invoke_with_operation_journal(
+                name, {"confirmed_plan_digest": "a" * 64}, actual(name),
+                lambda tool: incomplete if tool == "keytao_list_draft_items" else actual(tool),
+            )
             self.assertFalse(result["success"])
             self.assertEqual(self.server.items, [s56_undo_row(1, "旧", "jq")])
             self.assertFalse(any(name == "keytao_shift_phrase_code" for name, _ in self.server.calls))
@@ -2386,7 +2393,7 @@ class CompletedUndoTests(unittest.TestCase):
                 delete.assert_not_called()
         asyncio.run(run())
 
-    def test_inflight_recall_uses_raw_batch_status_when_list_omits_status(self):
+    def test_inflight_recall_uses_authenticated_batch_status(self):
         async def run():
             await self.write(submitted=True)
             actual = self.server.get
@@ -2400,10 +2407,7 @@ class CompletedUndoTests(unittest.TestCase):
             completed_draft_undo.start_operation_turn(self.key)
             first = await completed_draft_undo.handle_completed_undo(self.key, "取消", SimpleNamespace(), lambda name: lost if name == "keytao_recall_batch" else actual(name))
             self.assertNotIn("✅", first)
-            async def raw(item_id):
-                item = next(item for item in self.server.items if item["id"] == item_id)
-                return {**item, "batchId": self.server.batch_id, "batch": {"id": self.server.batch_id, "status": "Draft"}}
-            with patch.object(completed_draft_undo, "_fetch_raw_item", side_effect=raw), patch.object(
+            with patch.object(
                 draft_tools, "_draft_mutation_claims", return_value=self.store,
             ), patch.object(draft_tools, "get_bot_token", return_value="fixture-token"), patch.object(
                 draft_tools, "keytao_list_draft_items", side_effect=actual("keytao_list_draft_items"),

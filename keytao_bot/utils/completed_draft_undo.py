@@ -4,7 +4,6 @@ The capability is a before/after server snapshot, never assistant prose.
 Dictionary moves are draft Create/Delete rows and revert in one CAS deletion.
 """
 
-import asyncio
 import hashlib
 import json
 import re
@@ -127,12 +126,6 @@ def _will_write(name: str, args: Dict) -> bool:
     return name == "keytao_update_draft_item_weight"
 
 
-async def _fetch_raw_item(item_id: int) -> Dict:
-    """The public PR detail endpoint preserves nullable persisted weight."""
-    data = await http_client.keytao_json("GET", f"/api/pull-requests/{item_id}", timeout=10.0)
-    return data.get("pullRequest") if isinstance(data.get("pullRequest"), dict) else {}
-
-
 @observe_tool_call
 async def _read_snapshot(listed: Callable, identity: Dict, batch_id: str = "", *, allow_absence: bool = False) -> Optional[Dict]:
     data = await listed(**identity, **({"batch_id": batch_id} if batch_id else {}))
@@ -142,40 +135,39 @@ async def _read_snapshot(listed: Callable, identity: Dict, batch_id: str = "", *
         and not isinstance(data.get("contentVersion"), bool) and data.get("items") == []
     )
     snapshot = _snapshot(data, "" if absence else batch_id)
-    if snapshot is None or not snapshot["items"]:
+    if snapshot is None:
         return snapshot
-    semaphore = asyncio.Semaphore(4)
-    batch_statuses = set()
-
-    async def raw_row(row: Dict) -> Optional[Dict]:
-        async with semaphore:
-            raw = await _fetch_raw_item(row["id"])
+    if not snapshot["batchId"]:
+        return None if snapshot["items"] else snapshot
+    batch_status = data.get("batchStatus")
+    rows_by_id = {int(item["id"]): item for item in data["items"]}
+    rows = []
+    for row in snapshot["items"]:
+        item = rows_by_id[row["id"]]
         if (
-            str(raw.get("batchId") or "") != snapshot["batchId"]
-            or raw.get("id") != row["id"]
-            or any(raw.get(field) != row.get(field) for field in ("word", "code", "type", "action", "oldWord", "remark"))
-            or "weight" not in raw
+            batch_status not in ("Draft", "Rejected")
+            or "persistedWeight" not in item
+            or (item["persistedWeight"] is not None and type(item["persistedWeight"]) is not int)
+            or "targetPhraseId" not in item
+            or "targetFingerprint" not in item
         ):
             return None
-        raw_batch = raw.get("batch") or {}
-        if raw_batch.get("id") == snapshot["batchId"] and raw_batch.get("status"):
-            batch_statuses.add(raw_batch["status"])
-        # The list supplies the effective manual-review seal; raw detail
-        # supplies nullable persisted weight, which must never become zero.
-        return {**row, "weight": raw["weight"],
-                "_targetPhraseId": raw.get("targetPhraseId"),
-                "_targetFingerprint": raw.get("targetFingerprint")}
-
-    try:
-        rows = await asyncio.gather(*(raw_row(row) for row in snapshot["items"]))
-    except Exception:
-        return None
-    if any(row is None for row in rows):
-        return None
-    verify = _snapshot(await listed(**identity, batch_id=snapshot["batchId"]), snapshot["batchId"])
-    if verify is None or verify["contentVersion"] != snapshot["contentVersion"] or {row["id"] for row in verify["items"]} != {row["id"] for row in rows}:
-        return None
-    return {**snapshot, "items": rows, "batchStatus": next(iter(batch_statuses)) if len(batch_statuses) == 1 else ""}
+        rows.append({
+            **row,
+            "weight": item["persistedWeight"],
+            "_targetPhraseId": item["targetPhraseId"],
+            "_targetFingerprint": item["targetFingerprint"],
+        })
+    if rows:
+        checked = await listed(**identity, batch_id=snapshot["batchId"])
+        verify = _snapshot(checked, snapshot["batchId"])
+        if (
+            verify is None or verify["contentVersion"] != snapshot["contentVersion"]
+            or checked.get("batchStatus") != batch_status
+            or [row["id"] for row in verify["items"]] != [row["id"] for row in rows]
+        ):
+            return None
+    return {**snapshot, "items": rows, "batchStatus": batch_status}
 
 
 def _requested_receipt_items(name: str, args: Dict, result: Dict) -> list:

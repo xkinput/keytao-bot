@@ -13,7 +13,7 @@ services:
       - NAPCAT_QUICK_PASSWORD=${NAPCAT_QUICK_PASSWORD:-}
       - NAPCAT_QUICK_PASSWORD_MD5=${NAPCAT_QUICK_PASSWORD_MD5:-}
     ports:
-      - "6099:6099"   # WebUI: http://localhost:6099/webui
+      - "127.0.0.1:6099:6099"   # WebUI: http://localhost:6099/webui (proxied via nginx)
     volumes:
       - ./napcat/config:/app/napcat/config
       - ./napcat/qq:/app/.config/QQ
@@ -26,7 +26,7 @@ services:
     restart: always
     env_file: .env
     ports:
-      - "8080:8080"   # HTTP API for Live2D web frontend
+      - "127.0.0.1:8080:8080"   # HTTP API for Live2D web frontend (proxied via nginx)
     volumes:
       - .:/app
       # The bot may read NapCat image cache entries, but must never mutate them.

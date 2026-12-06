@@ -1679,6 +1679,11 @@ def _canonicalize_authoritative_result_links(
     urls_to_remove = sorted(current_urls | stale_urls, key=len, reverse=True)
     output: List[str] = []
     for line in text.splitlines():
+        if batch_url and re.fullmatch(
+            rf"\s*(?:[-*+]\s+)?(?:草稿(?:/批次)?|批次)地址\s*[:：]\s*{re.escape(PROVISIONAL_DRAFT_LINK_COPY)}\s*",
+            line,
+        ):
+            continue
         cleaned = line
         cleaned = re.sub(
             r"https?://[^\s)\]]+",

@@ -6,7 +6,6 @@ import asyncio
 import copy
 import difflib
 import hashlib
-import hmac
 import json
 import re
 import secrets
@@ -1218,16 +1217,6 @@ def get_bot_token() -> Optional[str]:
     return http_client.get_bot_token()
 
 
-def get_bot_identity_secret() -> Optional[str]:
-    """Get the dedicated cross-service identity HMAC secret."""
-    try:
-        from nonebot import get_driver
-        config = get_driver().config
-        return getattr(config, "bot_identity_secret", None)
-    except Exception:
-        return None
-
-
 def _json_request_body(payload: Dict) -> bytes:
     return json.dumps(
         payload,
@@ -1262,29 +1251,7 @@ def get_bot_headers(
         if user_api_key:
             headers["X-API-Key"] = user_api_key
 
-    if platform == "web" and platform_id and method and path:
-        identity_secret = get_bot_identity_secret()
-        if not identity_secret:
-            raise RuntimeError("BOT_IDENTITY_SECRET is not configured")
-        timestamp = str(int(time.time()))
-        nonce = secrets.token_hex(16)
-        body_digest = hashlib.sha256(raw_body).hexdigest()
-        canonical = "\n".join((
-            method.upper(),
-            path,
-            platform,
-            platform_id,
-            timestamp,
-            nonce,
-            body_digest,
-        )).encode("utf-8")
-        headers["X-Bot-User-Ts"] = timestamp
-        headers["X-Bot-User-Nonce"] = nonce
-        headers["X-Bot-User-Sig"] = hmac.new(
-            identity_secret.encode("utf-8"),
-            canonical,
-            hashlib.sha256,
-        ).hexdigest()
+    headers.update(http_client.get_web_bot_delegation_headers(platform, platform_id, method, path, raw_body))
 
     return headers
 
@@ -3012,15 +2979,20 @@ async def keytao_get_batch_preview(
     if not safe_batch_id:
         logger.error(f"[keytao_get_batch_preview] refusing unsafe batch id: {batch_id!r}")
         return {"success": False, "message": "批次编号非法，无法获取预览"}
-    url = f"{KEYTAO_API_BASE}/api/batches/{safe_batch_id}/preview"
+    path = f"/api/bot/batches/{safe_batch_id}/preview"
+    url = f"{KEYTAO_API_BASE}{path}"
     logger.info(f"[keytao_get_batch_preview] batchId={batch_id}")
 
     try:
         async with httpx.AsyncClient(timeout=30.0) as client:
             response = await http_client.request_with_retries(
-                lambda: client.get(url),
+                lambda: client.get(
+                    url,
+                    headers=get_bot_headers(platform, platform_id, method="GET", path=path),
+                    params={"platform": platform, "platformId": platform_id},
+                ),
                 method="GET",
-                url=f"/api/batches/{safe_batch_id}/preview",
+                url=path,
             )
 
         try:

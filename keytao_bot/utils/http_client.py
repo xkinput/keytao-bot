@@ -12,10 +12,14 @@ requires the dependency to be present (test harnesses stub it out).
 from __future__ import annotations
 
 import asyncio
+import hashlib
+import hmac
 import ipaddress
 import json
 import os
+import secrets
 import socket
+import time
 from typing import Any, Awaitable, Callable, Dict, Iterable, Optional
 
 from nonebot.log import logger
@@ -103,6 +107,9 @@ def get_bot_headers(
     platform: Optional[str] = None,
     platform_id: Optional[str] = None,
     content_type: bool = False,
+    method: str = "",
+    path: str = "",
+    raw_body: bytes = b"",
 ) -> Dict[str, str]:
     """Build request headers for keytao-next bot endpoints."""
     headers: Dict[str, str] = {}
@@ -116,6 +123,42 @@ def get_bot_headers(
         user_api_key = get_user_api_key(platform, platform_id)
         if user_api_key:
             headers["X-API-Key"] = user_api_key
+
+    headers.update(get_web_bot_delegation_headers(platform, platform_id, method, path, raw_body))
+    return headers
+
+
+def get_web_bot_delegation_headers(
+    platform: Optional[str],
+    platform_id: Optional[str],
+    method: str,
+    path: str,
+    raw_body: bytes,
+) -> Dict[str, str]:
+    headers: Dict[str, str] = {}
+    if platform == "web" and platform_id and method and path:
+        identity_secret = config_value("bot_identity_secret", "BOT_IDENTITY_SECRET", None)
+        if not identity_secret:
+            raise RuntimeError("BOT_IDENTITY_SECRET is not configured")
+        timestamp = str(int(time.time()))
+        nonce = secrets.token_hex(16)
+        body_digest = hashlib.sha256(raw_body).hexdigest()
+        canonical = "\n".join((
+            method.upper(),
+            path,
+            platform,
+            platform_id,
+            timestamp,
+            nonce,
+            body_digest,
+        )).encode("utf-8")
+        headers["X-Bot-User-Ts"] = timestamp
+        headers["X-Bot-User-Nonce"] = nonce
+        headers["X-Bot-User-Sig"] = hmac.new(
+            identity_secret.encode("utf-8"),
+            canonical,
+            hashlib.sha256,
+        ).hexdigest()
 
     return headers
 

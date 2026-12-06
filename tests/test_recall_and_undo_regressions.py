@@ -46,23 +46,8 @@ class RecallAndUndoRegressionTests(unittest.IsolatedAsyncioTestCase):
         self.chat_store_patch.start()
         self.capture_token = completed_draft_undo.current_operation_capture.set(None)
 
-        async def fetch_raw(item_id):
-            row = next(item for item in self.server.items if item["id"] == item_id)
-            return {
-                **row,
-                "batchId": self.server.batch_id,
-                "batch": {
-                    "id": self.server.batch_id,
-                    "status": "Submitted" if self.server.submitted else "Draft",
-                },
-            }
-
-        self.raw_patch = patch.object(completed_draft_undo, "_fetch_raw_item", side_effect=fetch_raw)
-        self.raw_patch.start()
-
     def tearDown(self):
         completed_draft_undo.current_operation_capture.reset(self.capture_token)
-        self.raw_patch.stop()
         self.chat_store_patch.stop()
         self.store_patch.stop()
         self.directory.cleanup()

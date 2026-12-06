@@ -27,6 +27,7 @@ logger.info(f"[account_bind] BOT_API_TOKEN loaded: {bool(http_client.get_bot_tok
 GROUP_TRIGGER_KEYWORDS = ("键道", "喵喵")
 
 _BIND_COMMAND_RE = re.compile(r"(?<!\S)/?bind(?!\S)", re.IGNORECASE)
+_EXPLICIT_SLASH_BIND_RE = re.compile(r"^/bind(?:\s|$)", re.IGNORECASE)
 _BIND_KEY_RE = re.compile(r"^[A-Za-z0-9]{6}$")
 _LEADING_BIND_PREFIX_RE = re.compile(
     r"^(?:@\S+|键道|喵喵)[\s:：，,]*",
@@ -63,13 +64,18 @@ def _is_bind_command_text(message_text: str) -> bool:
     return _extract_bind_key(message_text) is not None
 
 
+def _is_explicit_slash_bind(message_text: str) -> bool:
+    text = message_text.strip()
+    return bool(_EXPLICIT_SLASH_BIND_RE.match(text)) and _is_bind_command_text(text)
+
+
 
 # Custom rule for handling /bind only in appropriate contexts
 async def should_handle_bind(bot: Bot, event: Event) -> bool:
     """
     Rule to handle /bind command:
     - Private messages: always
-    - Group messages: only when bot is mentioned or replied to
+    - Group messages: explicit `/bind` works directly without @bot; other forms require mention, reply, or trigger keyword
     """
     try:
         from nonebot.adapters.telegram import Bot as TelegramBot
@@ -81,8 +87,13 @@ async def should_handle_bind(bot: Bot, event: Event) -> bool:
             # Telegram: always in private
             if isinstance(event, PrivateMessageEvent):
                 return True
-            # Telegram: in group, check for mention or reply
+            # Telegram: in group, explicit /bind works without @bot; otherwise check mention/reply/keyword
             elif isinstance(event, GroupMessageEvent):
+                message_text = event.get_plaintext().strip()
+                if _is_explicit_slash_bind(message_text):
+                    logger.info("[account_bind] Telegram group explicit /bind command, will handle without @bot")
+                    return True
+
                 # Check if message is a reply to bot
                 reply_to_message = getattr(event, 'reply_to_message', None)
                 if reply_to_message:
@@ -97,7 +108,6 @@ async def should_handle_bind(bot: Bot, event: Event) -> bool:
                 bot_info = await bot.get_me()
                 bot_username = bot_info.username
                 message_to_check = getattr(event, 'original_message', event.message)
-                message_text = event.get_plaintext().strip()
                 
                 for segment in message_to_check:
                     if segment.type == 'mention':
@@ -118,12 +128,16 @@ async def should_handle_bind(bot: Bot, event: Event) -> bool:
             if isinstance(event, QQPrivateMessageEvent):
                 return True
             if isinstance(event, QQGroupMessageEvent):
+                message_text = event.get_plaintext().strip()
+                if _is_explicit_slash_bind(message_text):
+                    logger.info("[account_bind] QQ group explicit /bind command, will handle without @bot")
+                    return True
+
                 from nonebot.rule import to_me
 
                 if await to_me()(bot, event, {}):
                     return True
 
-                message_text = event.get_plaintext().strip()
                 if any(keyword in message_text for keyword in GROUP_TRIGGER_KEYWORDS):
                     logger.info("[account_bind] QQ group message contains trigger keyword, will handle")
                     return True
