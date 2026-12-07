@@ -1051,9 +1051,17 @@ def _pending_assent_phrase_for_state(
     state: PendingState,
     message_text: str,
 ):
-    return parse_pending_assent_phrase(
-        message_text, allowed_operands=_pending_assent_state_operands(state),
-    )
+    operands = _pending_assent_state_operands(state)
+    words = operands[:1] if len(operands) == 2 else ()
+    if isinstance(state, PendingAddWord) and state.word:
+        words = (state.word,)
+    if words:
+        unwrapped = _whole_message_unquoted_source(message_text, words)
+        if unwrapped is not None:
+            suggestion = render_executable_suggestion(unwrapped, words=words)
+            if suggestion and message_text.strip() in (suggestion, suggestion.removeprefix("- ")):
+                message_text = unwrapped
+    return parse_pending_assent_phrase(message_text, allowed_operands=operands)
 
 
 def _pending_assent_rejection_response(

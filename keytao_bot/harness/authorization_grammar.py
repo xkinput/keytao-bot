@@ -319,7 +319,7 @@ _IMPERATIVE_COMMAND_WRAPPER_RE = re.compile(
     r"(?:\s*[:：]\s*|\s+)(?=\S)"
 )
 _WHOLE_MESSAGE_ADDRESS_PATTERN = (
-    r"(?:@[^\s@]{1,24}|键道|喵喵)[\s:：，,]*"
+    r"(?:@[^\s@,，:：「“『]{1,24}|键道|喵喵)[\s:：，,]*"
 )
 _WHOLE_MESSAGE_COSMETIC_LIST_PATTERN = (
     r"(?:(?:[-•*])|(?:1[.)、]))\s*"
@@ -366,7 +366,7 @@ _COMMAND_PREFIX_PATTERN = rf"(?:{'|'.join(sorted(
     reverse=True,
 ))})*"
 _COMMAND_PREFIX_RE = re.compile(rf"^{_COMMAND_PREFIX_PATTERN}")
-_DEFERRED_MUTATION_PREFIX_PATTERN = r"(?:(?:缓|暂停|推迟|延后|延缓|暂缓|等)(?:一下|一缓|缓)?|稍后)"
+_DEFERRED_MUTATION_PREFIX_PATTERN = r"(?:(?:缓|暂停|推迟|延后|延缓|暂缓|等)(?:一下|一缓|缓)?|(?:等|待)会儿?|稍后)"
 _BARE_ENTRY_ADD_CLAUSE_RE = re.compile(
     rf"^{_COMMAND_PREFIX_PATTERN}(?:{_DEFERRED_MUTATION_PREFIX_PATTERN})?"
     r"(?P<negation>不要|别|暂(?:时)?不|不)?(?:再)?"
@@ -2686,6 +2686,24 @@ def _is_negated_bare_entry_add_clause(clause: str) -> bool:
     return bool(match and match["negation"])
 
 
+def _has_blocking_negated_bare_add(clauses: List[str]) -> bool:
+    if not any(_is_negated_bare_entry_add_clause(clause) for clause in clauses):
+        return False
+    first = next(clause for clause in clauses if clause.strip())
+    compact = re.sub(r"\s+", "", first)
+    primary = _COMMAND_PREFIX_RE.sub("", compact, count=1)
+    positive_add = (
+        re.match(rf"^{_COMMAND_PREFIX_PATTERN}(?:{ADD_OPERATION_VERB_PATTERN}|只加)", compact)
+        or (primary.startswith(("把", "将")) and _CREATE_VERB_RE.search(primary))
+    )
+    # A trailing add exclusion only narrows an add-only request.
+    return not positive_add or any(
+        (_DELETE_VERB_RE.search(clause) or _CHANGE_VERB_RE.search(clause))
+        for clause in clauses
+        if not _is_negated_bare_entry_add_clause(clause)
+    )
+
+
 def _has_delete_add_question(message: str, action_text: str) -> bool:
     if not _DELETE_VERB_RE.search(action_text):
         return False
@@ -2766,9 +2784,8 @@ def _message_authorizes_mutation_core(message: str) -> bool:
     )
     has_negated_mutation_clause = any(
         _NEGATED_NON_POSITIONAL_MUTATION_RE.search(clause)
-        or _is_negated_bare_entry_add_clause(clause)
         for clause in authorization_clauses
-    )
+    ) or _has_blocking_negated_bare_add(authorization_clauses)
     stripped_command_text = (
         text
         if _MUTATION_INTENT_RE.match(text)
@@ -3739,9 +3756,8 @@ def message_requests_change(
     )
     has_negated_mutation_clause = any(
         _NEGATED_NON_POSITIONAL_MUTATION_RE.search(clause)
-        or _is_negated_bare_entry_add_clause(clause)
         for clause in authorization_clauses
-    )
+    ) or _has_blocking_negated_bare_add(authorization_clauses)
     if (
         _EXPLANATION_ONLY_RE.search(text)
         or _TEXT_TRANSFORM_RE.search(text)

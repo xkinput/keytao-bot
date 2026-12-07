@@ -45,6 +45,7 @@ class OperationRequestTests(unittest.TestCase):
         message = "先删词“改呀”，然后加词“盖亚”"
         self.assertEqual(grammar._mutation_authorization_view(message),
                          "先删词“改呀”；然后加词“盖亚”")
+        self.assertTrue(grammar.message_authorizes_mutation("@喵喵，" + message))
         context = ToolContext(
             current_message=message, trusted_codes_by_word={"改呀": frozenset({"ghys"}), "盖亚": frozenset({"ghys"})},
             trusted_phrase_types_by_key={("改呀", "ghys"): frozenset({"Phrase"})},
@@ -111,6 +112,15 @@ class OperationRequestTests(unittest.TestCase):
                 self.assertFalse(grammar.message_authorizes_mutation(message))
                 self.assertTrue(executor._validate_policy("keytao_batch_add_to_draft", arguments, context)["policyBlocked"])
 
+    def test_bare_add_exclusion_keeps_positive_add_authority(self):
+        self.assertTrue(grammar.message_authorizes_mutation("把 显眼包 加入草稿，别加 绝绝子"))
+        self.assertFalse(grammar.message_authorizes_mutation("别加“盖亚”"))
+        self.assertEqual(_backstop_frame("别加“盖亚”", "add"), "negated")
+        move = "先把改呀调到 ghysv，然后别加“盖亚”"
+        self.assertTrue(has_mixed_entry_operations(move))
+        self.assertFalse(grammar.message_authorizes_mutation(move))
+        self.assertEqual(_backstop_frame(move, "move"), "negated")
+
     def test_delayed_question_and_quoted_compound_cannot_authorize_or_bridge(self):
         for message in (
             "先删词“改呀”，然后暂停一下加词“盖亚”",
@@ -118,6 +128,7 @@ class OperationRequestTests(unittest.TestCase):
             "先删词“改呀”，然后缓一缓再加“盖亚”",
             "先删词“改呀”，然后等一下再加“盖亚”",
             "先删词“改呀”，然后稍后再加“盖亚”",
+            *(f"先删词“改呀”，{delay}再加词“盖亚”" for delay in ("等会", "等会儿", "待会", "待会儿")),
             "能不能帮我先删词“改呀”，然后加“盖亚”？",
             "“先把“奈飞”调到 nhfw，再添加“奶飞” nhf”",
             "“先删词“改呀”，然后加词“盖亚”” 哈哈",

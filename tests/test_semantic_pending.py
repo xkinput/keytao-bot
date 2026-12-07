@@ -9,6 +9,7 @@ from unittest.mock import AsyncMock, patch
 
 from tests import test_state_machine as harness
 from tests.test_semantic_parser import FakeClient, raw_operation
+from keytao_bot.harness.semantic_parser import has_mixed_entry_operations
 
 from keytao_bot.harness.conversation import ConversationAddress
 from keytao_bot.harness.state import (
@@ -552,9 +553,7 @@ class SemanticPendingTests(unittest.IsolatedAsyncioTestCase):
                 self.add.assert_awaited_once()
                 self.assertEqual(self.add.await_args.args[:2], ("午时", "wja"))
 
-    async def test_multiword_nonliteral_selection_requires_complete_default_confirmation(self):
-        from keytao_bot.harness.operation_request import OperationRequest
-
+    def default_multiword_state(self):
         scopes = []
         for word, code in (("午时", "wj"), ("务实", "we")):
             candidates = [(code, False), (code + "a", False)]
@@ -562,13 +561,64 @@ class SemanticPendingTests(unittest.IsolatedAsyncioTestCase):
             scopes.append({
                 "word": word, "candidates": candidates, "occupiedWords": {},
                 "orderingAssessments": [], "reviewedState": self.commands._pending_add_word_payload(state),
+                "reviewedPrompt": self.chat.render_server_backed_single_word_candidates(
+                    word, code, candidates, {}, [],
+                ),
             })
-        state = PendingToolConfirm("keytao_batch_add_to_draft", {
+        return PendingToolConfirm("keytao_batch_add_to_draft", {
             "items": [{"action": "Create", "word": word, "code": code}
                       for word, code in (("午时", "wj"), ("务实", "we"))],
             "_candidate_scopes": scopes, "_reviewed_multi_word": True,
             "_query_words": ["午时", "务实"],
         })
+
+    async def test_single_entry_commands_do_not_treat_jia_as_add(self):
+        os.environ["KEYTAO_SEMANTIC_ROUTE_OPS"] = "delete,move"
+        for message, op, word, codes in (
+            ("加亮 删掉", "delete", "加亮", ()),
+            ("加拿大 删除", "delete", "加拿大", ()),
+            ("加亮 改到 jslx", "move", "加亮", ("jslx",)),
+            ("删除 改呀，加油", "delete", "改呀", ()),
+        ):
+            with self.subTest(message=message):
+                self.set_model(op, (word,), codes, refers_to_pending=False)
+                ctx = self.context(message)
+                with (
+                    patch.object(self.commands, "resolve_model_replace",
+                                 AsyncMock(side_effect=lambda request, *_args, **_kwargs: (request, (), ""))),
+                    patch.object(self.commands, "try_handle_model_command", AsyncMock(return_value="offline command")) as execute,
+                ):
+                    self.assertTrue(await self.chat._stage_understand_operation(ctx))
+                self.assertFalse(has_mixed_entry_operations(message))
+                execute.assert_awaited_once()
+                self.assertEqual(execute.await_args.args[0].operands, (word,))
+
+    async def test_multiword_exclusions_reach_pending_selection(self):
+        state = self.default_multiword_state()
+        self.assertTrue(self.store.set(self.author, state, space_key=self.author.space_key))
+        record = self.store.get_record(self.author)
+        prompt = self.chat._render_live_batch_record(record)
+        self.assertTrue(prompt)
+        self.assertTrue(self.store.bind_origin_prompt_digest(self.author, self.chat._prompt_capability_digest(prompt)))
+        self.history = [{"role": "assistant", "content": prompt}]
+        for message in (
+            "都加，不加务实", "都加，别加务实", "都加，不要加务实",
+            "只加午时，不加务实", "加入午时，别加务实",
+        ):
+            with self.subTest(message=message):
+                self.set_model("select_candidate", ("午时",), refers_to_pending=True)
+                ctx = self.context(message)
+                with patch.object(self.chat, "handle_pending_message_core", AsyncMock(return_value="offline choice")) as execute:
+                    handled = await self.chat._stage_understand_operation(ctx)
+                self.assertEqual((ctx.operation_request.frame, ctx.operation_violations), ("direct", ()))
+                self.assertTrue(handled)
+                execute.assert_awaited_once()
+                self.assertEqual(execute.await_args.args[0], "午时 wj，加入")
+
+    async def test_multiword_nonliteral_selection_requires_complete_default_confirmation(self):
+        from keytao_bot.harness.operation_request import OperationRequest
+
+        state = self.default_multiword_state()
         for words, codes, message, expected in (
             (("午时", "务实"), ("wja", "we"), "就这样加吧", ""),
             (("午时",), ("wj",), "就这样加吧", ""),

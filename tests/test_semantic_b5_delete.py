@@ -468,7 +468,7 @@ class CompoundEntryTests(unittest.IsolatedAsyncioTestCase):
     async def test_legacy_quoted_assent_cannot_consume_live_candidate(self):
         from tests.helpers import raw_operation
 
-        for message in ("“加入”", "“加入” 谢谢", "- “加入”"):
+        for message in ("“加入”", "“加入” 谢谢", "- “加入”", "- 「加入」（改呀）", "- 「加入」（盖亚） 谢谢"):
             with self.subTest(message=message):
                 self.replay.store.delete(self.replay.author)
                 self.http.rows.clear()
@@ -482,6 +482,28 @@ class CompoundEntryTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(self.http.writes, [])
                 self.assertIs(self.replay.store.get_record(self.replay.author), prior)
                 self.assertIn("引用或转述", self.replay.last_response)
+
+    async def test_legacy_copied_suggestion_requires_exact_live_word(self):
+        from tests.helpers import raw_operation
+        from keytao_bot.utils.pending_confirmation import render_executable_suggestion
+
+        self.http.entries = [{"word": "改呀", "code": "ghys", "type": "Phrase", "weight": 100}]
+        suggestion = render_executable_suggestion("加入", words=("盖亚",))
+        for message in (suggestion, suggestion.removeprefix("- ")):
+            with self.subTest(message=message):
+                self.replay.store.delete(self.replay.author)
+                self.http.rows.clear()
+                self.http.writes.clear()
+                await self.bot.deliver(event=None, message="喵喵在。")
+                await self.turn("加词 盖亚", self.bot.last_id, raw=raw_operation(op="add", operands=["盖亚"], codes=[]))
+                pending = self.replay.store.get_record(self.replay.author).state
+                self.assertIsInstance(pending, PendingAddWord)
+                self.assertEqual(pending.recommended_code, "ghyso")
+                with patch.dict(os.environ, {"KEYTAO_SEMANTIC_ROUTE_OPS": ""}):
+                    await self.turn(message, self.bot.last_id)
+                self.assertEqual(len(self.http.writes), 1, self.replay.last_response)
+                self.assertEqual([(row["word"], row["code"]) for row in self.http.rows], [("盖亚", "ghyso")])
+                self.assertIn("已确认添加到草稿", self.replay.last_response)
 
     async def test_m3_02_compound_operations_keep_every_clause_and_vacated_slot(self):
         from tests.helpers import OfflineResponse, raw_operation, urlsplit

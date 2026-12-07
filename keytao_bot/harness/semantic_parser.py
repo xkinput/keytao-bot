@@ -8,7 +8,6 @@ from typing import List, Optional, Tuple
 from nonebot.log import logger
 
 from .authorization_grammar import (
-    _BARE_ENTRY_ADD_CLAUSE_RE,
     _COMMAND_PREFIX_RE,
     _DATA_CONTEXT_RE,
     _NEGATIVE_MODAL_RE,
@@ -18,6 +17,7 @@ from .authorization_grammar import (
     _POSITIONAL_COMMAND_VERB_RE,
     _POSITIONAL_REPORTED_CONTEXT_RE,
     _STANDALONE_NEGATION_CLAUSE_RE,
+    _has_blocking_negated_bare_add,
     _has_deferred_mutation_clause,
     _has_standalone_negation_before_mutation,
     _is_negated_bare_entry_add_clause,
@@ -207,7 +207,7 @@ def has_mixed_entry_operations(message: str) -> bool:
             continue
         # Quoted word operands cannot themselves contribute operation verbs.
         clause = _FRAME_QUOTE_RE.sub("", clause)
-        if re.search(r"添加|加词|加入|编码成", clause) or _BARE_ENTRY_ADD_CLAUSE_RE.match(re.sub(r"\s+", "", clause)):
+        if re.search(r"添加|加词|加入|编码成", clause) or _is_negated_bare_entry_add_clause(clause):
             kinds.add("add")
         if re.search(r"删除|删词|删掉", clause):
             kinds.add("delete")
@@ -245,7 +245,7 @@ def _backstop_frame(message: str, op: str) -> str:
         return "direct"
     source = _FRAME_QUOTE_RE.sub("", trusted_mutation_source(text))
     clauses = [clause.strip() for clause in re.split(r"[，,。.!！?？;；\n]+", source) if clause.strip()]
-    if _has_deferred_mutation_clause(source) or any(_is_negated_bare_entry_add_clause(clause) for clause in clauses):
+    if _has_deferred_mutation_clause(source) or _has_blocking_negated_bare_add(clauses):
         return "negated"
     for index, clause in enumerate(clauses):
         if not _FRAME_MUTATION_RE.search(clause):
