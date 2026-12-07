@@ -879,6 +879,40 @@ class SemanticQueryRouteTests(unittest.IsolatedAsyncioTestCase):
         self.tool.assert_not_awaited()
         self.assert_preserved(self.author, record, original)
 
+    async def test_mixed_operation_help_reaches_main_with_live_ticket(self):
+        os.environ["KEYTAO_SEMANTIC_ROUTE_OPS"] = "help,pending_release,pending_answer"
+        record, original, _prompt = self.ticket(self.author)
+        for message in (
+            "删词和加词有什么区别",
+            "解释一下删词和加词的区别",
+            "删词 和 加词 有什么区别？",
+            "把旧词删掉再把新词加入草稿是什么意思？",
+        ):
+            with self.subTest(message=message):
+                self.main.reset_mock()
+                self.set_model("help", (), refers_to_pending=False)
+                ctx = self.context(message)
+                self.assertTrue(await self.chat._stage_understand_operation(ctx))
+                self.main.assert_awaited_once()
+                self.assertIn("这是离线解释", ctx.response)
+                self.assert_preserved(self.author, record, original)
+
+    async def test_mixed_operation_words_can_select_live_candidate(self):
+        os.environ["KEYTAO_SEMANTIC_ROUTE_OPS"] = "pending_release,pending_answer"
+        self.ticket(self.author)
+        for message in ("改成 wja 加入吧", "改到 wja 加入吧"):
+            with self.subTest(message=message):
+                self.client.create.return_value.choices[0].message.content = json.dumps(raw_operation(
+                    op="select_candidate", operands=["午时"], codes=["wja"],
+                    frame="direct", refers_to_pending=True,
+                ))
+                ctx = self.context(message)
+                with patch.object(self.chat, "handle_pending_message_core", AsyncMock(return_value="已加入草稿")) as pending:
+                    self.assertTrue(await self.chat._stage_understand_operation(ctx))
+                pending.assert_awaited_once()
+                self.assertEqual(pending.await_args.args[:4], ("wja", "qq", self.author.actor_id, self.author))
+                self.main.assert_not_awaited()
+
     async def test_spelling_question_reaches_main_with_search_and_preserves_ticket(self):
         record, original, _prompt = self.ticket(self.author)
         ctx = self.context("喵喵 出来 说说 砂糖橘 和 四会市沙糖桔协会 中的  沙糖桔 那个是正字？")

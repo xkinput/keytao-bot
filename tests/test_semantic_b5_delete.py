@@ -468,15 +468,20 @@ class CompoundEntryTests(unittest.IsolatedAsyncioTestCase):
     async def test_legacy_quoted_assent_cannot_consume_live_candidate(self):
         from tests.helpers import raw_operation
 
-        await self.bot.deliver(event=None, message="喵喵在。")
-        await self.turn("加词 盖亚", self.bot.last_id, raw=raw_operation(op="add", operands=["盖亚"], codes=[]))
-        prior = self.replay.store.get_record(self.replay.author)
-        self.assertIsInstance(prior.state, PendingAddWord)
-        with patch.dict(os.environ, {"KEYTAO_SEMANTIC_ROUTE_OPS": ""}):
-            await self.turn("“加入”", self.bot.last_id)
-        self.assertIs(self.replay.store.get_record(self.replay.author), prior)
-        self.assertIn("引用或转述", self.replay.last_response)
-        self.assertEqual(self.http.writes, [])
+        for message in ("“加入”", "“加入” 谢谢", "- “加入”"):
+            with self.subTest(message=message):
+                self.replay.store.delete(self.replay.author)
+                self.http.rows.clear()
+                self.http.writes.clear()
+                await self.bot.deliver(event=None, message="喵喵在。")
+                await self.turn("加词 盖亚", self.bot.last_id, raw=raw_operation(op="add", operands=["盖亚"], codes=[]))
+                prior = self.replay.store.get_record(self.replay.author)
+                self.assertIsInstance(prior.state, PendingAddWord)
+                with patch.dict(os.environ, {"KEYTAO_SEMANTIC_ROUTE_OPS": ""}):
+                    await self.turn(message, self.bot.last_id)
+                self.assertEqual(self.http.writes, [])
+                self.assertIs(self.replay.store.get_record(self.replay.author), prior)
+                self.assertIn("引用或转述", self.replay.last_response)
 
     async def test_m3_02_compound_operations_keep_every_clause_and_vacated_slot(self):
         from tests.helpers import OfflineResponse, raw_operation, urlsplit

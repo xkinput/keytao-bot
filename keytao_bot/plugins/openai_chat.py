@@ -5833,8 +5833,9 @@ async def _stage_understand_operation(ctx: TurnContext) -> bool:
         mixed_operation_reply = "这条消息包含多个操作，尚未取得完整计划。本次未写入，请分别发送明确的操作指令。"
         if (
             mixed_operations and fast_op != "compound_entry"
+            and validated.op in {"other", "none"} and validated.refers_to_pending is False
             and validated.frame not in {"question", "reported", "negated"}
-            and not _authorization_grammar.is_interrogative_message(message)
+            and _authorization_grammar.looks_like_mutation_grammar_gap(message)
         ):
             ctx.response = mixed_operation_reply
             remember_conversation(ctx.conv_key, ctx.memory_context, message, ctx.response)

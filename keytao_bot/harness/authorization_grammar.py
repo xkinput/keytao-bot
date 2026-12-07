@@ -313,6 +313,7 @@ _LEADING_MENTION_RE = re.compile(
 _SELF_MENTION_RE = re.compile(
     r"(?:[＠@]\s*(?:喵喵|键道)|(?<![\w＠@])(?:喵喵|键道))(?=$|[\s＠@:：，,、；;])"
 )
+_LEADING_SELF_MENTION_RE = re.compile(rf"^\s*(?:{_SELF_MENTION_RE.pattern}[\s,，:：]+)+")
 _IMPERATIVE_COMMAND_WRAPPER_RE = re.compile(
     r"^(?:(?:请\s*)?执行|请帮我|帮我|麻烦(?:你|帮我)?)"
     r"(?:\s*[:：]\s*|\s+)(?=\S)"
@@ -365,9 +366,15 @@ _COMMAND_PREFIX_PATTERN = rf"(?:{'|'.join(sorted(
     reverse=True,
 ))})*"
 _COMMAND_PREFIX_RE = re.compile(rf"^{_COMMAND_PREFIX_PATTERN}")
+_DEFERRED_MUTATION_PREFIX_PATTERN = r"(?:(?:缓|暂停|推迟|延后|延缓|暂缓|等)(?:一下|一缓|缓)?|稍后)"
+_BARE_ENTRY_ADD_CLAUSE_RE = re.compile(
+    rf"^{_COMMAND_PREFIX_PATTERN}(?:{_DEFERRED_MUTATION_PREFIX_PATTERN})?"
+    r"(?P<negation>不要|别|暂(?:时)?不|不)?(?:再)?"
+    r"""加(?!词|入|到|进)(?=$|[\u3400-\u9fffA-Za-z“‘「『"'])"""
+)
 _DEFERRED_MUTATION_CLAUSE_RE = re.compile(
-    rf"^{_COMMAND_PREFIX_PATTERN}(?:缓一下|缓一缓|缓缓|缓|暂停|推迟|延后|延缓|暂缓)"
-    rf"(?=$|(?:再)?(?:{_MUTATION_INTENT_RE.pattern}))"
+    rf"^{_COMMAND_PREFIX_PATTERN}{_DEFERRED_MUTATION_PREFIX_PATTERN}"
+    rf"(?=$|(?:再)?(?:{_MUTATION_INTENT_RE.pattern}|加))"
 )
 _COMPOUND_FIRST_PREFIX_RE = re.compile(
     r"^(?:(?:首先|先|帮我|请|麻烦你|麻烦|帮忙|劳驾)\s*)*"
@@ -1459,7 +1466,7 @@ def parse_compound_entry_command(message: str) -> Optional[CompoundEntryCommand]
     if (
         not source or _QUESTION_RE.search(source)
         or _whole_message_unquoted_source(raw) is not None
-        or _is_quoted_delete_add(raw)
+        or _is_quoted_compound_entry_command(raw)
         or _NEGATIVE_MODAL_RE.search(source)
         or _ABORT_RE.search(source)
         or _POSITIONAL_REPORTED_CONTEXT_RE.search(raw)
@@ -2495,7 +2502,8 @@ def strip_add_command_modifier(message: str) -> str:
 
 def normalize_mutation_command_source(message: str) -> str:
     """Remove routing metadata and explicit imperative wrappers once, upstream."""
-    source = strip_self_mention_tokens(message)
+    source = _LEADING_SELF_MENTION_RE.sub("", str(message or ""), count=1)
+    source = strip_self_mention_tokens(source)
     source = _LEADING_MENTION_RE.sub("", source, count=1).strip()
     source = _IMPERATIVE_COMMAND_WRAPPER_RE.sub("", source, count=1).strip()
     return strip_add_command_modifier(source)
@@ -2659,6 +2667,7 @@ def _mutation_authorization_view(message: str) -> str:
         is_protection_clause = bool(
             (has_mutation and _NEGATIVE_MODAL_RE.search(candidate))
             or re.search(_PROTECTED_WORD_RE, candidate)
+            or _is_negated_bare_entry_add_clause(compact)
         )
         if is_positive_command or is_protection_clause:
             trusted_clauses.append(normalized)
@@ -2670,11 +2679,23 @@ def _has_deferred_mutation_clause(message: str) -> bool:
     return any(_DEFERRED_MUTATION_CLAUSE_RE.match(clause) for clause in _COMMAND_CLAUSE_SPLIT_RE.split(text))
 
 
+def _is_negated_bare_entry_add_clause(clause: str) -> bool:
+    if "加" not in clause:
+        return False
+    match = _BARE_ENTRY_ADD_CLAUSE_RE.match(re.sub(r"\s+", "", clause))
+    return bool(match and match["negation"])
+
+
 def _has_delete_add_question(message: str, action_text: str) -> bool:
+    if not _DELETE_VERB_RE.search(action_text):
+        return False
+    clauses = re.split(r"[，,;；\n]", message)
     return bool(
-        _DELETE_VERB_RE.search(action_text)
-        and _CREATE_VERB_RE.search(action_text)
-        and any(_QUESTION_RE.search(clause) for clause in re.split(r"[，,;；\n]", message))
+        any(_QUESTION_RE.search(clause) for clause in clauses)
+        and (
+            _CREATE_VERB_RE.search(action_text)
+            or any(_BARE_ENTRY_ADD_CLAUSE_RE.match(clause.strip()) for clause in clauses)
+        )
     )
 
 
@@ -2745,6 +2766,7 @@ def _message_authorizes_mutation_core(message: str) -> bool:
     )
     has_negated_mutation_clause = any(
         _NEGATED_NON_POSITIONAL_MUTATION_RE.search(clause)
+        or _is_negated_bare_entry_add_clause(clause)
         for clause in authorization_clauses
     )
     stripped_command_text = (
@@ -3214,15 +3236,46 @@ def _explicit_add_or_change_with_closed_shift_modifiers(
     return False
 
 
-def _is_quoted_delete_add(source: str) -> bool:
-    if len(source) < 2:
+_COMPOUND_QUOTE_PAIRS = {"“": "”", "「": "」", "『": "』", '"': '"', "'": "'", "‘": "’"}
+_QUOTED_COMPOUND_PREFIX_RE = re.compile(
+    r"""^(?:(?:[-•*]|\d+[.)、])\s*)?(?:[^“‘「『"'\n]{1,80}?(?:说|表示|称|写道|回复|发了)\s*[:：]?\s*)?"""
+    r"""(?P<quote>[“‘「『"'])"""
+)
+
+
+def _is_quoted_compound_entry_command(source: str) -> bool:
+    if not any(opening in source for opening in _COMPOUND_QUOTE_PAIRS):
         return False
-    pairs = {"“": "”", "「": "」", "『": "』", '"': '"', "'": "'", "‘": "’"}
+    match = _QUOTED_COMPOUND_PREFIX_RE.match(source)
+    if match is None:
+        return False
+    opening = match["quote"]
+    closing = _COMPOUND_QUOTE_PAIRS[opening]
+    # Read the outer quote before masking its quoted operands.
+    if opening == closing:
+        end = source.rfind(closing, match.end())
+        if end < 0:
+            return False
+    else:
+        depth = 1
+        for end in range(match.end(), len(source)):
+            if source[end] == closing:
+                depth -= 1
+                if depth == 0:
+                    break
+            elif source[end] == opening:
+                depth += 1
+        else:
+            return False
+    content = _mask_quoted_record_frames(source[match.end():end])
+    clauses = _COMMAND_CLAUSE_SPLIT_RE.split(content)
     return bool(
-        pairs.get(source[0]) == source[-1]
-        and _DELETE_VERB_RE.search(source)
-        and _CREATE_VERB_RE.search(source)
-        and _COMMAND_CLAUSE_SPLIT_RE.search(source)
+        len(clauses) > 1
+        and (_DELETE_VERB_RE.search(content) or _CHANGE_VERB_RE.search(content))
+        and (
+            _CREATE_VERB_RE.search(content) or "编码成" in content
+            or any(_BARE_ENTRY_ADD_CLAUSE_RE.match(re.sub(r"\s+", "", clause)) for clause in clauses)
+        )
     )
 
 
@@ -3233,7 +3286,7 @@ def message_authorizes_mutation(message: str) -> bool:
     from . import tools as legacy_tools
 
     raw = normalize_mutation_command_source(message).rstrip("。.!！").strip()
-    if _is_quoted_delete_add(raw):
+    if _is_quoted_compound_entry_command(raw):
         return False
     unquoted = legacy_tools._whole_message_unquoted_source(message)
     if unquoted is not None:
@@ -3533,7 +3586,7 @@ def looks_like_mutation_grammar_gap(message: str) -> bool:
     """Flag a positive write-shaped turn after authorization already failed."""
     raw = normalize_mutation_command_source(message).rstrip("。.!！").strip()
     unquoted = _whole_message_unquoted_source(raw)
-    if _is_quoted_delete_add(raw) or (unquoted is not None and parse_compound_entry_command(unquoted) is not None):
+    if _is_quoted_compound_entry_command(raw) or (unquoted is not None and parse_compound_entry_command(unquoted) is not None):
         return False
     source = _LEADING_MENTION_RE.sub(
         "", trusted_mutation_source(message), count=1
@@ -3554,6 +3607,7 @@ def looks_like_mutation_grammar_gap(message: str) -> bool:
         or _NEGATIVE_MODAL_RE.search(compact)
         or re.match(r"^(?:先不要|暂时不|没|未|尚未|并非|无须|毋须|绝不能|甭|勿)", compact)
         or _NEGATED_NON_POSITIONAL_MUTATION_RE.search(compact)
+        or any(_is_negated_bare_entry_add_clause(clause) for clause in _COMMAND_CLAUSE_SPLIT_RE.split(masked_source))
         or _has_standalone_negation_before_mutation(source)
         or _POSITIONAL_REPORTED_CONTEXT_RE.search(compact)
         or _DATA_CONTEXT_RE.search(compact)
@@ -3685,6 +3739,7 @@ def message_requests_change(
     )
     has_negated_mutation_clause = any(
         _NEGATED_NON_POSITIONAL_MUTATION_RE.search(clause)
+        or _is_negated_bare_entry_add_clause(clause)
         for clause in authorization_clauses
     )
     if (

@@ -1051,18 +1051,9 @@ def _pending_assent_phrase_for_state(
     state: PendingState,
     message_text: str,
 ):
-    operands = _pending_assent_state_operands(state)
-    live_words = tuple(
-        value
-        for value in operands
-        if not re.fullmatch(r"[a-z]{1,12}", value, re.IGNORECASE)
+    return parse_pending_assent_phrase(
+        message_text, allowed_operands=_pending_assent_state_operands(state),
     )
-    text = _strip_leading_self_mentions(message_text).strip().rstrip("。.!！").strip()
-    if re.fullmatch(r'“[^”]+”|「[^」]+」|『[^』]+』|"[^"]+"', text):
-        return parse_pending_assent_phrase(message_text, allowed_operands=operands)
-    unwrapped = _whole_message_unquoted_source(message_text, live_words)
-    source = unwrapped if unwrapped is not None else message_text
-    return parse_pending_assent_phrase(source, allowed_operands=operands)
 
 
 def _pending_assent_rejection_response(
