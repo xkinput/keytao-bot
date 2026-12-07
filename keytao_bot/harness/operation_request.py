@@ -47,6 +47,13 @@ def understand_message(
     command = grammar.parse_dictionary_recode_command(message)
     if command is not None:
         return matched("parse_dictionary_recode_command", "recode", (command.word,), (command.old_code, command.new_code))
+    command = grammar.parse_compound_entry_command(message)
+    if command is not None:
+        return matched(
+            "parse_compound_entry_command", "compound_entry",
+            (command.source_word, command.add_word), (command.target_code, command.add_code),
+            relation="delete_add" if command.delete_source else "move_add",
+        )
     command = parse_same_code_reorder(message)
     if command is not None:
         return matched("parse_same_code_reorder", "reorder", (command.first_word, command.second_word), (command.first_code, command.second_code))

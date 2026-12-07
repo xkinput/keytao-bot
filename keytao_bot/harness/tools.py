@@ -807,6 +807,7 @@ class ToolContext:
     user_id: Optional[str] = None
     current_message: Optional[str] = None
     writes_allowed: bool = True
+    preserve_pending: bool = False
     # True only when this turn carries attachment/vision derived text.  It is
     # the one case where "the source cannot authorize writes" is the honest
     # explanation; a plain text turn is never blocked for that reason.
@@ -929,6 +930,7 @@ from .authorization_grammar import (
     _WORD_RIGHT_SUFFIXES,
     BLOCK_REASON_SOURCE_UNTRUSTED,
     BLOCK_REASON_VERB_NOT_MATCHED,
+    BLOCK_REASON_PRESERVE_PENDING,
     BLOCK_REASON_BINDING_INCOMPLETE,
     BLOCK_REASON_INTENT_MISMATCH,
     BLOCK_REASON_CANDIDATE_RECORD_MISSING,
@@ -1507,6 +1509,7 @@ class ToolExecutor:
             tool_name not in MUTATING_TOOL_NAMES
             or policy_error.get("blockReason") != BLOCK_REASON_VERB_NOT_MATCHED
             or context.attachment_context
+            or context.preserve_pending
             or message_authorizes_mutation(message)
             or not looks_like_mutation_grammar_gap(message)
             # Only reviewed entry proposals can replace prose operands with
@@ -2087,6 +2090,11 @@ class ToolExecutor:
         batch_size_error = _validate_batch_size(tool_name, arguments)
         if batch_size_error:
             return batch_size_error
+        if context.preserve_pending and tool_name in MUTATING_TOOL_NAMES:
+            return policy_block(
+                BLOCK_REASON_PRESERVE_PENDING,
+                "当前还有待确认的操作，请先处理或取消，本次未写入。",
+            )
         message = context.current_message or ""
         multi_add = (
             _multi_add_authorization_contract(message)

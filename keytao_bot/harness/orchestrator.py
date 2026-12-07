@@ -91,6 +91,7 @@ from .state import (
 )
 from .conversation import ConversationAddress
 from .authorization_grammar import (
+    BLOCK_REASON_PRESERVE_PENDING,
     _code_word_changes_match,
     _parse_code_word_changes,
     _tool_intent_pattern,
@@ -430,6 +431,7 @@ _LOCK_BEFORE_PROMPT_TOOL_NAMES = frozenset({
 _BLOCK_REASON_USER_LABELS = {
     "source_untrusted": "消息来源不受信任",
     "verb_not_matched": "当前消息没有明确要求执行操作",
+    BLOCK_REASON_PRESERVE_PENDING: "当前还有待确认的操作",
     "binding_incomplete": "当前操作缺少明确的词条或编码",
     "intent_mismatch": "所选工具与删除意图不一致",
     "candidate_record_missing": "候选记录已失效",
@@ -706,6 +708,7 @@ class AgentRequestContext:
     require_docs_for_tool_free_answer: bool = False
     help_turn: bool = False
     lightweight_prompt: bool = False
+    preserve_pending: bool = False
 
     @property
     def actor_key(self) -> tuple:
@@ -774,6 +777,8 @@ class AgentOrchestrator:
         max_iterations: int = 20,
     ) -> Optional[str]:
         """Emit every final reply through one same-turn loop breaker."""
+        if context.preserve_pending and context.mutations_allowed:
+            context = replace(context, mutations_allowed=False)
         _binding_remediation_reply.set(None)
         self._server_backed_query_reply = None
         self._usage_help_reply = None
@@ -2635,6 +2640,7 @@ class AgentOrchestrator:
                         context.mutations_allowed
                         and not bool(context.visual_context)
                     ),
+                    preserve_pending=context.preserve_pending,
                     attachment_context=bool(context.visual_context),
                     trusted_codes_by_word=trusted_codes_by_word,
                     trusted_word_lookup_codes_by_word=(
@@ -2814,6 +2820,16 @@ class AgentOrchestrator:
                         ):
                             if failure_state is not None:
                                 failure_state.clear()
+                        if (
+                            fn_name in MUTATING_TOOL_NAMES
+                            and result_data.get("policyBlocked") is True
+                            and result_data.get("blockReason") == BLOCK_REASON_PRESERVE_PENDING
+                        ):
+                            if termination_state is not None:
+                                termination_state["model_authored_reply"] = False
+                            return self._append_authoritative_result_links(
+                                str(result_data["message"]), authoritative_result_links,
+                            )
                         if (
                             fn_name in MUTATING_TOOL_NAMES
                             and result_data.get("policyBlocked") is True

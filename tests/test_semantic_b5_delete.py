@@ -2,6 +2,7 @@
 
 import copy
 import json
+import os
 import unittest
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
@@ -414,8 +415,12 @@ class CompoundEntryTests(unittest.IsolatedAsyncioTestCase):
                     return OfflineResponse({"success": False}, 404)
                 if path == "/api/phrases/encode":
                     word = (kwargs.get("params") or {})["word"]
-                    codes = ["ypjd", "ypjdv", "ypjdvo"] if word in {"杨杰", "洋节"} else ["lwfr", "lwfro", "lwfrov"]
-                    pinyins = ["yang", "jie"] if word in {"杨杰", "洋节"} else ["liang", "wen", "feng"]
+                    if word == "盖亚":
+                        codes, pinyins, phonetic_codes = ["ghys", "ghyso", "ghysov"], ["gai", "ya"], ("gh", "ys")
+                    elif word in {"杨杰", "洋节"}:
+                        codes, pinyins, phonetic_codes = ["ypjd", "ypjdv", "ypjdvo"], ["yang", "jie"], ("yp", "jd")
+                    else:
+                        codes, pinyins, phonetic_codes = ["lwfr", "lwfro", "lwfrov"], ["liang", "wen", "feng"], ("lx", "wf", "fr")
                     self.requests.append((method, path, {"word": word}))
                     return OfflineResponse({
                         "input": word, "type": "二字词", "codes": codes, "altCodes": [],
@@ -423,13 +428,55 @@ class CompoundEntryTests(unittest.IsolatedAsyncioTestCase):
                         "pronunciationSource": "zdic-phrase", "standardPronunciationStatus": "found",
                         "chars": [{"char": char, "pinyin": pinyin, "pinyins": [pinyin],
                                    "pronunciationLookupStatus": "found", "phoneticCode": code, "shapeCode": "v"}
-                                  for char, pinyin, code in zip(word, pinyins, ("yp", "jd") if len(word) == 2 else ("lx", "wf", "fr"))],
+                                  for char, pinyin, code in zip(word, pinyins, phonetic_codes)],
                     })
                 return super()._response(method, url, kwargs)
 
         self.http = CompoundHTTP()
         self.enterContext(patch.object(TOOLS.http_client, "_keytao_client", self.http))
         self.enterContext(patch.object(TOOLS.httpx, "AsyncClient", side_effect=lambda **_kwargs: self.http, create=True))
+
+    async def test_ordered_delete_add_with_live_candidate(self):
+        from tests.helpers import raw_operation
+
+        self.http.entries = [{"word": "改呀", "code": "ghys", "type": "Phrase", "weight": 100}]
+        await self.bot.deliver(event=None, message="喵喵在。")
+        await self.turn("加词 盖亚", self.bot.last_id, raw=raw_operation(
+            op="add", operands=["盖亚"], codes=[],
+        ))
+        record = self.replay.store.get_record(self.replay.author)
+        self.assertIsNotNone(record, self.replay.last_response)
+        self.assertIsInstance(record.state, PendingAddWord)
+        self.assertEqual(record.state.recommended_code, "ghyso")
+        self.assertEqual(record.state.server_occupied_words["ghys"], ["改呀"])
+        await self.turn("先删词“改呀”，然后加词“盖亚”", self.bot.last_id, raw=raw_operation(
+            op="other", operands=[], codes=[],
+        ))
+        self.assertEqual(self.http.writes, [], self.replay.last_response)
+        record = self.replay.store.get_record(self.replay.author)
+        self.assertIsInstance(record.state, PendingToolConfirm, self.replay.last_response)
+        self.assertIn("改呀", self.replay.last_response)
+        self.assertIn("盖亚", self.replay.last_response)
+        await self.turn("确认", self.bot.last_id)
+        self.assertCountEqual(
+            [(row["action"], row["word"], row["code"]) for row in self.http.rows],
+            [("Delete", "改呀", "ghys"), ("Create", "盖亚", "ghys")],
+            self.replay.last_response,
+        )
+        self.assertEqual(len(self.http.writes), 1)
+
+    async def test_legacy_quoted_assent_cannot_consume_live_candidate(self):
+        from tests.helpers import raw_operation
+
+        await self.bot.deliver(event=None, message="喵喵在。")
+        await self.turn("加词 盖亚", self.bot.last_id, raw=raw_operation(op="add", operands=["盖亚"], codes=[]))
+        prior = self.replay.store.get_record(self.replay.author)
+        self.assertIsInstance(prior.state, PendingAddWord)
+        with patch.dict(os.environ, {"KEYTAO_SEMANTIC_ROUTE_OPS": ""}):
+            await self.turn("“加入”", self.bot.last_id)
+        self.assertIs(self.replay.store.get_record(self.replay.author), prior)
+        self.assertIn("引用或转述", self.replay.last_response)
+        self.assertEqual(self.http.writes, [])
 
     async def test_m3_02_compound_operations_keep_every_clause_and_vacated_slot(self):
         from tests.helpers import OfflineResponse, raw_operation, urlsplit

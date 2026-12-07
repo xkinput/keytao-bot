@@ -868,6 +868,17 @@ class SemanticQueryRouteTests(unittest.IsolatedAsyncioTestCase):
         self.tool.assert_not_awaited()
         self.assert_preserved(self.author, record, original)
 
+    async def test_unresolved_mixed_operations_preserve_pending_without_agent(self):
+        os.environ["KEYTAO_SEMANTIC_ROUTE_OPS"] = "add,delete,chat,pending_release"
+        record, original, _prompt = self.ticket(self.author)
+        self.set_model("other", ())
+        ctx = self.context("删词“改呀”，然后加词“盖亚”，再删除另一个词")
+        await self.assert_finished(ctx)
+        self.assertIn("包含多个操作，尚未取得完整计划", ctx.response)
+        self.main.assert_not_awaited()
+        self.tool.assert_not_awaited()
+        self.assert_preserved(self.author, record, original)
+
     async def test_spelling_question_reaches_main_with_search_and_preserves_ticket(self):
         record, original, _prompt = self.ticket(self.author)
         ctx = self.context("喵喵 出来 说说 砂糖橘 和 四会市沙糖桔协会 中的  沙糖桔 那个是正字？")

@@ -110,9 +110,10 @@ _POSITIONAL_REORDER_INTENT_PATTERN = (
     r"靠前(?=(?:一点|一位|一些))|靠后(?=(?:一点|一位|一些))"
 )
 _POSITIONAL_REORDER_INTENT_RE = re.compile(_POSITIONAL_REORDER_INTENT_PATTERN)
+_ENTRY_DELETE_VERB_PATTERN = r"删词|删除词条|删除|删掉|删了|删干净|去掉|移除"
 _NON_POSITIONAL_MUTATION_INTENT_PATTERN = (
     ADD_OPERATION_VERB_PATTERN + r"|提交|提审|送审|发起审核|"
-    r"删除|删掉|删了|删干净|去掉|移除|清空|清理|"
+    + _ENTRY_DELETE_VERB_PATTERN + r"|清空|清理|"
     r"撤销|撤回|召回|回退|修改|改成|改为|改到|换到|调整到|替换|顺延|挪开|重新编码|保留|批量处理|"
     r"调整权重|修改权重|权重调整(?:为|到)?|权重修改(?:为|到)?|权重改(?:为|到)"
     r"|都删|其余删|其他删"
@@ -193,7 +194,7 @@ _POSITIONAL_SUBORDINATE_CONTEXT_RE = re.compile(
     r"(?:的内容|过的那段|的说法|的吃席|过的那批)$"
 )
 _POSITIONAL_REPORTED_CONTEXT_RE = re.compile(
-    r"^(?:他说|她说|群里有人说|上条消息是|据说|听说|大家说|有人说|"
+    r"^(?:他说|她说|群里有人说|上条消息是|据说|听说|大家说|有人说|有人发了|"
     r"消息里说|消息称|据悉|报道称|他称|她称|传闻|网传|我觉得|"
     r"备查|留存|存证|摘记|纪要|昨天|她|他|媒体称|外界认为|"
     r"留作备查|会议纪要|有传言称|小王表示|请存证|说|记|称|录|传|述)"
@@ -222,12 +223,12 @@ _POSITIONAL_REORDER_LOCATIVE_DESTINATION_RE = re.compile(
 _NEGATED_NON_POSITIONAL_MUTATION_RE = re.compile(
     rf"(?:"
     rf"(?<![把将])"
-    rf"(?:不要|别(?!的)|无需|不用|禁止|不要真的|先不|暂时不|不必|不再|不需要|甭|勿)"
+    rf"(?:不要|别(?!的)|无需|不用|禁止|不要真的|先不|暂(?:时)?不|不必|不再|不需要|甭|勿)"
     rf".{{0,12}}(?:{_NON_POSITIONAL_MUTATION_INTENT_PATTERN})"
     rf")"
 )
 _STANDALONE_NEGATION_CLAUSE_RE = re.compile(
-    r"(?:请)?(?:不要|别|无需|不用|禁止|不要真的|先不|暂时不|不必|不再|"
+    r"(?:请)?(?:不要|别|无需|不用|禁止|不要真的|先不|暂(?:时)?不|不必|不再|"
     r"不需要|甭|勿|先别|暂时别)(?:了)?"
 )
 _EXPLANATION_ONLY_RE = re.compile(
@@ -264,7 +265,7 @@ _DATA_CONTEXT_RE = re.compile(
     r"(?:请|麻烦|帮我|给我|我要|我想)?"
     r"(?:分析|判断|翻译|解释|改写|复述|记录|排版|标注)"
     r"(?:以下|一下|这段|这句|这条|一句话|内容|消息|用户请求|是否)|"
-    r"(?:他说|她说|群里有人说|上条消息是|据说|听说|大家说|有人说|"
+    r"(?:他说|她说|群里有人说|上条消息是|据说|听说|大家说|有人说|有人发了|"
     r"消息里说|消息称|据悉|报道称|他称|她称|传闻|网传|我觉得|"
     r"备查|留存|存证|摘记|纪要|昨天|她|他)[：:；;]?"
     r")"
@@ -353,7 +354,8 @@ _COMMAND_LEAD_IN_PREFIXES = (
     "那就", "可以", "就",
     "我要", "我想", "替我", "为我", "能不能", "可不可以", "能否", "可否",
     "可以帮我", "可以请你", "并", "并且", "同时", "然后", "再", "还要",
-    "以及", "另外", "接着", "顺便", "麻烦你", "帮忙", "劳驾", "喵喵", "你好", "在吗",
+    "以及", "另外", "接着", "随后", "之后", "顺便", "首先", "先",
+    "麻烦你", "帮忙", "劳驾", "喵喵", "你好", "在吗",
 )
 # Longest-first alternation keeps a shorter token such as "并" from consuming
 # the start of "并且" when the prefix is stripped independently of the command.
@@ -363,6 +365,16 @@ _COMMAND_PREFIX_PATTERN = rf"(?:{'|'.join(sorted(
     reverse=True,
 ))})*"
 _COMMAND_PREFIX_RE = re.compile(rf"^{_COMMAND_PREFIX_PATTERN}")
+_DEFERRED_MUTATION_CLAUSE_RE = re.compile(
+    rf"^{_COMMAND_PREFIX_PATTERN}(?:缓一下|缓一缓|缓缓|缓|暂停|推迟|延后|延缓|暂缓)"
+    rf"(?=$|(?:再)?(?:{_MUTATION_INTENT_RE.pattern}))"
+)
+_COMPOUND_FIRST_PREFIX_RE = re.compile(
+    r"^(?:(?:首先|先|帮我|请|麻烦你|麻烦|帮忙|劳驾)\s*)*"
+)
+_COMPOUND_SECOND_PREFIX_RE = re.compile(
+    r"^(?:(?:然后|再|接着|随后|之后|并且|并|顺便|帮我|请|麻烦你|麻烦|帮忙|劳驾)\s*)*"
+)
 _MULTI_ADD_VERB_RE = re.compile(ADD_OPERATION_VERB_PATTERN)
 _MULTI_ADD_ADDRESS_CLAUSES = frozenset({"喵喵"})
 
@@ -1442,23 +1454,31 @@ def parse_entry_move_plan(message: str) -> Optional[EntryMovePlanCommand]:
 
 def parse_compound_entry_command(message: str) -> Optional[CompoundEntryCommand]:
     """Consume both operations before issuing any executable preview."""
+    raw = normalize_mutation_command_source(message).rstrip("。.!！").strip()
     source = trusted_mutation_source(message).strip().rstrip("。.!！").strip()
     if (
-        not source or re.search(r"[?？]", source)
+        not source or _QUESTION_RE.search(source)
+        or _whole_message_unquoted_source(raw) is not None
+        or _is_quoted_delete_add(raw)
         or _NEGATIVE_MODAL_RE.search(source)
-        or _POSITIONAL_REPORTED_CONTEXT_RE.search(source)
-        or _DATA_CONTEXT_RE.search(source)
+        or _ABORT_RE.search(source)
+        or _POSITIONAL_REPORTED_CONTEXT_RE.search(raw)
+        or _DATA_CONTEXT_RE.search(raw)
     ):
         return None
     if "。" in source:
         preamble, source = source.rsplit("。", 1)
-        if _MUTATION_INTENT_RE.search(preamble):
+        if _MUTATION_INTENT_RE.search(preamble) or _has_deferred_mutation_clause(preamble):
             return None
     if _EXPLANATION_ONLY_RE.search(source):
         return None
     clauses = re.split(r"[，,；;\n]+", source)
-    if len(clauses) != 2:
+    if len(clauses) != 2 or any(_QUESTION_RE.search(clause.strip()) for clause in clauses):
         return None
+    clauses = (
+        _COMPOUND_FIRST_PREFIX_RE.sub("", clauses[0].strip(), count=1),
+        _COMPOUND_SECOND_PREFIX_RE.sub("", clauses[1].strip(), count=1),
+    )
     operand = _REPLACE_AT_CODE_ENTRY_PATTERN
     add_pattern = (
         rf"(?:添加|加入|加词)\s*[:：]?\s*(?P<word>{operand})"
@@ -1475,7 +1495,7 @@ def parse_compound_entry_command(message: str) -> Optional[CompoundEntryCommand]
         move = parse_existing_entry_move(other)
         recode = re.fullmatch(move_pattern, other)
         deletion = parse_dictionary_delete_command(other)
-        delete_match = re.fullmatch(rf"(?:删除|删词)\s*(?P<word>{operand})", other)
+        delete_match = re.fullmatch(rf"(?:{_ENTRY_DELETE_VERB_PATTERN})\s*[:：]?\s*(?P<word>{operand})", other)
         delete_word = deletion.word if deletion and not deletion.code else _replace_at_code_word(delete_match["word"]) if delete_match else ""
         source_word = move.word if move else _replace_at_code_word(recode["word"]) if recode else delete_word
         add_word = _replace_at_code_word(add["word"])
@@ -2261,7 +2281,7 @@ _ACTION_TOKENS = {
         r"调整权重|修改权重|权重调整|权重修改|权重改|"
         + _POSITIONAL_COMMAND_VERB_PATTERN
     ),
-    "Delete": re.compile(r"删除|删掉|删了|删干净|移除"),
+    "Delete": re.compile(_ENTRY_DELETE_VERB_PATTERN),
     "Keep": re.compile(
         r"只保留|仅保留|保留|留下|别动|不要动|"
         r"不动|别删|不要删|不删|留着"
@@ -2269,7 +2289,7 @@ _ACTION_TOKENS = {
 }
 _WORD_LEFT_PREFIXES = (
     *ADD_OPERATION_VERB_FORMS,
-    "修改", "改成", "替换", "删除", "删掉", "删了", "移除", "保留", "只保留", "仅保留",
+    "修改", "改成", "替换", *_ENTRY_DELETE_VERB_PATTERN.split("|"), "保留", "只保留", "仅保留",
     "顺延", "放在", "放到", "排在", "排到", "移到", "移至", "挪到", "挪去", "提到", "提前到", "调到", "改到",
     "换到", "调整到",
     "往前", "往后", "靠前", "靠后",
@@ -2287,6 +2307,7 @@ _WORD_RIGHT_SUFFIXES = (
 # structured reason plus ``suggestedCommand``; it must never invent a format.
 BLOCK_REASON_SOURCE_UNTRUSTED = "source_untrusted"
 BLOCK_REASON_VERB_NOT_MATCHED = "verb_not_matched"
+BLOCK_REASON_PRESERVE_PENDING = "preserve_pending"
 BLOCK_REASON_BINDING_INCOMPLETE = "binding_incomplete"
 BLOCK_REASON_INTENT_MISMATCH = "intent_mismatch"
 BLOCK_REASON_CANDIDATE_RECORD_MISSING = "candidate_record_missing"
@@ -2575,7 +2596,8 @@ def _has_standalone_negation_before_mutation(message: str) -> bool:
     clauses = [clause for clause in clauses if clause]
     for previous, current in zip(clauses, clauses[1:]):
         if (
-            _STANDALONE_NEGATION_CLAUSE_RE.fullmatch(previous)
+            (_STANDALONE_NEGATION_CLAUSE_RE.fullmatch(previous)
+             or _DEFERRED_MUTATION_CLAUSE_RE.fullmatch(previous))
             and _MUTATION_INTENT_RE.search(current)
         ):
             return True
@@ -2641,6 +2663,19 @@ def _mutation_authorization_view(message: str) -> str:
         if is_positive_command or is_protection_clause:
             trusted_clauses.append(normalized)
     return "；".join(trusted_clauses)
+
+
+def _has_deferred_mutation_clause(message: str) -> bool:
+    text = re.sub(r"\s+", "", _QUOTED_DATA_RE.sub("", message))
+    return any(_DEFERRED_MUTATION_CLAUSE_RE.match(clause) for clause in _COMMAND_CLAUSE_SPLIT_RE.split(text))
+
+
+def _has_delete_add_question(message: str, action_text: str) -> bool:
+    return bool(
+        _DELETE_VERB_RE.search(action_text)
+        and _CREATE_VERB_RE.search(action_text)
+        and any(_QUESTION_RE.search(clause) for clause in re.split(r"[，,;；\n]", message))
+    )
 
 
 def _has_mutation_instruction_shape(message: str) -> bool:
@@ -2753,6 +2788,7 @@ def _message_authorizes_mutation_core(message: str) -> bool:
         not authorization_text
         or _has_standalone_negation_before_mutation(message)
         or has_negated_mutation_clause
+        or _has_delete_add_question(raw_text, authorization_text)
         or (
             positional_scope
             and (
@@ -3178,14 +3214,31 @@ def _explicit_add_or_change_with_closed_shift_modifiers(
     return False
 
 
+def _is_quoted_delete_add(source: str) -> bool:
+    if len(source) < 2:
+        return False
+    pairs = {"“": "”", "「": "」", "『": "』", '"': '"', "'": "'", "‘": "’"}
+    return bool(
+        pairs.get(source[0]) == source[-1]
+        and _DELETE_VERB_RE.search(source)
+        and _CREATE_VERB_RE.search(source)
+        and _COMMAND_CLAUSE_SPLIT_RE.search(source)
+    )
+
+
 def message_authorizes_mutation(message: str) -> bool:
     """Accept write authority only from the current user's explicit raw text."""
     # Resolve through the legacy re-export so existing patch targets keep the
     # same effect after this mechanical module move.
     from . import tools as legacy_tools
 
+    raw = normalize_mutation_command_source(message).rstrip("。.!！").strip()
+    if _is_quoted_delete_add(raw):
+        return False
     unquoted = legacy_tools._whole_message_unquoted_source(message)
     if unquoted is not None:
+        if parse_compound_entry_command(unquoted) is not None:
+            return False
         message = unquoted
     if "推荐" in message or "默认" in message:
         selection = parse_reviewed_selection_command(normalize_mutation_command_source(message))
@@ -3199,6 +3252,7 @@ def message_authorizes_mutation(message: str) -> bool:
     if (
         _DATA_CONTEXT_RE.search(raw_source)
         or _POSITIONAL_BARE_DATA_CONTEXT_RE.search(raw_source)
+        or _has_deferred_mutation_clause(raw_source)
     ):
         return False
     if _record_frame_wraps_complete_mutation(message):
@@ -3477,6 +3531,10 @@ def parse_reviewed_multi_word_selection(
 
 def looks_like_mutation_grammar_gap(message: str) -> bool:
     """Flag a positive write-shaped turn after authorization already failed."""
+    raw = normalize_mutation_command_source(message).rstrip("。.!！").strip()
+    unquoted = _whole_message_unquoted_source(raw)
+    if _is_quoted_delete_add(raw) or (unquoted is not None and parse_compound_entry_command(unquoted) is not None):
+        return False
     source = _LEADING_MENTION_RE.sub(
         "", trusted_mutation_source(message), count=1
     ).strip()
@@ -3489,6 +3547,9 @@ def looks_like_mutation_grammar_gap(message: str) -> bool:
         not compact
         or re.search(r"[?？]", compact)
         or is_interrogative_message(source)
+        or _has_delete_add_question(compact, masked_source)
+        or _has_deferred_mutation_clause(source)
+        or _ABORT_RE.search(masked_source)
         or re.match(r"^(?:请)?(?:解释|说明|复述|翻译|引用|转述|原话)", compact)
         or _NEGATIVE_MODAL_RE.search(compact)
         or re.match(r"^(?:先不要|暂时不|没|未|尚未|并非|无须|毋须|绝不能|甭|勿)", compact)
@@ -3544,7 +3605,7 @@ _WEIGHT_ADJUST_VERB_RE = re.compile(
 )
 _CREATE_VERB_RE = re.compile(ADD_OPERATION_VERB_PATTERN)
 _DELETE_VERB_RE = re.compile(
-    r"删词|删除词条|删除|删掉|删了|删干净|去掉|移除|清空|清理"
+    _ENTRY_DELETE_VERB_PATTERN + r"|清空|清理"
 )
 _SUBMIT_VERB_RE = re.compile(r"提交|提审|送审|发起审核")
 _RECALL_VERB_RE = re.compile(r"撤回|撤销|召回|回退|取消")

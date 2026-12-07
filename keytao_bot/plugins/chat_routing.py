@@ -34,6 +34,7 @@ from ..harness.authorization_grammar import (
     looks_like_lexical_review_target,
     looks_like_mutation_grammar_gap,
     strip_self_mention_tokens,
+    parse_compound_entry_command,
     parse_dictionary_delete_command,
     parse_dictionary_recode_command,
     parse_entry_move_plan,
@@ -1056,6 +1057,9 @@ def _pending_assent_phrase_for_state(
         for value in operands
         if not re.fullmatch(r"[a-z]{1,12}", value, re.IGNORECASE)
     )
+    text = _strip_leading_self_mentions(message_text).strip().rstrip("。.!！").strip()
+    if re.fullmatch(r'“[^”]+”|「[^」]+」|『[^』]+』|"[^"]+"', text):
+        return parse_pending_assent_phrase(message_text, allowed_operands=operands)
     unwrapped = _whole_message_unquoted_source(message_text, live_words)
     source = unwrapped if unwrapped is not None else message_text
     return parse_pending_assent_phrase(source, allowed_operands=operands)
@@ -1113,6 +1117,12 @@ def _pending_assent_rejection_response(
     if assent.cancel_requested:
         return None
     if not assent.recognized or assent.matched:
+        return None
+    if assent.rejection == "framed" and (
+        parse_compound_entry_command(message_text) is not None
+        or parse_dictionary_delete_command(message_text) is not None
+        or _extract_explicit_reviewed_add_word(message_text) is not None
+    ):
         return None
     reasons = {
         "question": "这条回复是问句，不能作为当前候选的执行确认；本次未写入",
