@@ -553,9 +553,9 @@ class SemanticPendingTests(unittest.IsolatedAsyncioTestCase):
                 self.add.assert_awaited_once()
                 self.assertEqual(self.add.await_args.args[:2], ("午时", "wja"))
 
-    def default_multiword_state(self):
+    def default_multiword_state(self, pairs=(("午时", "wj"), ("务实", "we"))):
         scopes = []
-        for word, code in (("午时", "wj"), ("务实", "we")):
+        for word, code in pairs:
             candidates = [(code, False), (code + "a", False)]
             state = PendingAddWord(word, code, candidates, server_candidates=candidates)
             scopes.append({
@@ -566,11 +566,49 @@ class SemanticPendingTests(unittest.IsolatedAsyncioTestCase):
                 ),
             })
         return PendingToolConfirm("keytao_batch_add_to_draft", {
-            "items": [{"action": "Create", "word": word, "code": code}
-                      for word, code in (("午时", "wj"), ("务实", "we"))],
+            "items": [{"action": "Create", "word": word, "code": code} for word, code in pairs],
             "_candidate_scopes": scopes, "_reviewed_multi_word": True,
-            "_query_words": ["午时", "务实"],
+            "_query_words": [word for word, _code in pairs],
         })
+
+    async def test_copied_batch_remediation_confirms_only_exact_live_ticket(self):
+        state = self.default_multiword_state((("显眼包", "xyb"), ("嘴替", "zbtk")))
+        self.assertTrue(self.store.set(self.author, state))
+        record = self.store.get_record(self.author)
+
+        async def reply(message):
+            return await self.chat.handle_pending_message_core(
+                message, "qq", self.author.actor_id, self.author,
+                space_key=self.author.space_key, allow_intent_model=False,
+            )
+
+        execute = AsyncMock(return_value="offline batch saved")
+        with patch.object(self.commands, "_execute_confirmed_tool", execute):
+            refusal = await reply("他说“加入”")
+            self.assertIn("引用或转述", refusal)
+            suggestion = refusal.splitlines()[-1]
+            self.assertEqual(suggestion, "- 「加入」（显眼包、嘴替）")
+            for message in (
+                "- 「加入」（显眼包）",
+                "- 「加入」（显眼包、别词）",
+                "- 「加入」（嘴替、显眼包）",
+                "他说" + suggestion,
+            ):
+                with self.subTest(message=message):
+                    self.assertIn("引用或转述", await reply(message))
+                    execute.assert_not_awaited()
+                    self.assertIs(self.store.get_record(self.author), record)
+
+            self.assertEqual(await reply(suggestion), "offline batch saved")
+            execute.assert_awaited_once()
+            self.assertEqual(execute.await_args.args[0].args["items"], state.args["items"])
+            self.assertIsNone(self.store.get_record(self.author))
+
+            self.assertTrue(self.store.set(self.author, state))
+            expired = self.store.get_record(self.author)
+            expired.expires_at = expired.created_at
+            self.assertIsNone(await reply(suggestion))
+            execute.assert_awaited_once()
 
     async def test_single_entry_commands_do_not_treat_jia_as_add(self):
         os.environ["KEYTAO_SEMANTIC_ROUTE_OPS"] = "delete,move"

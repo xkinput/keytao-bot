@@ -1055,6 +1055,10 @@ def _pending_assent_phrase_for_state(
     words = operands[:1] if len(operands) == 2 else ()
     if isinstance(state, PendingAddWord) and state.word:
         words = (state.word,)
+    elif isinstance(state, PendingToolConfirm) and not words:
+        batch_words = tuple(dict.fromkeys(word for word, _code in pending_batch_display_pairs(state)))
+        if len(batch_words) > 1:
+            words = batch_words
     if words:
         unwrapped = _whole_message_unquoted_source(message_text, words)
         if unwrapped is not None:
