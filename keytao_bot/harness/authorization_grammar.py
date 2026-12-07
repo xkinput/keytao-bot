@@ -1138,6 +1138,16 @@ _REPLACE_AT_CODE_ENTRY_PATTERN = (
     r'"[^"\r\n]{1,16}"|\'[^\'\r\n]{1,16}\'|'
     r'[\u3400-\u9fff]{1,16})'
 )
+_NUMBERED_REPLACEMENT_RE = re.compile(
+    rf"1\.[ \t]*删词[ \t]*(?P<old>{_REPLACE_AT_CODE_ENTRY_PATTERN})[ \t]*"
+    r"（(?P<code>[a-z]{1,12})）[。.]?[ \t]*\r?\n"
+    rf"[ \t]*2\.[ \t]*加词[ \t]*(?P<new>{_REPLACE_AT_CODE_ENTRY_PATTERN})[ \t]*（(?P=code)）"
+)
+_NUMBERED_REPLACEMENT_CLAUSE_RE = re.compile(
+    rf"^[ \t]*(?:1\.[ \t]*删词|2\.[ \t]*加词)[ \t]*"
+    rf"{_REPLACE_AT_CODE_ENTRY_PATTERN}[ \t]*[（(]",
+    re.MULTILINE,
+)
 _REPLACE_AT_CODE_PATTERNS = (
     re.compile(
         rf"^(?:把|将)\s*(?:编码|代码)?\s*"
@@ -1459,6 +1469,11 @@ def parse_entry_move_plan(message: str) -> Optional[EntryMovePlanCommand]:
     return None
 
 
+def has_numbered_replacement_clause(message: str) -> bool:
+    """Keep even an incomplete replacement out of single-operation writers."""
+    return _NUMBERED_REPLACEMENT_CLAUSE_RE.search(normalize_mutation_command_source(message)) is not None
+
+
 def parse_compound_entry_command(message: str) -> Optional[CompoundEntryCommand]:
     """Consume both operations before issuing any executable preview."""
     raw = normalize_mutation_command_source(message).rstrip("。.!！").strip()
@@ -1472,6 +1487,16 @@ def parse_compound_entry_command(message: str) -> Optional[CompoundEntryCommand]
         or _POSITIONAL_REPORTED_CONTEXT_RE.search(raw)
         or _DATA_CONTEXT_RE.search(raw)
     ):
+        return None
+    if has_numbered_replacement_clause(raw):
+        numbered = _NUMBERED_REPLACEMENT_RE.fullmatch(raw) if raw == source else None
+        if numbered is None:
+            return None
+        old_word = _replace_at_code_word(numbered["old"])
+        new_word = _replace_at_code_word(numbered["new"])
+        if old_word and new_word and old_word != new_word:
+            # The replacement executor checks this shared code against the live old row.
+            return CompoundEntryCommand(old_word, new_word, "", numbered["code"], delete_source=True)
         return None
     if "。" in source:
         preamble, source = source.rsplit("。", 1)
@@ -3303,7 +3328,7 @@ def message_authorizes_mutation(message: str) -> bool:
     from . import tools as legacy_tools
 
     raw = normalize_mutation_command_source(message).rstrip("。.!！").strip()
-    if _is_quoted_compound_entry_command(raw):
+    if has_numbered_replacement_clause(raw) or _is_quoted_compound_entry_command(raw):
         return False
     unquoted = legacy_tools._whole_message_unquoted_source(message)
     if unquoted is not None:
@@ -3602,6 +3627,8 @@ def parse_reviewed_multi_word_selection(
 def looks_like_mutation_grammar_gap(message: str) -> bool:
     """Flag a positive write-shaped turn after authorization already failed."""
     raw = normalize_mutation_command_source(message).rstrip("。.!！").strip()
+    if has_numbered_replacement_clause(raw):
+        return False
     unquoted = _whole_message_unquoted_source(raw)
     if _is_quoted_compound_entry_command(raw) or (unquoted is not None and parse_compound_entry_command(unquoted) is not None):
         return False

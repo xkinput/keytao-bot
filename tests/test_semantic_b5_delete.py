@@ -11,7 +11,10 @@ from tests import test_state_machine as harness
 
 from keytao_bot.harness.conversation import ConversationAddress
 from keytao_bot.harness.operation_request import OperationRequest
-from keytao_bot.harness.state import DraftOperationCoordinator, MemoryConversationStateStore, PendingAddWord, PendingToolConfirm
+from keytao_bot.harness.state import (
+    DraftOperationCoordinator, MemoryConversationStateStore, PendingAddWord, PendingToolConfirm,
+    PendingTrustedWordRecord,
+)
 
 
 class B5DeleteTests(unittest.IsolatedAsyncioTestCase):
@@ -435,6 +438,73 @@ class CompoundEntryTests(unittest.IsolatedAsyncioTestCase):
         self.http = CompoundHTTP()
         self.enterContext(patch.object(TOOLS.http_client, "_keytao_client", self.http))
         self.enterContext(patch.object(TOOLS.httpx, "AsyncClient", side_effect=lambda **_kwargs: self.http, create=True))
+
+    async def test_numbered_same_code_replacement_from_empty_draft(self):
+        from tests.helpers import B18RealToolTests_turn, raw_operation
+
+        message = "@喵喵\n1. 删词“改呀”（ghys）。\n2. 加词“盖亚”（ghys）。"
+        self.http.entries = [{"word": "改呀", "code": "ghys", "type": "Phrase", "weight": 100}]
+        self.assertIsNone(self.replay.store.get_record(self.replay.author))
+        self.assertEqual(self.http.rows, [])
+        await B18RealToolTests_turn(self, message, raw_operation(op="other", operands=[], codes=[]))
+
+        self.assertEqual(self.http.writes, [])
+        record = self.replay.store.get_record(self.replay.author)
+        self.assertIsNotNone(record, self.replay.last_response)
+        self.assertIsInstance(record.state, PendingToolConfirm, self.replay.last_response)
+        self.replay.client.create.assert_not_awaited()
+        self.assertIn("改呀", self.replay.last_response)
+        self.assertIn("盖亚", self.replay.last_response)
+        await self.turn("确认", self.bot.last_id)
+        self.assertEqual(len(self.http.writes), 1, self.replay.last_response)
+        path, batch = self.http.writes[0]
+        self.assertEqual(path, "/api/bot/pull-requests/batch-draft")
+        self.assertIs(batch["confirmed"], True)
+        self.assertCountEqual(
+            [(row["action"], row["word"], row["code"]) for row in batch["items"]],
+            [("Delete", "改呀", "ghys"), ("Create", "盖亚", "ghys")],
+            self.replay.last_response,
+        )
+
+    async def test_numbered_replacement_cannot_leave_a_partial_draft(self):
+        from tests.helpers import B18RealToolTests_turn, raw_operation
+
+        first = "1. 删词“改呀”（ghys）。"
+        second = "2. 加词“盖亚”（ghys）。"
+        for case, operation, lines, old_code in (
+            ("wrong old code", "delete", (first, second), "ghyso"),
+            ("different codes", "delete", (first, second.replace("ghys", "ghyso")), "ghys"),
+            ("new word already at code", "delete", (first, second), "ghys"),
+            ("extra action", "delete", (first, second, "3. 删词“其他”（ghys）。"), "ghys"),
+            ("delete only", "delete", (first,), "ghys"),
+            ("add only", "add", (second,), "ghys"),
+            ("missing old code", "delete", (first.replace("（ghys）", ""), second), "ghys"),
+            ("missing add code", "delete", (first, second.replace("（ghys）", "")), "ghys"),
+            ("reported", "delete", ("小王说「", first, second, "」"), "ghys"),
+            ("quoted", "delete", ("「", first, second, "」"), "ghys"),
+            ("negated", "delete", ("不要执行：", first, second), "ghys"),
+            ("add code outside reviewed candidates", "delete",
+             (first.replace("ghys", "xxxx"), second.replace("ghys", "xxxx")), "xxxx"),
+        ):
+            with self.subTest(case=case):
+                self.http.rows.clear()
+                self.http.writes.clear()
+                self.replay.store.delete(self.replay.author)
+                self.http.entries = [{"word": "改呀", "code": old_code, "type": "Phrase", "weight": 100}]
+                if case == "new word already at code":
+                    self.http.entries.append({"word": "盖亚", "code": "ghys", "type": "Phrase", "weight": 200})
+                await B18RealToolTests_turn(self, "@喵喵\n" + "\n".join(lines), raw_operation(
+                    op=operation, operands=["改呀" if operation == "delete" else "盖亚"], codes=[old_code],
+                ))
+                self.assertEqual(self.http.writes, [], self.replay.last_response)
+                record = self.replay.store.get_record(self.replay.author)
+                if case == "new word already at code" and record is not None:
+                    self.assertIsInstance(record.state, PendingTrustedWordRecord)
+                else:
+                    self.assertIsNone(record, self.replay.last_response)
+                await self.turn("确认", self.bot.last_id)
+                self.assertEqual(self.http.writes, [], self.replay.last_response)
+                self.assertEqual(self.http.rows, [])
 
     async def test_ordered_delete_add_with_live_candidate(self):
         from tests.helpers import raw_operation

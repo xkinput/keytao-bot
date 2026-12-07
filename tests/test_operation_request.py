@@ -13,6 +13,20 @@ from keytao_bot.plugins.chat_routing import _pending_assent_rejection_response
 
 
 class OperationRequestTests(unittest.TestCase):
+    def test_numbered_same_code_replacement_projection_and_scope(self):
+        first = "1. 删词“改呀”（ghys）。"
+        second = "2. 加词“盖亚”（ghys）。"
+        message = "@喵喵\n" + first + "\n" + second
+        request = understand_message(message)
+        self.assertEqual(
+            (request.op, request.operands, request.codes, request.relation),
+            ("compound_entry", ("改呀", "盖亚"), ("ghys",), "delete_add"),
+        )
+        for candidate in (message, first, second, message + "\n3. 删词“其他”。"):
+            with self.subTest(candidate=candidate):
+                self.assertFalse(grammar.message_authorizes_mutation(candidate))
+                self.assertFalse(grammar.looks_like_mutation_grammar_gap(candidate))
+
     def test_ordered_delete_add_projection_and_binding(self):
         expected = grammar.CompoundEntryCommand(
             source_word="改呀", add_word="盖亚", target_code="", add_code="", delete_source=True,

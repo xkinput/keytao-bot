@@ -35,6 +35,7 @@ from ..harness.authorization_grammar import (
     explicit_same_code_requested,
     explicit_complete_add_item,
     explicit_shift_modified_add_item,
+    has_numbered_replacement_clause,
     looks_like_lexical_review_target,
     message_mentions_change_request,
     parse_compound_eviction_add_plan,
@@ -13639,6 +13640,8 @@ async def _resolve_target_recodes(request, message, original_operands, platform,
 
 async def resolve_model_replace(request, platform, user_id, *, message="", original_operands=()):
     """Resolve model old/new fields against exact dictionary rows, never prose."""
+    if has_numbered_replacement_clause(message):
+        return None, (), "请同时写明编号 1 的删词和编号 2 的加词，两项编码须相同。本次未写入。"
     if request.op == "reorder" and not request.codes and len(request.operands) >= 2:
         parsed_explicit = _parse_explicit_order_reorder_command(message)
         if parsed_explicit is not None and request.operands == parsed_explicit.words:
