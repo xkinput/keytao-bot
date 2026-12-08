@@ -1744,7 +1744,7 @@ async def get_ai_response_core(
             """Resolve closed controls or an evidence-backed encoding question."""
             if conversation_only:
                 return None
-            pending_reply = None if released_pending_turn else await handle_pending_message_core(
+            pending_reply = None if released_pending_turn or preserve_pending else await handle_pending_message_core(
                 fallback_message,
                 fallback_context.platform,
                 fallback_context.user_id,
@@ -1847,6 +1847,7 @@ async def get_ai_response_core(
                 visual_context=visual_context,
                 visual_image_count=visual_image_count,
                 mutations_allowed=mutations_allowed,
+                preserve_pending=preserve_pending,
                 progress_reporter=progress_reporter,
                 resolved_advertised_words=resolved_advertised_words,
                 advertised_snapshot_token=advertised_snapshot_token,
@@ -5786,7 +5787,7 @@ async def _stage_understand_operation(ctx: TurnContext) -> bool:
     if route_ops and ctx.normalized_message_text.strip():
         try:
             import copy
-            from ..harness.semantic_parser import parse_operation, validate_operation
+            from ..harness.semantic_parser import has_mixed_entry_operations, parse_operation, validate_operation
 
             pending_snapshot = copy.deepcopy(
                 current_record.state if current_record is not None else None
@@ -5827,6 +5828,20 @@ async def _stage_understand_operation(ctx: TurnContext) -> bool:
                 and ctx.memory_context is not None and ctx.memory_context.space_type == "group"
                 and not await to_me()(ctx.bot, ctx.event, {})):
             ctx.response = None
+            return True
+        mixed_operations = has_mixed_entry_operations(message)
+        mixed_operation_reply = "这条消息包含多个操作，尚未取得完整计划。本次未写入，请分别发送明确的操作指令。"
+        if (
+            mixed_operations and fast_op != "compound_entry"
+            and validated.op in {"other", "none"} and validated.refers_to_pending is False
+            and validated.frame not in {"question", "reported", "negated"}
+            and _authorization_grammar.looks_like_mutation_grammar_gap(message)
+        ):
+            ctx.response = mixed_operation_reply
+            remember_conversation(ctx.conv_key, ctx.memory_context, message, ctx.response)
+            await _finish_ai_chat_response(
+                ctx.bot, ctx.event, ctx.user_id, ctx.memory_context, ctx.response, ctx.QQMessageSegment,
+            )
             return True
         pending_decision = raw
         if isinstance(raw, dict) and set(raw) - {"_model"} == {"answer"}:
@@ -6257,10 +6272,8 @@ async def _stage_understand_operation(ctx: TurnContext) -> bool:
                         )
                         return True
         if model_command:
-            from ..harness.semantic_parser import has_mixed_entry_operations
-
-            if has_mixed_entry_operations(message):
-                ctx.response = "这条消息包含多个操作，尚未取得完整计划；本次未写入。"
+            if mixed_operations:
+                ctx.response = mixed_operation_reply
                 remember_conversation(ctx.conv_key, ctx.memory_context, message, ctx.response)
                 await _finish_ai_chat_response(
                     ctx.bot, ctx.event, ctx.user_id, ctx.memory_context, ctx.response, ctx.QQMessageSegment,

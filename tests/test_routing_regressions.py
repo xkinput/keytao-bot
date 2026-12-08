@@ -2054,6 +2054,37 @@ class S57RigEvidenceReviewTests(unittest.TestCase):
 
 # Source: test_s63_general_reply.py
 class GeneralReplyTests(unittest.IsolatedAsyncioTestCase):
+    async def test_preserve_pending_refuses_mutation_without_grammar_bridge(self):
+        tool_name = "keytao_create_phrase"
+        args = {"word": "甲", "code": "aa"}
+        message = "那「甲」 aa 也加到草稿吧"
+        agent, client = policy_agent([policy_call(tool_name, args, 1)])
+        executor = agent._tool_executor
+        preview = AsyncMock(side_effect=AssertionError("A preserved ticket forbids previews"))
+        sink = AsyncMock(side_effect=AssertionError("A preserved ticket forbids writes"))
+        with (
+            patch.object(executor, "_bridge_literal_mutation_preview", preview),
+            patch.object(executor, "_get_tool_function", return_value=sink),
+        ):
+            context = harness.ToolContext(
+                current_message=message, writes_allowed=False, preserve_pending=True,
+            )
+            payload = json.loads(await executor.call(tool_name, args, context))
+            self.assertEqual(payload["blockReason"], "preserve_pending")
+            self.assertNotIn("missing", payload)
+            self.assertIsNone(await executor._bridge_grammar_gap(
+                tool_name, args, context, {"blockReason": "verb_not_matched"},
+            ))
+            response = await agent.run(message, harness.AgentRequestContext(
+                platform="qq", user_id="preserve-pending", preserve_pending=True,
+            ))
+        self.assertIn("当前还有待确认的操作", response)
+        self.assertNotIn("还没有核对出可执行", response)
+        self.assertEqual(len(client.completions.calls), 1)
+        preview.assert_not_awaited()
+        sink.assert_not_awaited()
+        self.assertIsNone(agent._state_store.get_record(("qq", "preserve-pending")))
+
     reply = GeneralReplyTests_reply
 
     async def test_chitchat_does_not_claim_an_adjustment(self):
