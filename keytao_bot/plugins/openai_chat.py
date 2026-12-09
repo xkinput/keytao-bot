@@ -13,6 +13,7 @@ from datetime import datetime, timezone
 from functools import lru_cache
 from itertools import islice
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any, AsyncIterator, Awaitable, Callable, Optional, List, Dict, Tuple
 
 from nonebot import on_message, on_command, get_driver
@@ -145,6 +146,7 @@ from ..utils.pending_confirmation import (
     server_backed_front_insert_commands,
     server_backed_relative_front_commands,
     strip_warning_count_copy,
+    unquote_literal_spans,
     validated_front_insert_recommendation as _validated_front_insert_recommendation_from_record,
 )
 from ..utils.memory_store import (
@@ -3100,6 +3102,9 @@ def _prepare_user_facing_reply(
     if (
         conv_key is not None
         and current_message
+        # A transient semantic outage asks for a later retry; the refusal-loop
+        # breaker must not relabel it as a missing word/code.
+        and prepared != SEMANTIC_BUSY_REPLY
         and re.search(
             r"(?:无法执行|未写入|没有执行|本次未执行|本次未添加|安全拦截)",
             prepared,
@@ -5029,9 +5034,76 @@ async def _stage_resolve_current_pending_scope(ctx: TurnContext) -> bool:
                         return False
                 ctx.scoped_pending_response = _pending_assent_rejection_response(
                     ctx.current_pending_record.state,
-                    ctx.normalized_message_text,
+                    _owner_bound_literal_text(ctx, ctx.current_pending_record),
                 )
     return False
+
+
+def _owner_bound_literal_text(ctx: TurnContext, record: PendingStateRecord) -> str:
+    """In the ticket owner's bound reply, quotes only delimit literals; report markers still frame."""
+    text = ctx.normalized_message_text
+    if ctx.reply_reference.is_reply:
+        bound = ctx.verified_current_pending_reply
+    else:
+        latest = _get_latest_assistant_message(
+            ctx.history if ctx.history is not None else get_history(ctx.conv_key)
+        )
+        bound = bool(
+            record.origin_prompt_digest and not record.execution_id
+            and record.owner_key == normalize_conversation_key(ctx.conv_key, ctx.space_key)
+            and record.owner_key.platform == ctx.platform
+            and record.owner_key.actor_id == str(ctx.user_id)
+            and latest and _prompt_capability_digest(latest) == record.origin_prompt_digest
+        )
+    return unquote_literal_spans(text) if bound else text
+
+
+SEMANTIC_BUSY_REPLY = "语义服务暂时繁忙，这条指令我没能理解，本次未写入，请稍后再发一次。"
+
+
+class _SemanticFailureRecorder:
+    """Wrap the semantic-parse client to remember why ``create()`` failed."""
+
+    def __init__(self, client: Any, failures: List[str]):
+        self._client = client
+        self._failures = failures
+        self.chat = SimpleNamespace(completions=SimpleNamespace(create=self._create))
+
+    def with_options(self, **options: Any) -> "_SemanticFailureRecorder":
+        with_options = getattr(self._client, "with_options", None)
+        client = with_options(**options) if callable(with_options) else self._client
+        return _SemanticFailureRecorder(client, self._failures)
+
+    async def _create(self, **body: Any) -> Any:
+        try:
+            return await self._client.chat.completions.create(**body)
+        except asyncio.CancelledError:
+            # parse_operation's wait_for deadline cancels the call; a cancelled turn re-raises past this.
+            self._failures.append("TimeoutError")
+            raise
+        except Exception as error:
+            status = getattr(error, "status_code", None)
+            self._failures.append(f"{type(error).__name__}:{status}" if status else type(error).__name__)
+            raise
+
+
+def _semantic_failure_is_user_visible(
+    ctx: TurnContext,
+    fast_request: Any,
+    pending_snapshot: Any,
+    message: str,
+) -> bool:
+    """Fail closed for a live ticket or a write-shaped turn unless a closed path already owns it."""
+    if getattr(ctx, "scoped_pending_intent", None) is not None or getattr(ctx, "scoped_pending_state", None) is not None:
+        return False
+    source = str(getattr(fast_request, "source", "") or "")
+    # Closed grammars stay usable; the reviewed-selection parser is not closed
+    # because it also reads verbs as words ("加入1，顺延X" → operand 加入).
+    if source.startswith("fast_path:") and source != "fast_path:parse_reviewed_selection_command":
+        return False
+    if _extract_explicit_reviewed_add_word(message):
+        return False
+    return pending_snapshot is not None or _authorization_grammar.looks_like_mutation_grammar_gap(message)
 
 
 _semantic_shadow_tasks: set[asyncio.Task] = set()
@@ -5796,12 +5868,13 @@ async def _stage_understand_operation(ctx: TurnContext) -> bool:
                 pending_snapshot = None
             message = ctx.normalized_message_text
             pending_context = _pending_context_for_command_intent(pending_snapshot)
+            semantic_failures: List[str] = []
             async with AsyncOpenAI(
                 api_key=OPENAI_API_KEY, base_url=OPENAI_BASE_URL,
                 timeout=8.0, max_retries=1,
             ) as client:
                 raw = await parse_operation(
-                    message, pending_context, client=client,
+                    message, pending_context, client=_SemanticFailureRecorder(client, semantic_failures),
                     model=WORD_QUERY_INTENT_MODEL, timeout=8.0,
                 )
             validated, violations = validate_operation(raw, message, pending_snapshot, shift_known_words=(
@@ -5824,6 +5897,17 @@ async def _stage_understand_operation(ctx: TurnContext) -> bool:
         except Exception as error:
             logger.warning(f"[semantic_shadow] failed={type(error).__name__}")
             return False
+        if raw is None and semantic_failures:
+            visible = _semantic_failure_is_user_visible(ctx, fast_request, pending_snapshot, message)
+            logger.warning(f"[semantic_parse] failed={semantic_failures[-1]} user_visible={int(visible)}")
+            if visible:
+                # No regex guess stands in for the model: nothing was written, say so.
+                ctx.response = SEMANTIC_BUSY_REPLY
+                remember_conversation(ctx.conv_key, ctx.memory_context, message, ctx.response)
+                await _finish_ai_chat_response(
+                    ctx.bot, ctx.event, ctx.user_id, ctx.memory_context, ctx.response, ctx.QQMessageSegment,
+                )
+                return True
         if (validated.op == "chat" and validated.frame == "reported"
                 and ctx.memory_context is not None and ctx.memory_context.space_type == "group"
                 and not await to_me()(ctx.bot, ctx.event, {})):

@@ -589,6 +589,28 @@ _NATURAL_UNSAFE_FRAME_RE = re.compile(
     r"(?:他说|她说|他们说|有人说|他让|她让|他们让|叫你|让你|要求你|"
     r"引用|转述|复述|解释|举例|例子|假设|如果|原话|不是让你|并非让你)"
 )
+_LITERAL_QUOTE_SPAN_RE = re.compile(
+    r"「([^「」]*)」|『([^『』]*)』|“([^“”]*)”|‘([^‘’]*)’|\"([^\"]*)\"|'([^']*)'"
+)
+
+
+def unquote_literal_spans(text: str, literals: Optional[Iterable[str]] = None) -> str:
+    """Drop quote marks that only delimit a literal: every span, or only spans naming ``literals``."""
+    allowed = None if literals is None else {
+        unicodedata.normalize("NFKC", str(value or "")).strip()
+        for value in literals
+        if str(value or "").strip()
+    }
+
+    def literal(match: re.Match) -> str:
+        content = next(group for group in match.groups() if group is not None)
+        if allowed is None or unicodedata.normalize("NFKC", content).strip() in allowed:
+            return content
+        return match.group(0)
+
+    return _LITERAL_QUOTE_SPAN_RE.sub(literal, str(text or ""))
+
+
 _NATURAL_OTHER_ACTION_RE = re.compile(
     r"(?:删除|删掉|移除|修改|改成|改为|换成|替换|移动|挪开|挪到|"
     r"顺延|重排|排序|调码|重新编码|放在|放到|排在|提前|靠前|靠后|撤回)"
@@ -655,6 +677,10 @@ def parse_pending_assent_phrase(
 ) -> PendingAssentPhrase:
     """Parse natural whole-state assent while deriving zero operands from text."""
     source = unicodedata.normalize("NFKC", str(text or "")).strip()
+    if allowed_operands:
+        # Quotes around an exact ticket operand only delimit that word; other
+        # quotes and explicit report markers still frame the reply.
+        source = unquote_literal_spans(source, allowed_operands)
     source = re.sub(r"^\s*@\S+\s*", "", source, count=1)
     source = re.sub(r"^\s*(?:喵喵|键道)\s*", "", source, count=1)
     from .offered_options import is_force_assent
@@ -1882,6 +1908,19 @@ def front_insert_recommendation_copy(
     return "\n".join(lines)
 
 
+def occupant_shift_hint(word: str, candidates: Iterable[Any], occupied_words: dict) -> str:
+    """Name the reply that takes the first singly occupied candidate and shifts its occupant."""
+    for index, (code, occupied) in enumerate(candidates, start=1):
+        occupants = [
+            str(value or "").strip()
+            for value in occupied_words.get(code, [])
+            if str(value or "").strip()
+        ]
+        if occupied and len(occupants) == 1 and occupants[0] != word:
+            return f"要顺延占位词：「加入{index}，顺延 {occupants[0]}」"
+    return ""
+
+
 def single_word_candidate_footer(
     candidate_count: int,
     recommended_index: int = 0,
@@ -2136,6 +2175,10 @@ def render_server_backed_single_word_candidates(
     if include_controls and recommended:
         recommended_index = next((index for index, (code, _) in enumerate(normalized_candidates, start=1) if code == recommended), 0)
         lines.append(single_word_candidate_footer(len(normalized_candidates), recommended_index, tuple(index for index, (_, occupied) in enumerate(normalized_candidates, start=1) if not occupied)))
+        if reorder_recommendation is None and (
+            hint := occupant_shift_hint(normalized_word, normalized_candidates, occupied_words)
+        ):
+            lines.append(hint)
     return "\n".join(lines)
 
 

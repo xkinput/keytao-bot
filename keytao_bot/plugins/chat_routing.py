@@ -73,6 +73,7 @@ from ..utils.pending_confirmation import (
     pending_confirmation_copy,
     render_executable_suggestion,
     render_remediation_reply,
+    unquote_literal_spans,
     validated_front_insert_recommendation,
 )
 from .chat_adapters import (
@@ -1068,6 +1069,24 @@ def _pending_assent_phrase_for_state(
     return parse_pending_assent_phrase(message_text, allowed_operands=operands)
 
 
+def _faithful_remediation_command(
+    state: PendingState,
+    message_text: str,
+    submit_after: bool,
+) -> str:
+    """Offer plain assent only when the reply asked for nothing more.
+
+    A reply that also chose a candidate or shifted an occupant gets no
+    suggestion: bare 「加入」 would silently write the recommended code instead.
+    """
+    literal = re.sub(r"[?？\"'`“”‘’「」『』]", "", message_text)
+    literal = re.sub(r"(?:吗|么|嘛|呢|好不好|行不行)\s*[。.!！]*$", "", literal)
+    literal = _strip_command_message_prefixes(literal).strip()
+    if literal and _pending_assent_phrase_for_state(state, literal).matched:
+        return "加入并提交" if submit_after else "加入"
+    return ""
+
+
 def _pending_assent_rejection_response(
     state: PendingState,
     message_text: str,
@@ -1145,7 +1164,7 @@ def _pending_assent_rejection_response(
         word = str(state.args.get("word") or "").strip()
         live_words = (word,) if word else ()
     command = (
-        ("加入并提交" if assent.submit_after else "加入")
+        _faithful_remediation_command(state, message_text, assent.submit_after)
         if live_words and assent.rejection != "negation"
         else ""
     )
@@ -1789,6 +1808,27 @@ def _structural_pending_add_word_intent(
     state: PendingAddWord,
 ) -> Optional[MessageCommandIntent]:
     """Parse exact selectors advertised by a live add-word prompt."""
+    intent = _structural_pending_add_word_selector(message_text, state)
+    if intent is not None:
+        return intent
+    # Quotes around an exact ticket fact (the new word, a candidate code or a
+    # server-backed occupant) only delimit that literal; the reply then means
+    # exactly what its unquoted form means, under the same binding checks.
+    literals = (
+        state.word,
+        *(code for code, _occupied in state.candidates),
+        *(word for words in state.server_occupied_words.values() for word in words),
+    )
+    unquoted = unquote_literal_spans(message_text, literals)
+    if unquoted == message_text:
+        return None
+    return _structural_pending_add_word_selector(unquoted, state)
+
+
+def _structural_pending_add_word_selector(
+    message_text: str,
+    state: PendingAddWord,
+) -> Optional[MessageCommandIntent]:
     envelope = _whole_message_unquoted_source(message_text, (state.word,))
     if envelope is not None:
         message_text = envelope
