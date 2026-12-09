@@ -9813,6 +9813,10 @@ async def try_handle_model_entry_swap(
             "服务端无法为这两个词各锁定唯一的词库或草稿记录；"
             "本次未生成换位计划"
         )
+    conv_key = normalize_conversation_key((platform, user_id), space_key)
+    record = conversation_state_store.get_record(conv_key)
+    if record is not None and not record.execution_id and not _void_card_for_new_command(record, conv_key):
+        return "原候选无法安全释放，本次未执行。"
     return await _execute_entry_swap_plan(
         expected_words, resolved, platform, user_id, space_key, owner_label,
     )
@@ -12412,6 +12416,14 @@ async def _try_handle_code_list_reorder_command(
     )
 
 
+def _void_card_for_new_command(record, conv_key):
+    """A new command replaces the author's card: void it through 取消 and name it, as G8 does."""
+    if record is None or isinstance(record.state, PendingToolConfirm) and record.state.function_name == "keytao_submit_batch":
+        return True  # submit tickets keep their own path: adds keep them, replacements announce it
+    from .openai_chat import _current_turn_message, _void_replaced_ticket, get_history
+    return _void_replaced_ticket(_current_turn_message.get(""), record, get_history(conv_key))
+
+
 def _announce_replaced_submit(previous, conv_key, response):
     current = conversation_state_store.get_record(conv_key)
     if (
@@ -13840,6 +13852,8 @@ async def try_handle_model_command(request, platform, user_id, conv_key, space_k
     if request.code_selector:
         args["code_selector"] = request.code_selector
     args["digest"] = _understood_command_digest(args)
+    if not _void_card_for_new_command(record, conv_key):
+        return "原候选无法安全释放，本次未执行。"
     if not conversation_state_store.set(
         conv_key, PendingToolConfirm("keytao_understood_command", args),
         space_key=space_key, owner_label=owner_label,
@@ -13852,7 +13866,7 @@ async def try_handle_model_command(request, platform, user_id, conv_key, space_k
     return _announce_replaced_submit(record, conv_key, response)
 
 
-async def try_handle_model_command_options(options, explanation, conv_key, space_key, owner_label, *, word_code_choice=False, shift_options=False, require_shift_confirmation=False):
+async def try_handle_model_command_options(options, explanation, conv_key, space_key, owner_label, *, word_code_choice=False, shift_options=False, require_shift_confirmation=False, new_command=False):
     record = conversation_state_store.get_record(conv_key)
     args = {"options": [], **({"word_code_choice": True} if word_code_choice else {}),
             **({"shift_options": True} if shift_options else {}),
@@ -13869,6 +13883,8 @@ async def try_handle_model_command_options(options, explanation, conv_key, space
         args["options"].append(option)
     args["digest"] = _understood_command_digest(args)
     state = PendingToolConfirm("keytao_understood_command", args)
+    if new_command and record is not None and not record.execution_id and not _void_card_for_new_command(record, conv_key):
+        return "原候选无法安全释放，本次未执行。"
     if not conversation_state_store.set(conv_key, state, space_key=space_key, owner_label=owner_label):
         return "候选方案无法保存，本次未写入。"
     response = render_pending_understood_command(state)
@@ -14180,7 +14196,7 @@ async def execute_model_command_direct(request, named_words, platform, user_id, 
     if (
         record is not None
         and not (isinstance(record.state, PendingToolConfirm) and record.state.function_name == "keytao_submit_batch")
-        and (not conversation_state_store.begin_execution(record) or not conversation_state_store.complete_execution(record))
+        and (not conversation_state_store.begin_execution(record) or not _void_card_for_new_command(record, conv_key))
     ):
         return "原候选无法安全释放，本次未执行。"
     if request.op == "add":

@@ -54,6 +54,7 @@ _DISCOVERY = (
     ('tests.test_llm_policy', ()),
     ('tests.test_memory_safety', ()),
     ('tests.test_operation_request', ()),
+    ('tests.test_pending_reply_clarity', ()),
     ('tests.test_phrase_history', ()),
     ('tests.test_review_gate', ()),
     ('tests.test_add_and_select', ('tests.test_add_and_select.MultiwordRouteTests',)),

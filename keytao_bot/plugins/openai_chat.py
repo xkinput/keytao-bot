@@ -31,6 +31,7 @@ from ..harness.orchestrator import (
     _command_suggestions_match_pending_batch,
     build_system_prompt,
     matches_binding_remediation_reply,
+    trust_gate_reply,
 )
 from ..harness.conversation import (
     ConversationAddress,
@@ -1671,6 +1672,8 @@ async def get_ai_response_core(
     docs_guard_allowed: bool = True,
     help_turn: bool = False,
     lightweight_prompt: bool = False,
+    preserved_record: Optional[PendingStateRecord] = None,
+    released_for_new_command: bool = False,
 ) -> Optional[str]:
     """Call OpenAI-compatible API with function calling support.
 
@@ -1761,6 +1764,19 @@ async def get_ai_response_core(
                 fallback_context.user_id,
             )
 
+        # G8 entry, before the orchestrator picks the sandbox or the real store: a new
+        # write command voids the author's unanswered card, then writes go on. A tool-free
+        # conversation turn is chat and never voids one, nor does a turn that cannot write:
+        # once voided, mutations_allowed below is exactly W6 plus the grammar check in here.
+        if preserve_pending and released_for_new_command and not (
+            conversation_only or visual_context or _current_conversational_turn.get() is not None
+        ) and _void_ticket_for_new_write(
+            message, conversation_state_store.get_record(
+                memory_context.conversation_address if memory_context is not None
+                else ConversationAddress.private(platform, user_id)
+            ), history,
+        ):
+            preserve_pending, preserved_record = False, None
         orchestrator = AgentOrchestrator(
             client_factory=lambda: client_cls(
                 api_key=OPENAI_API_KEY,
@@ -1819,6 +1835,9 @@ async def get_ai_response_core(
             and not _authorization_grammar.looks_like_mutation_grammar_gap(message)
             and (help_turn or _authorization_grammar.is_usage_help_question(message))
         )
+        pending_block_reply = _pending_block_reply(
+            preserved_record or actor_record or _active_operation_state_record(actor_address), history,
+        ) if preserve_pending else ""
         result = await orchestrator.run(
             message=message,
             context=AgentRequestContext(
@@ -1836,6 +1855,7 @@ async def get_ai_response_core(
                 visual_image_count=visual_image_count,
                 mutations_allowed=mutations_allowed,
                 preserve_pending=preserve_pending,
+                pending_block_reply=pending_block_reply,
                 progress_reporter=progress_reporter,
                 resolved_advertised_words=resolved_advertised_words,
                 advertised_snapshot_token=advertised_snapshot_token,
@@ -1848,6 +1868,9 @@ async def get_ai_response_core(
             ),
             max_iterations=max_iterations,
         )
+        if pending_block_reply and str(result or "").startswith(pending_block_reply.split("\n", 1)[0]):
+            # The loop strips card links as model prose; the record-rendered refusal keeps them.
+            return trust_gate_reply(pending_block_reply, message)
         server_backed_query = orchestrator.is_server_backed_query_reply(result)
         if server_backed_query:
             _current_conversational_turn.set(None)
@@ -2423,6 +2446,135 @@ def _render_live_single_candidate_record(
     return rendered
 
 
+def _is_recent_write_pointer(record: Optional[PendingStateRecord]) -> bool:
+    """The silent post-write submit pointer: never shown as a card, nothing to answer."""
+    return bool(
+        record is not None
+        and isinstance(record.state, PendingToolConfirm)
+        and record.state.args.get("_recent_own_write") is True
+    )
+
+
+def _pending_block_reply(
+    record: Optional[PendingStateRecord],
+    history: Optional[List[Dict[str, Any]]],
+    reason: str = "当前还有待确认的操作",
+) -> str:
+    """Refuse this turn by showing the pending card as its owner saw it."""
+    if record is None or isinstance(record.state, (PendingTrustedWordRecord, PendingAdvertisedWordSets)):
+        # No ticket to answer (context records grant nothing): the turn was routed as a question or chat.
+        return "这条消息按提问处理，本次未写入。"
+    if record.execution_id:
+        # Its answer forms are spent; say what is running instead.
+        reason, card = "上一项操作正在执行", _chat_render._format_pending_state_details(record.state)
+    else:
+        card = _pending_card_text(record, history)
+    return trust_gate_reply(
+        _chat_routing.pending_refusal(
+            reason, _chat_routing._pending_owner_label(record), _pending_card_kind(record), card.strip(),
+        ),
+        _current_turn_message.get(""),
+    )
+
+
+def _pending_card_text(record: PendingStateRecord, history: Optional[List[Dict[str, Any]]]) -> str:
+    """The card as its owner saw it, with its own confirm/cancel forms."""
+    # The delivered card is the source of truth. A refusal binds like the card it
+    # carries, so either one found in history yields the original card text.
+    card = next((
+        _chat_routing.strip_pending_refusal_header(content) for row in reversed(history or [])
+        if row.get("role") == "assistant" and record.origin_prompt_digest
+        and _chat_routing._prompt_capability_digest(content := str(row.get("content") or "")) == record.origin_prompt_digest
+    ), "") or (
+        _render_live_shift_record(record)
+        or _render_live_single_candidate_record(record)
+        or _render_live_batch_record(record)
+        or _render_live_choice_record(record)
+        or _render_live_duplicate_record(record)
+        or _render_live_word_set_record(record)
+    )
+    if card:
+        return card
+    function_name = getattr(record.state, "function_name", "")
+    details = _chat_render._format_pending_state_details(record.state)
+    if function_name in {"keytao_choice_offer", "keytao_understood_command"}:
+        # Its own renderer rejected the sealed plan, so only 取消 still works.
+        return details + "\n可回复「取消」。"
+    return details + "\n" + _chat_render.pending_confirmation_copy_for_tool(function_name)
+
+
+def _void_ticket_for_new_write(
+    message: str,
+    record: Optional[PendingStateRecord],
+    history: Optional[List[Dict[str, Any]]],
+) -> bool:
+    """Void the author's live card for a new write command through the 取消 path."""
+    from ..harness.operation_request import understand_message
+
+    if (
+        record is None or record.execution_id
+        or not isinstance(record.state, (PendingAddWord, PendingToolConfirm))
+        # Submit tickets, the silent pointer included, keep their own path as in
+        # chat_commands._void_card_for_new_command: a live submit card stays and blocks the write.
+        or getattr(record.state, "function_name", "") == "keytao_submit_batch"
+        or not message_authorizes_mutation(message)
+        # Answer forms of this card stay answers, never a replacing command.
+        or understand_message(message, record.state).refers_to_pending is True
+        or _pending_tool_assent_intent(record.state, message) is not None
+    ):
+        return False
+    return _void_replaced_ticket(message, record, history)
+
+
+def _void_replaced_ticket(
+    message: str,
+    record: PendingStateRecord,
+    history: Optional[List[Dict[str, Any]]],
+) -> bool:
+    """Consume the record through the 取消 path; a real card is also named in this turn's reply."""
+    is_card = isinstance(record.state, (PendingAddWord, PendingToolConfirm)) and not _is_recent_write_pointer(record)
+    card = _pending_card_text(record, history) if is_card else ""
+    if not conversation_state_store.complete_execution(record):
+        return False
+    if not (is_card and _intent_gate.intent_gate(
+        message, record, None, rule="G8.new_write_replaces_ticket", outcome="rewrite",
+    ).rewritten):
+        return True
+    lines = [line.strip().removeprefix("- ") for line in card.splitlines() if line.strip()]
+    summary = (lines[0] + (lines[1] if lines[0].endswith("：") and len(lines) > 1 else "")).rstrip("。：")
+    head, sep, _rest = summary.partition("、")
+    if sep or len(head) > 30:
+        summary = head[:30] + "…"
+    deliveries = current_draft_delivery_claims.get()
+    if deliveries is not None:
+        deliveries.append({
+            "platform": record.owner_key.platform, "platformId": record.owner_key.actor_id,
+            "operationKind": "ticket_replacement",
+            "previousNonce": record.nonce, "notice": f"之前那张{_pending_card_kind(record)}（{summary}）已作废。",
+        })
+    return True
+
+
+def _pending_card_kind(record: PendingStateRecord) -> str:
+    state = record.state
+    function_name = getattr(state, "function_name", "")
+    if isinstance(state, PendingAddWord):
+        return "选编码卡片"
+    if function_name == "keytao_submit_batch" and state.args.get("_recent_own_write") is True:
+        return "未提交的草稿"
+    return {
+        "keytao_shift_phrase_code": "顺延调码确认",
+        "keytao_batch_add_to_draft": "写入草稿确认",
+        "keytao_create_phrase": "加词确认",
+        "keytao_remove_draft_item": "删除确认",
+        "keytao_batch_remove_draft_items": "删除确认",
+        "keytao_submit_batch": "提交确认",
+        "keytao_recall_batch": "撤回确认",
+        "keytao_choice_offer": "方案选择",
+        "keytao_understood_command": "指令确认",
+    }.get(function_name, "操作确认")
+
+
 def _reply_carries_live_candidate_state(
     response: str,
     record: Optional[PendingStateRecord],
@@ -2978,6 +3130,20 @@ def _enforce_candidate_reply_contract(
     return "没找到要执行的操作，本次未写入。"
 
 
+# No 「请发」/「回复」 lead: the advertised-command contract must not police this hint.
+UNCOMMITTED_DRAFT_NOTE = "尚未提交，还不会进审核或生效；要提交就发「提交」。"
+
+
+def _draft_write_changed(delta: Dict[str, Any]) -> bool:
+    """False only when the server says nothing changed: noWrite, or skipped items alone."""
+    if delta.get("noWrite") is True:
+        return False
+    return not (
+        delta.get("skipped")
+        and not (delta.get("writtenItems") or delta.get("updatedItems") or delta.get("receiptItemsUnavailable"))
+    )
+
+
 def _append_unreported_submit_status(
     prepared: str,
     deliveries: List[Dict[str, Any]],
@@ -2985,11 +3151,11 @@ def _append_unreported_submit_status(
     *,
     platform: Optional[str] = None,
 ) -> str:
-    """Never end a 提交 turn with a write receipt that is silent about the submit.
+    """Never end a draft-write turn silent about whether the draft was submitted.
 
-    An instruction that asks to submit is answered by exactly one of three
-    facts: the batch was submitted, a live ticket is still asking about it, or
-    the plain reason it was not submitted.
+    A write receipt is followed by exactly one of three facts: the batch was
+    submitted, a live ticket is still asking about it, or that it is not yet
+    submitted and how to submit it.
     """
     platform = platform or (normalize_conversation_key(conv_key).platform if conv_key is not None else "web")
     claim_text = prepared
@@ -3035,18 +3201,18 @@ def _append_unreported_submit_status(
             bare_result = prefix in _reply_copy.BARE_ACTION_CLAIM_PREFIXES and match.group() != _reply_copy.PENDING_REVIEW_CLAIM
             if current_action or bare_result:
                 return "本次没有可核验的对应操作成功回执，无法确认操作已完成；请查看草稿核对。"
-    if not claim_receipts["write"]:
-        return prepared
-    asked_to_submit = parse_pending_assent_phrase(_current_turn_message.get(""))
-    if (
-        not asked_to_submit.submit_after
-        or asked_to_submit.rejection
-        or asked_to_submit.cancel_requested
+    if not any(
+        receipt.get("operationKind") == "draft_write" and _draft_write_changed(receipt.get("writeReceipt") or {})
+        for receipt in deliveries
     ):
         return prepared
-    if any(receipt.get("operationKind") == "draft_submit" for receipt in deliveries):
+    if parse_pending_assent_phrase(_current_turn_message.get("")).cancel_requested:
         return prepared
-    if _reply_copy.has_submitted_draft_receipt(prepared):
+    if UNCOMMITTED_DRAFT_NOTE in prepared:
+        return prepared
+    # Only this turn's receipts say whether it was submitted; reply wording such
+    # as a warning that a word 「已入库」 does not.
+    if any(receipt.get("operationKind") in {"draft_submit", "dictionary_approval"} for receipt in deliveries):
         return prepared
     record = (
         conversation_state_store.get_record(conv_key)
@@ -3061,7 +3227,11 @@ def _append_unreported_submit_status(
         and _state.server_warning_ticket_is_complete(record.state)
     ):
         return prepared
-    return prepared + "\n本轮只写入草稿，尚未提交审核。"
+    lines = prepared.splitlines()
+    header = next((line for line in lines if line.startswith(("✅", "⚠️"))), "")
+    note = UNCOMMITTED_DRAFT_NOTE if "草稿" in header else "已写入草稿，" + UNCOMMITTED_DRAFT_NOTE
+    at = next((index for index, line in enumerate(lines) if line.startswith("草稿地址：")), len(lines))
+    return "\n".join([*lines[:at], note, *lines[at:]])
 
 
 def _prepare_user_facing_reply(
@@ -3188,13 +3358,16 @@ def _prepare_user_facing_reply(
     prepared = community_vote.prepare_delivery(prepared, memory_context)
     if platform == "qq":
         prepared = render_platform_public_links(prepared, platform)
+    notices = [
+        receipt.get("notice") for receipt in own_deliveries
+        if receipt.get("operationKind") == "ticket_replacement" and receipt.get("notice")
+    ][::-1]
     if live_record is not None and any(
         receipt.get("operationKind") == "ticket_replacement" and receipt.get("nonce") == live_record.nonce
         for receipt in own_deliveries
     ):
-        notice = "原待确认提交已取消，已改为以下新操作。"
-        if notice not in prepared:
-            prepared = notice + "\n" + prepared
+        notices.append("原待确认提交已取消，已改为以下新操作。")
+    notices = [notice for notice in dict.fromkeys(notices) if notice not in prepared]
     if (
         live_record is not None and not live_record.execution_id
         and _reply_copy.has_candidate_card(prepared)
@@ -3207,10 +3380,15 @@ def _prepare_user_facing_reply(
             "这次服务没有完成处理，本次未写入。",
         }:
             prepared = "\n".join(lines[1:]).lstrip()
+    # The card is judged without the notices above it, then bound with them as delivered.
+    card, prepared = prepared, "\n".join([*notices, prepared])
     if live_record is not None and not live_record.execution_id and (
+        # A refusal carries the card; the card keeps its own binding.
+        _chat_routing.strip_pending_refusal_header(card) == card
+    ) and (
         (
-            advertised_reply_contract(prepared).requires_live_state
-            and _advertised_reply_matches_live_record(prepared, live_record)
+            advertised_reply_contract(card).requires_live_state
+            and _advertised_reply_matches_live_record(card, live_record)
         )
         or (
             isinstance(response, ReviewedSelectionReply)
@@ -4016,6 +4194,8 @@ class TurnContext:
     scoped_pending_response: Optional[str] = None
     released_pending_turn: bool = False
     semantic_pending_released: bool = False
+    # The semantic route judged this message no answer to the author's ticket.
+    released_for_new_command: bool = False
     semantic_failure_visible: bool = False
     # Semantic parse failed on a live card for a message that does not look like a write:
     # answer read-only, never touch the card, and admit an unavailable service plainly.
@@ -5211,7 +5391,10 @@ async def _try_bound_pending_reply(ctx: TurnContext) -> bool:
     def unbound_answer() -> bool:
         if (canonical and (record.origin_prompt_digest or record.origin_message_id)
                 or affirmative and not _chat_routing._pending_assent_phrase_for_state(state, message).matched):
-            ctx.response = "这条回复未对应当前待确认操作；请引用当前候选消息后再回复。"
+            ctx.response = _pending_block_reply(
+                record, ctx.history if ctx.history is not None else get_history(ctx.conv_key),
+                "这条回复未对应当前待确认操作",
+            )
             ctx.scoped_pending_response = ctx.response
             ctx.operation_understood_early = True
             if ctx.reply_reference.is_reply:
@@ -5574,8 +5757,15 @@ async def _try_reviewed_operand_reply(ctx: TurnContext) -> bool:
     elif draft_operation_coordinator.find_for_actor((ctx.platform, ctx.user_id)) is not None:
         return False
     elif displacement is not None:
-        if record is not None and ctx.reply_reference.is_reply and not _verified_pending_reply(ctx, record):
-            response = "这条回复未对应当前待确认操作；请引用当前候选消息后再回复。"
+        if (
+            # Context records are not tickets: a quote need not answer them.
+            record is not None and not isinstance(record.state, (PendingTrustedWordRecord, PendingAdvertisedWordSets))
+            and ctx.reply_reference.is_reply and not _verified_pending_reply(ctx, record)
+        ):
+            response = _pending_block_reply(
+                record, ctx.history if ctx.history is not None else get_history(ctx.conv_key),
+                "这条回复未对应当前待确认操作",
+            )
         else:
             response = await _chat_commands.try_handle_reviewed_displacement(
                 displacement, ctx.platform, ctx.user_id, ctx.conv_key, ctx.space_key, ctx.owner_label,
@@ -6309,6 +6499,7 @@ async def _stage_understand_operation(ctx: TurnContext) -> bool:
             if "pending_release" in route_ops and validated.refers_to_pending is False and not closed_answer:
                 ctx.released_pending_turn = True
                 ctx.semantic_pending_released = True
+                ctx.released_for_new_command = True
                 ctx.current_pending_record = current_record
                 ctx.scoped_pending_state = ctx.scoped_pending_intent = ctx.scoped_pending_response = None
             elif (
@@ -6422,7 +6613,7 @@ async def _stage_understand_operation(ctx: TurnContext) -> bool:
                 return False
             if options:
                 response = await _chat_commands.try_handle_model_command_options(
-                    options, explanation, ctx.conv_key, ctx.space_key, ctx.owner_label,
+                    options, explanation, ctx.conv_key, ctx.space_key, ctx.owner_label, new_command=True,
                 )
             elif resolved is None:
                 response = explanation
@@ -8229,7 +8420,10 @@ async def _stage_handle_simple_word_query(ctx: TurnContext) -> bool:
     ):
         if ctx.response is None:
             if ctx.reply_reference.is_reply and not _verified_pending_reply(ctx, record):
-                ctx.response = "这条回复未对应当前待确认操作；请引用当前候选消息后再回复。"
+                ctx.response = _pending_block_reply(
+                    record, ctx.history if ctx.history is not None else get_history(ctx.conv_key),
+                    "这条回复未对应当前待确认操作",
+                )
             else:
                 ctx.response = await handle_pending_message_core(
                     ctx.normalized_message_text, ctx.platform, ctx.user_id, ctx.conv_key,
@@ -8432,7 +8626,12 @@ async def _stage_generate_ai_response(ctx: TurnContext) -> bool:
             ctx.memory_context,
             progress_reporter=report_progress,
             released_pending_turn=ctx.released_pending_turn,
-            preserve_pending=getattr(ctx, "semantic_pending_released", False),
+            preserve_pending=bool(
+                getattr(ctx, "semantic_pending_released", False)
+                and not _is_recent_write_pointer(ctx.current_pending_record)
+            ),
+            preserved_record=ctx.current_pending_record,
+            released_for_new_command=ctx.released_for_new_command,
             resolved_advertised_words=ctx.resolved_advertised_words,
             advertised_snapshot_token=ctx.advertised_snapshot_token,
             docs_guard_allowed=docs_guard_allowed,

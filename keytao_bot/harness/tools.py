@@ -809,6 +809,7 @@ class ToolContext:
     current_message: Optional[str] = None
     writes_allowed: bool = True
     preserve_pending: bool = False
+    pending_block_reply: str = ""
     # True only when this turn carries attachment/vision derived text.  It is
     # the one case where "the source cannot authorize writes" is the honest
     # explanation; a plain text turn is never blocked for that reason.
@@ -2096,7 +2097,8 @@ class ToolExecutor:
         ).vetoed:
             return policy_block(
                 BLOCK_REASON_PRESERVE_PENDING,
-                "当前还有待确认的操作，请先处理或取消，本次未写入。",
+                context.pending_block_reply
+                or "当前还有待确认的操作，请先处理或取消，本次未写入。",
             )
         message = context.current_message or ""
         multi_add = (

@@ -1,0 +1,629 @@
+"""Pending-card refusals name the card; draft writes say they are not submitted yet."""
+
+import json
+import os
+import socket
+import unittest
+from contextlib import ExitStack
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, patch
+
+from tests import test_state_machine as harness
+from tests.test_semantic_parser import FakeClient, raw_operation
+from eval.routing.replay_prod_cases import Replay
+
+from keytao_bot.utils import intent_gate as gate
+
+from keytao_bot.harness.state import (
+    DraftOperationCoordinator,
+    MemoryConversationStateStore,
+    PendingAddWord,
+    PendingToolConfirm,
+    create_pending_trusted_word_record,
+)
+
+GENERIC = "当前还有待确认的操作，请先处理或取消，本次未写入。"
+NOTE = "尚未提交，还不会进审核或生效；要提交就发「提交」。"
+BATCH = "0b0c0d0e-0000-4000-8000-000000000001"
+URL = f"https://keytao.vercel.app/batch/{BATCH}"
+# 2026-12-09 15:55 UTC, the numbered multi-op message that hit the generic refusal.
+INCIDENT = "1. 加词：示例\n2. 调整编码：荷马 hems"
+
+
+def call(name, arguments):
+    return SimpleNamespace(id="pr-" + name, type="function", function=SimpleNamespace(
+        name=name, arguments=json.dumps(arguments, ensure_ascii=False),
+    ))
+
+
+def shift_state():
+    return PendingToolConfirm("keytao_shift_phrase_code", {
+        "word": "基督徒", "target_code": "jdt", "batch_id": "b1",
+        "expected_content_version": 1, "confirmed_plan_digest": "a" * 64,
+        "_pending_display": {"shiftPlan": {
+            "word": "基督徒", "targetCode": "jdt",
+            "currentState": [{"word": "超导体", "code": "jdt"}, {"word": "基督徒", "code": "jdtv"}],
+            "proposedState": [{"word": "基督徒", "code": "jdt"}, {"word": "超导体", "code": "jdtv"}],
+            "shifted": [{"word": "基督徒", "fromCode": "jdtv", "toCode": "jdt"},
+                        {"word": "超导体", "fromCode": "jdt", "toCode": "jdtv"}],
+        }},
+    }, confirmation_source="server_warning")
+
+
+def pointer_state():
+    # Exactly the args chat_commands stores after a delivered draft write.
+    return PendingToolConfirm("keytao_submit_batch", {
+        "batch_id": BATCH, "_recent_own_write": True, "_recent_batch_ids": [BATCH],
+        "_recent_written_items": [{"id": 6285, "action": "Delete", "word": "和马", "code": "hems", "type": "Phrase"}],
+        "_recent_content_version": 3,
+    }, confirmation_source="local_preview")
+
+
+# (kind label, state, delivered card) for every pending kind that can block a turn.
+CARDS = (
+    ("选编码卡片", lambda: PendingAddWord("盖亚", "ghys", [("ghys", False), ("ghyso", False)]),
+     "「盖亚」候选编码：\n1. ghys — 空位\n2. ghyso — 空位\n回复「加入」或「加入并提交」用推荐码，或「取消」。"),
+    ("顺延调码确认", shift_state,
+     "将执行：「基督徒」jdtv → jdt、「超导体」jdt → jdtv。\n回复「确认」执行，或「取消」。"),
+    ("写入草稿确认", lambda: PendingToolConfirm("keytao_batch_add_to_draft", {"items": [
+        {"action": "Change", "oldWord": "将人们", "word": "匠人们", "code": "jrmv"}]}),
+     "批量替换：\n- 替换「将人们」→「匠人们」@ jrmv\n回复「确认」执行，或「取消」。"),
+    ("删除确认", lambda: PendingToolConfirm("keytao_batch_remove_draft_items", {"expected_targets": [
+        {"id": 7, "action": "Create", "word": "和马", "code": "hemsu", "type": "Phrase"}]}),
+     "删除草稿条目：\n- 「和马」@ hemsu（新增/词组）\n回复「确认」执行，或「取消」。"),
+    ("提交确认", lambda: PendingToolConfirm("keytao_submit_batch", {"batch_id": BATCH}),
+     f"提交草稿：\n- 「和马」→ hems\n草稿地址：{URL}\n回复「确认」执行，或「取消」。"),
+)
+
+
+class PendingReplyClarityTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        self.chat = harness.openai_chat_module
+        self.commands = harness.chat_commands_module
+        self.routing = harness.chat_routing_module
+        self.store = MemoryConversationStateStore()
+        self.memory = harness.ChatMemoryContext(
+            platform="qq", user_id="342076716", space_type="group",
+            space_id="10001", speaker_name="测试用户",
+        )
+        self.author = self.memory.conversation_address
+        for context in (
+            patch.dict(os.environ, {
+                "KEYTAO_SEMANTIC_ROUTE_OPS": "pending_release,pending_answer,query,chat,help,direct_exec",
+                "KEYTAO_SEMANTIC_SHADOW": "0",
+            }),
+            patch.object(self.chat, "OPENAI_API_KEY", "offline-key"),
+            patch.object(self.chat, "conversation_state_store", self.store),
+            patch.object(self.commands, "conversation_state_store", self.store),
+            patch.object(self.chat, "draft_operation_coordinator", DraftOperationCoordinator()),
+            patch.object(self.commands, "draft_operation_coordinator", DraftOperationCoordinator()),
+            patch.object(self.chat, "remember_conversation"),
+            patch.object(self.chat, "schedule_memory_compaction"),
+            patch.object(self.chat, "build_reply_context", AsyncMock(return_value="")),
+            patch.object(self.chat, "_finish_ai_chat_response", new_callable=AsyncMock),
+            patch.object(self.chat, "_record_agent_tool_receipt"),
+        ):
+            context.start()
+            self.addCleanup(context.stop)
+        token = harness.begin_turn_metrics("qq", "group")
+        self.addCleanup(harness.end_turn_metrics, token)
+
+    def seed(self, state, card):
+        self.store.set(self.author, state, owner_label="测试用户")
+        self.store.bind_origin_prompt_digest(self.author, self.routing._prompt_capability_digest(card))
+        return [{"role": "user", "content": "@喵喵 …"}, {"role": "assistant", "content": card}]
+
+    async def blocked_write(self, history, *, released=True):
+        """Run the production released-ticket model turn that tries a write."""
+        client = harness._FakeClient([
+            harness._FakeAIResponse("tool_calls", "", [call("keytao_shift_phrase_code", {"target_code": "hems", "word": "荷马"})]),
+            harness._FakeAIResponse("stop", "已处理。"),
+        ])
+        ctx = self.chat.TurnContext(
+            bot=None, event=None, platform="qq", user_id=self.author.actor_id,
+            message_text=INCIDENT, normalized_message_text=INCIDENT,
+            conv_key=self.author, space_key=self.author.space_key,
+            memory_context=self.memory, owner_label="测试用户", history=history,
+        )
+        ctx.command_intent_cache, ctx.command_intent_for = self.routing.command_intent_memoizer(
+            ctx.message_text, ctx.normalized_message_text,
+        )
+        ctx.released_pending_turn = ctx.semantic_pending_released = released
+        ctx.current_pending_record = self.store.get_record(self.author)
+        with (
+            patch.object(self.chat, "AsyncOpenAI", return_value=client),
+            patch.object(self.chat, "get_history", return_value=history),
+            patch.object(self.chat, "to_me", return_value=AsyncMock(return_value=True)),
+        ):
+            await self.chat._stage_generate_ai_response(ctx)
+        return str(ctx.response)
+
+    async def test_silent_submit_pointer_never_blocks_as_a_pending_card(self):
+        """Root cause of the incident refusal: the post-write pointer was treated as a card."""
+        history = self.seed(pointer_state(), f"✅ 已加入草稿：删除 和马 @ hems\n草稿地址：{URL}")
+        response = await self.blocked_write(history)
+        self.assertNotEqual(response, GENERIC)
+        self.assertNotIn("待确认", response)
+        # Past the pending gate: what remains is the message's own authorization verdict.
+        self.assertIn("还没有核对出可执行的词条和编码；本次未写入", response)
+        # The pointer survives, so a following 「提交」 still submits that batch.
+        record = self.store.get_record(self.author)
+        self.assertIsNotNone(record)
+        self.assertIs(record.state.args.get("_recent_own_write"), True)
+        self.assertEqual(record.state.args["batch_id"], BATCH)
+
+    async def test_every_pending_kind_refusal_shows_owner_kind_and_card(self):
+        for kind, make_state, card in CARDS:
+            with self.subTest(kind=kind):
+                self.store.delete(self.author)
+                response = await self.blocked_write(self.seed(make_state(), card))
+                self.assertNotEqual(response, GENERIC)
+                self.assertIn(f"测试用户 的{kind}", response)
+                self.assertIn(card, response)
+                self.assertIn("「取消」", response)
+                self.assertIn("本次未写入", response)
+
+    async def test_card_missing_from_history_is_rendered_from_the_record(self):
+        state = shift_state()
+        self.store.set(self.author, state, owner_label="测试用户")
+        response = await self.blocked_write([])
+        self.assertIn("测试用户 的顺延调码确认", response)
+        for fragment in ("基督徒", "超导体", "jdt", "jdtv", "「取消」"):
+            self.assertIn(fragment, response)
+
+    async def test_delivered_refusal_keeps_the_card_on_both_platforms(self):
+        for platform in ("qq", "telegram"):
+            with self.subTest(platform=platform):
+                memory = harness.ChatMemoryContext(
+                    platform=platform, user_id="342076716", space_type="group",
+                    space_id="10001", speaker_name="测试用户",
+                )
+                address = memory.conversation_address
+                _kind, make_state, card = CARDS[1]
+                self.store.set(address, make_state(), owner_label="测试用户")
+                record = self.store.get_record(address)
+                refusal = self.chat._pending_block_reply(record, [{"role": "assistant", "content": card}])
+                token = self.chat.current_draft_delivery_claims.set([])
+                try:
+                    delivered = self.chat._prepare_user_facing_reply(refusal, memory)
+                finally:
+                    self.chat.current_draft_delivery_claims.reset(token)
+                print(f"\n[{platform}] refusal:\n{delivered}")
+                self.assertIn("测试用户 的顺延调码确认", delivered)
+                self.assertIn("「基督徒」jdtv → jdt", delivered)
+                self.assertIn("回复「确认」执行，或「取消」。", delivered)
+
+    def deliver(self, text, memory):
+        token = self.chat.current_draft_delivery_claims.set([])
+        try:
+            return self.chat._prepare_user_facing_reply(text, memory)
+        finally:
+            self.chat.current_draft_delivery_claims.reset(token)
+
+    async def test_repeated_refusals_keep_one_header_and_both_quotes_bind(self):
+        _kind, make_state, card = CARDS[1]
+        for platform in ("qq", "telegram"):
+            with self.subTest(platform=platform):
+                memory = harness.ChatMemoryContext(
+                    platform=platform, user_id="342076716", space_type="group",
+                    space_id="10001", speaker_name="测试用户",
+                )
+                address = memory.conversation_address
+                self.store.set(address, make_state(), owner_label="测试用户")
+                self.store.bind_origin_prompt_digest(address, self.routing._prompt_capability_digest(card))
+                record = self.store.get_record(address)
+                self.store.bind_origin_message_ids(record, ["100"])
+                history, quotes = [{"role": "assistant", "content": card}], [("100", card)]
+                for attempt in range(3):
+                    delivered = self.deliver(self.chat._pending_block_reply(record, history), memory)
+                    self.assertEqual(delivered.count("本次未写入："), 1, delivered)
+                    self.assertTrue(delivered.endswith(card), delivered)
+                    # QQ binds each delivered message id the same way it binds the card's.
+                    bound = self.chat._pending_reply_record(delivered, memory)
+                    if platform == "qq":
+                        self.assertIs(bound, record)
+                        self.chat._bind_pending_reply_message_ids(bound, {"message_id": f"10{attempt + 1}"})
+                    history.append({"role": "assistant", "content": delivered})
+                    quotes.append((f"10{attempt + 1}", delivered))
+                self.assertEqual(record.origin_prompt_digest, self.routing._prompt_capability_digest(card))
+                for message_id, text in quotes:
+                    reference = harness.ReplyReferenceInfo(
+                        is_reply=True, is_to_bot=True, text=text, message_id=message_id,
+                    )
+                    self.assertTrue(self.routing._verified_bot_reply_matches_record(reference, record), text)
+                    # An unquoted answer checks the latest bot message the same way.
+                    self.assertEqual(self.routing._prompt_capability_digest(text), record.origin_prompt_digest)
+
+    async def test_records_without_answer_forms_never_offer_confirm(self):
+        records = (
+            ("context word", create_pending_trusted_word_record("和马", "hems", "Phrase"), ()),
+            ("broken plan", PendingToolConfirm("keytao_understood_command", {"command_text": "加词 盖亚 ghys"}),
+             ("测试用户 的指令确认", "加词 盖亚 ghys", "可回复「取消」。")),
+            ("broken choice", PendingToolConfirm("keytao_choice_offer", {
+                "_choice_reason": "「盖亚」已在词库", "options": [{"label": "A", "description": "保留 ghys"}]}),
+             ("测试用户 的方案选择", "「盖亚」已在词库", "A. 保留 ghys", "可回复「取消」。")),
+        )
+        for name, state, fragments in records:
+            with self.subTest(record=name):
+                self.store.delete(self.author)
+                self.store.set(self.author, state, owner_label="测试用户")
+                response = self.chat._pending_block_reply(self.store.get_record(self.author), [])
+                self.assertNotIn("「确认」", response)
+                self.assertNotIn("待确认\n", response)
+                self.assertIn("本次未写入", response)
+                for fragment in fragments:
+                    self.assertIn(fragment, response)
+
+    async def test_quote_never_refuses_a_displacement_for_a_context_record(self):
+        self.store.set(self.author, create_pending_trusted_word_record("和马", "hems", "Phrase"), owner_label="测试用户")
+        ctx = self.chat.TurnContext(
+            bot=None, event=None, platform="qq", user_id=self.author.actor_id,
+            message_text="顶替", normalized_message_text="顶替",
+            conv_key=self.author, space_key=self.author.space_key,
+            memory_context=self.memory, owner_label="测试用户", history=[],
+            reply_reference=harness.ReplyReferenceInfo(
+                is_reply=True, is_to_bot=True, text="Another unrelated bot message", message_id="999",
+            ),
+        )
+        with (
+            patch.object(self.commands, "parse_reviewed_displacement", return_value=object()),
+            patch.object(self.commands, "try_handle_reviewed_displacement", AsyncMock(return_value="DISPLACED")),
+        ):
+            await self.chat._try_reviewed_operand_reply(ctx)
+        self.assertEqual(ctx.response, "DISPLACED")
+
+    async def new_write(self, message, *, released_for_new_command=True, record=None, nonwrite_route="", history=None):
+        """A turn the semantic route released to the model, which then tries a write."""
+        client = harness._FakeClient([
+            harness._FakeAIResponse("tool_calls", "", [call("keytao_create_phrase", {"word": "盖亚", "code": "ghys"})]),
+            harness._FakeAIResponse("stop", "已处理。"),
+        ])
+        ctx = self.chat.TurnContext(
+            bot=None, event=None, platform="qq", user_id=self.author.actor_id,
+            message_text=message, normalized_message_text=message,
+            conv_key=self.author, space_key=self.author.space_key,
+            memory_context=self.memory, owner_label="测试用户", history=history or [{"role": "assistant", "content": CARDS[1][2]}],
+        )
+        ctx.command_intent_cache, ctx.command_intent_for = self.routing.command_intent_memoizer(message, message)
+        ctx.released_pending_turn = ctx.semantic_pending_released = True
+        ctx.released_for_new_command = released_for_new_command
+        ctx.semantic_nonwrite_route = nonwrite_route
+        ctx.current_pending_record = record or self.store.get_record(self.author)
+        tool = AsyncMock(return_value={"success": False, "message": "offline"})
+        claims = self.chat.current_draft_delivery_claims.set([])
+        try:
+            with (
+                patch.object(self.chat, "AsyncOpenAI", return_value=client),
+                patch.object(self.chat, "get_history", return_value=ctx.history),
+                patch.object(self.commands.tool_executor, "_invoke_effective_tool", tool),
+            ):
+                await self.chat._stage_generate_ai_response(ctx)
+            delivered = self.chat._prepare_user_facing_reply(str(ctx.response), self.memory)
+        finally:
+            self.chat.current_draft_delivery_claims.reset(claims)
+        return delivered, tool
+
+    async def test_new_write_command_voids_the_card_and_runs(self):
+        _kind, make_state, card = CARDS[1]
+        self.seed(make_state(), card)
+        with patch.object(gate, "_logger") as logger:
+            delivered, tool = await self.new_write("加词 盖亚 ghys")
+        self.assertIn("[rule_usage] rule=G8.new_write_replaces_ticket outcome=rewrite",
+                      [entry.args[0] for entry in logger.info.call_args_list])
+        self.assertIsNone(self.store.get_record(self.author))
+        self.assertEqual([entry.args[0] for entry in tool.await_args_list], ["keytao_create_phrase"])
+        self.assertTrue(delivered.startswith("之前那张顺延调码确认（将执行：「基督徒」jdtv → jdt…）已作废。\n"), delivered)
+        self.assertNotIn("本次未写入：", delivered)
+        print(f"\n[qq] replaced:\n{delivered}")
+
+    async def test_card_survives_what_is_not_a_new_write_command(self):
+        _kind, make_state, card = CARDS[1]
+        cases = (
+            ("confirm form", "确认并提交", True),   # the card's own confirm-and-submit answer
+            ("cancel form", "撤销", True),           # answers the card like 取消
+            ("named confirm", "确认顺延", True),     # names this card's operation
+            ("question", "荷马怎么打？", True),
+            ("chat route", "加词 盖亚 ghys", False),  # released as a question/chat, not a new command
+        )
+        for name, message, flagged in cases:
+            with self.subTest(case=name):
+                self.store.delete(self.author)
+                self.seed(make_state(), card)
+                record = self.store.get_record(self.author)
+                delivered, tool = await self.new_write(message, released_for_new_command=flagged)
+                self.assertIs(self.store.get_record(self.author), record)
+                self.assertNotIn("已作废", delivered)
+                tool.assert_not_awaited()
+
+    async def test_new_write_never_voids_another_users_card(self):
+        _kind, make_state, card = CARDS[1]
+        other = harness.ChatMemoryContext(
+            platform="qq", user_id="other-user", space_type="group", space_id="10001", speaker_name="别人",
+        ).conversation_address
+        self.store.set(other, make_state(), owner_label="别人")
+        theirs = self.store.get_record(other)
+        delivered, _tool = await self.new_write("加词 盖亚 ghys", record=theirs)
+        self.assertIs(self.store.get_record(other), theirs)
+        self.assertIsNone(theirs.execution_id or None)
+        self.assertNotIn("已作废", delivered)
+
+    async def test_fast_path_command_voids_the_card_and_says_so_even_when_it_fails(self):
+        _kind, make_state, card = CARDS[1]
+        for message, raw, writes in (
+            ("加词 午时 wj", raw_operation(op="add", operands=["午时"], codes=["wj"]), [("keytao_create_phrase", "午时")]),
+            ("清空草稿", raw_operation(op="draft_clear", operands=[], codes=[]), []),  # the clear itself fails
+        ):
+            with self.subTest(message=message):
+                replay = Replay({
+                    "sender": "owner", "candidate_facts": {"午时": {"recommended": "wj", "codes": ["wj", "wja"], "pinyin": "wu shi"}},
+                    "draft": [{"action": "Create", "word": "发薪日", "code": "fxra", "type": "Phrase"}],
+                    "live_ticket": {"type": "tool", "function_name": "keytao_shift_phrase_code", "args": make_state().args, "prompt": card},
+                }, harness, FakeClient)
+                with ExitStack() as stack:
+                    for context in replay.patches():
+                        stack.enter_context(context)
+                    stack.enter_context(patch.object(socket.socket, "connect", side_effect=AssertionError("Offline only")))
+                    logger = stack.enter_context(patch.object(gate, "_logger"))
+                    stack.enter_context(patch.dict(gate._SEEN_BY_TURN, clear=True))
+                    await replay.seed()
+                    claims = self.chat.current_draft_delivery_claims.set([])
+                    try:
+                        await replay.turn({"message": message, "to_me": True}, raw)
+                        delivered = self.chat._prepare_user_facing_reply(replay.last_response, replay.memory)
+                    finally:
+                        self.chat.current_draft_delivery_claims.reset(claims)
+                self.assertIsNone(replay.store.get_record(replay.author))
+                self.assertIn("[rule_usage] rule=G8.new_write_replaces_ticket outcome=rewrite",
+                              [entry.args[0] for entry in logger.info.call_args_list])
+                self.assertTrue(delivered.startswith("之前那张顺延调码确认（将执行：「基督徒」jdtv → jdt…）已作废。\n"), delivered)
+                self.assertEqual([(name, args.get("word")) for name, args in replay.writes], writes)
+                print(f"\n[qq] fast path {message}:\n{delivered}")
+
+    async def test_card_after_a_void_notice_still_answers_plain_and_quoted(self):
+        _kind, make_state, card = CARDS[1]
+        for quoted in (False, True):
+            with self.subTest(quoted=quoted):
+                replay = Replay({
+                    "sender": "owner", "dictionary": [{"word": "荷马", "code": "hems", "type": "Phrase"}],
+                    "live_ticket": {"type": "tool", "function_name": "keytao_shift_phrase_code", "args": make_state().args, "prompt": card},
+                }, harness, FakeClient)
+
+                def remember(key, memory, message, response, replay=replay):
+                    # As remember_conversation does: history keeps the delivered reply.
+                    replay.history.extend([{"role": "user", "content": message}, {
+                        "role": "assistant", "content": self.chat._prepare_user_facing_reply(str(response), memory),
+                    }])
+
+                with ExitStack() as stack:
+                    for context in replay.patches():
+                        stack.enter_context(context)
+                    stack.enter_context(patch.object(socket.socket, "connect", side_effect=AssertionError("Offline only")))
+                    stack.enter_context(patch.object(self.chat, "remember_conversation", side_effect=remember))
+                    await replay.seed()
+                    claims = self.chat.current_draft_delivery_claims.set([])
+                    try:
+                        await replay.turn({"message": "把荷马顺延到hems", "to_me": True}, raw_operation(
+                            op="move", operands=["荷马"], codes=["hems"], confidence="medium"))
+                        delivered = self.chat._prepare_user_facing_reply(replay.last_response, replay.memory)
+                    finally:
+                        self.chat.current_draft_delivery_claims.reset(claims)
+                    replacement = replay.store.get_record(replay.author)
+                    self.assertEqual(delivered.splitlines()[0], "之前那张顺延调码确认（将执行：「基督徒」jdtv → jdt…）已作废。")
+                    self.assertEqual(replacement.state.function_name, "keytao_understood_command")
+                    self.assertEqual(replacement.origin_prompt_digest, self.chat._chat_routing._prompt_capability_digest(delivered))
+                    replay.prompt = delivered  # what the author sees, and quotes
+                    replay.calls.clear()
+                    await replay.turn({"message": "确认", "to_me": True, **({"quote_target": "ticket"} if quoted else {})},
+                                      raw_operation(op="confirm", operands=[], codes=[], refers_to_pending=True))
+                self.assertIsNot(replay.store.get_record(replay.author), replacement)
+                self.assertIn("keytao_list_draft_items", [name for name, _args in replay.calls])
+
+    async def test_chat_never_voids_the_card_even_when_it_reads_like_a_write(self):
+        message = "喵喵 删了吧哈哈"  # keyword-only (not @), reads like a write, the model reads chat
+        self.assertTrue(self.chat.message_authorizes_mutation(message))
+        _kind, make_state, card = CARDS[1]
+        # Whole route: the tool-free conversation route answers it and the card stays.
+        replay = Replay({
+            "sender": "owner",
+            "live_ticket": {"type": "tool", "function_name": "keytao_shift_phrase_code", "args": make_state().args, "prompt": card},
+        }, harness, FakeClient)
+
+        class Model(harness._FakeClient):
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *exc):
+                return False
+
+        model = Model([harness._FakeAIResponse("stop", "哈哈，那就先放着。")])
+        core = self.chat.get_ai_response_core  # the real one, under Replay's stub
+        with ExitStack() as stack:
+            for context in replay.patches():
+                stack.enter_context(context)
+            stack.enter_context(patch.object(socket.socket, "connect", side_effect=AssertionError("Offline only")))
+            stack.enter_context(patch.object(self.chat, "get_ai_response_core", core))
+            stack.enter_context(patch.object(self.chat, "AsyncOpenAI", return_value=model))
+            logger = stack.enter_context(patch.object(gate, "_logger"))
+            await replay.seed()
+            claims = self.chat.current_draft_delivery_claims.set([])
+            try:
+                await replay.turn({"message": message, "to_me": False}, raw_operation(op="chat", operands=[], codes=[], frame="none"))
+                delivered = self.chat._prepare_user_facing_reply(replay.last_response, replay.memory)
+            finally:
+                self.chat.current_draft_delivery_claims.reset(claims)
+        self.assertEqual(delivered, "哈哈，那就先放着。")
+        self.assertEqual([call.get("tools") for call in model.completions.calls], [None])
+        self.assertIs(replay.store.get_record(replay.author), replay.prior_record)
+        self.assertNotIn("[rule_usage] rule=G8.new_write_replaces_ticket outcome=rewrite",
+                         [entry.args[0] for entry in logger.info.call_args_list])
+        # The G8 entry itself: a conversation-only turn never voids, even when released as new.
+        self.seed(make_state(), card)
+        record = self.store.get_record(self.author)
+        with patch.object(gate, "_logger") as logger:
+            delivered, tool = await self.new_write(message, nonwrite_route="chat")
+        self.assertIs(self.store.get_record(self.author), record)
+        self.assertNotIn("已作废", delivered)
+        self.assertNotIn("[rule_usage] rule=G8.new_write_replaces_ticket outcome=rewrite",
+                         [entry.args[0] for entry in logger.info.call_args_list])
+        tool.assert_not_awaited()
+
+    async def test_new_write_never_voids_an_executing_card(self):
+        _kind, make_state, card = CARDS[1]
+        self.seed(make_state(), card)
+        record = self.store.get_record(self.author)
+        self.assertTrue(self.store.begin_execution(record))
+        delivered, tool = await self.new_write("加词 盖亚 ghys")
+        self.assertIs(self.store.get_record(self.author), record)
+        self.assertIn("正在执行（测试用户 的顺延调码确认）", delivered)
+        self.assertNotIn("已作废", delivered)
+        tool.assert_not_awaited()
+
+    async def test_new_write_keeps_a_live_submit_card_and_refuses_the_write(self):
+        """Submit cards keep their own path, as chat_commands._void_card_for_new_command does."""
+        kind, make_state, card = CARDS[4]
+        record_history = self.seed(make_state(), card)
+        record = self.store.get_record(self.author)
+        with patch.object(gate, "_logger") as logger:
+            delivered, tool = await self.new_write("加词 盖亚 ghys", history=record_history)
+        self.assertIs(self.store.get_record(self.author), record)
+        self.assertFalse(record.execution_id)
+        self.assertNotIn("已作废", delivered)
+        self.assertNotIn("[rule_usage] rule=G8.new_write_replaces_ticket outcome=rewrite",
+                         [entry.args[0] for entry in logger.info.call_args_list])
+        tool.assert_not_awaited()
+        self.assertIn(f"测试用户 的{kind}", delivered)
+        self.assertIn(card.split("\n草稿地址")[0], delivered)  # delivery rewrites the link host
+        self.assertIn("本次未写入", delivered)
+
+    async def test_turn_that_cannot_write_never_voids_the_card(self):
+        """W6: an image turn cannot write, so voiding there would lose the card and write nothing."""
+        _kind, make_state, card = CARDS[1]
+        history = self.seed(make_state(), card)
+        record = self.store.get_record(self.author)
+        client = harness._FakeClient([
+            harness._FakeAIResponse("tool_calls", "", [call("keytao_create_phrase", {"word": "盖亚", "code": "ghys"})]),
+            harness._FakeAIResponse("stop", "已处理。"),
+        ])
+        tool = AsyncMock(return_value={"success": False, "message": "offline"})
+        with (
+            patch.object(self.chat, "AsyncOpenAI", return_value=client),
+            patch.object(self.commands.tool_executor, "_invoke_effective_tool", tool),
+            patch.object(gate, "_logger") as logger,
+        ):
+            await self.chat.get_ai_response_core(
+                "加词 盖亚 ghys", "qq", self.author.actor_id, history, "", self.memory,
+                visual_context="图片文字：加词 盖亚 ghys", visual_image_count=1,
+                preserve_pending=True, preserved_record=record, released_for_new_command=True,
+            )
+        self.assertIs(self.store.get_record(self.author), record)
+        self.assertFalse(record.execution_id)
+        self.assertNotIn("[rule_usage] rule=G8.new_write_replaces_ticket outcome=rewrite",
+                         [entry.args[0] for entry in logger.info.call_args_list])
+        tool.assert_not_awaited()
+
+    async def test_executing_record_says_it_is_running_not_how_to_confirm(self):
+        _kind, make_state, card = CARDS[1]
+        history = self.seed(make_state(), card)
+        record = self.store.get_record(self.author)
+        self.assertTrue(self.store.begin_execution(record))
+        response = self.chat._pending_block_reply(record, history)
+        self.assertIn("正在执行（测试用户 的顺延调码确认）", response)
+        self.assertIn("「基督徒」jdtv → jdt", response)
+        self.assertNotIn("「确认」", response)
+
+
+def write_receipt(items, user_id="342076716", platform="qq"):
+    return {
+        "platform": platform, "platformId": user_id, "operationKind": "draft_write",
+        "fingerprint": "f-" + items[0]["word"], "toolName": "keytao_batch_add_to_draft", "batchId": BATCH,
+        "writeReceipt": {"success": True, "batchId": BATCH, "batchUrl": URL, "contentVersion": 4,
+                         "writtenItems": items, "updatedItems": []},
+    }
+
+
+def item(identity, word, code, action="Create"):
+    return {"id": identity, "action": action, "word": word, "code": code, "type": "Phrase"}
+
+
+WRITES = (
+    ("加词", "✅ 已加入草稿：盖亚 ghys", [item(1, "盖亚", "ghys")], "加入"),
+    ("删词", "✅ 已加入草稿：删除 和马 @ hems", [item(2, "和马", "hems", "Delete")], "删词 和马"),
+    ("改码", "✅ 已加入草稿", [item(3, "荷马", "hemsi", "Delete"), item(4, "荷马", "hems")], "荷马 改为 hems"),
+    ("前移", "✅ 操作已完成", [item(5, "基督徒", "jdtv", "Delete"), item(6, "基督徒", "jdt"),
+                              item(7, "超导体", "jdt", "Delete"), item(8, "超导体", "jdtv")], "基督徒 前移"),
+    ("顺延", "✅ 已按确认计划写入草稿", [item(9, "盖亚", "ghys"), item(10, "改呀", "ghys", "Delete"),
+                                     item(11, "改呀", "ghyso")], "加入1，顺延"),
+    ("复合", "✅ 已加入草稿", [item(12, "盖亚", "ghys"), item(13, "和马", "hems", "Delete")], "加词 盖亚，删词 和马"),
+)
+
+
+class UncommittedDraftNoteTests(unittest.TestCase):
+    def setUp(self):
+        self.chat = harness.openai_chat_module
+        self.store = MemoryConversationStateStore()
+        for context in (
+            patch.object(self.chat, "conversation_state_store", self.store),
+            patch.object(self.chat, "draft_operation_coordinator", DraftOperationCoordinator()),
+        ):
+            context.start()
+            self.addCleanup(context.stop)
+
+    def deliver(self, text, receipts, message, platform="qq"):
+        memory = harness.ChatMemoryContext(
+            platform=platform, user_id="342076716", space_type="group",
+            space_id="10001", speaker_name="测试用户",
+        )
+        token = self.chat.current_draft_delivery_claims.set(receipts)
+        turn = self.chat._current_turn_message.set(message)
+        try:
+            # Production prepares the same reply twice (history write, then send).
+            return self.chat._prepare_user_facing_reply(
+                self.chat._prepare_user_facing_reply(text, memory), memory,
+            )
+        finally:
+            self.chat._current_turn_message.reset(turn)
+            self.chat.current_draft_delivery_claims.reset(token)
+
+    def test_each_write_kind_says_not_submitted_and_how(self):
+        for kind, header, items, message in WRITES:
+            for platform in ("qq", "telegram"):
+                with self.subTest(kind=kind, platform=platform):
+                    reply = self.deliver(header, [write_receipt(items, platform=platform)], message, platform)
+                    if kind == "加词":
+                        print(f"\n[{platform}] write:\n{reply}")
+                    lines = reply.splitlines()
+                    self.assertEqual(reply.count(NOTE), 1, reply)
+                    note = next(i for i, line in enumerate(lines) if NOTE in line)
+                    self.assertIn("草稿", lines[0] + lines[note])
+                    link = next(i for i, line in enumerate(lines) if line.startswith("草稿地址："))
+                    self.assertLess(note, link)
+                    self.assertIn(BATCH, lines[link])
+
+    def test_same_turn_submit_reports_submitted_without_the_note(self):
+        receipts = [write_receipt([item(1, "盖亚", "ghys")]), {
+            "platform": "qq", "platformId": "342076716", "operationKind": "draft_submit",
+            "fingerprint": "s", "toolName": "keytao_submit_batch", "batchId": BATCH,
+        }]
+        reply = self.deliver("✅ 已加入草稿：盖亚 ghys", receipts, "加词 盖亚，加入并提交")
+        self.assertIn("已提交审核", reply)
+        self.assertNotIn(NOTE, reply)
+
+    def test_warning_that_mentions_the_dictionary_keeps_the_note(self):
+        reply = self.deliver(
+            "✅ 已加入草稿：盖亚 ghys\n⚠️ 「盖亚」已入库，编码重复",
+            [write_receipt([item(1, "盖亚", "ghys")])], "加词 盖亚 ghys",
+        )
+        self.assertEqual(reply.count(NOTE), 1, reply)
+
+    def test_no_write_or_skipped_only_adds_no_note(self):
+        for name, extra in (("noWrite", {"noWrite": True}), ("skipped", {"skipped": [{"word": "盖亚", "reason": "duplicate"}]})):
+            with self.subTest(result=name):
+                receipt = write_receipt([item(1, "盖亚", "ghys")])
+                receipt["writeReceipt"].update(writtenItems=[], **extra)
+                reply = self.deliver("ℹ️ 草稿里已有「盖亚」ghys，未重复写入。", [receipt], "加词 盖亚")
+                self.assertNotIn(NOTE, reply)
+                self.assertNotIn("已写入草稿", reply)
+
+
+if __name__ == "__main__":
+    unittest.main()

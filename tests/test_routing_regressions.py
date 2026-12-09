@@ -72,6 +72,7 @@ from tests.helpers import (
     QueryPrecedenceTests_delivered,
     QueryPrecedenceTests_tool,
     REAL_CORE,
+    REFUSAL,
     Replay,
     SHANGHAI,
     ScenarioAssertionError,
@@ -1546,7 +1547,7 @@ class B9CancelTests(unittest.IsolatedAsyncioTestCase):
             await replay.turn({"message": "换 2", "to_me": True}, raw_operation(
                 op="select_candidate", operands=[], codes=[], frame="direct", refers_to_pending=True,
             ))
-            self.assertEqual(replay.last_response, "这条回复未对应当前待确认操作；请引用当前候选消息后再回复。")
+            self.assertRegex(replay.last_response, REFUSAL)
             self.assertIs(replay.store.get_record(replay.author), record)
             self.assertEqual(replay.calls, [])
             self.assertEqual(replay.writes, [])
@@ -1716,7 +1717,7 @@ class B9RoutingSpeedTests(unittest.IsolatedAsyncioTestCase):
                     patch.object(chat, "AsyncOpenAI", return_value=client),
                 ):
                     self.assertFalse(await chat._stage_understand_operation_early(ctx))
-                self.assertEqual(ctx.scoped_pending_response, "这条回复未对应当前待确认操作；请引用当前候选消息后再回复。")
+                self.assertRegex(ctx.scoped_pending_response, REFUSAL)
                 self.assertIs(store.get_record(author), record)
                 client.create.assert_not_awaited()
 

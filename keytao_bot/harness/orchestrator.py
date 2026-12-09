@@ -454,6 +454,12 @@ def matches_binding_remediation_reply(reply: object, message: str) -> bool:
     return _binding_remediation_reply.get() == (current_turn_id(), message, str(reply or ""))
 
 
+def trust_gate_reply(reply: str, message: str) -> str:
+    """Deliver this turn's record-rendered refusal verbatim, like a retry command."""
+    _binding_remediation_reply.set((current_turn_id(), message, str(reply or "")))
+    return reply
+
+
 _FUTURE_BATCH_ASSENT_OFFER_RE = re.compile(
     r"(?:"
     r"(?:末尾|最后|结尾)[^\r\n]{0,48}(?:说明|注明|写明)[^\r\n]{0,32}"
@@ -710,6 +716,7 @@ class AgentRequestContext:
     help_turn: bool = False
     lightweight_prompt: bool = False
     preserve_pending: bool = False
+    pending_block_reply: str = ""
 
     @property
     def actor_key(self) -> tuple:
@@ -2642,6 +2649,7 @@ class AgentOrchestrator:
                         and not bool(context.visual_context)
                     ),
                     preserve_pending=context.preserve_pending,
+                    pending_block_reply=context.pending_block_reply,
                     attachment_context=bool(context.visual_context),
                     trusted_codes_by_word=trusted_codes_by_word,
                     trusted_word_lookup_codes_by_word=(

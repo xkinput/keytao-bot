@@ -4029,8 +4029,22 @@ def _describe_pending_ticket_choice(
     return _describe_pending_state(state)
 
 
+# A pending refusal is one header line wrapped around the card it refuses for.
+_PENDING_REFUSAL_HEADER_RE = re.compile(r"\A[^\n]*（[^\n]+ 的[^\n]+），本次未写入：\n")
+
+
+def pending_refusal(reason: str, owner: str, kind: str, card: str) -> str:
+    return f"{reason}（{owner} 的{kind}），本次未写入：\n{card}"
+
+
+def strip_pending_refusal_header(text: str) -> str:
+    return _PENDING_REFUSAL_HEADER_RE.sub("", str(text or ""), count=1)
+
+
 def _prompt_capability_digest(text: str) -> str:
     normalized = re.sub(r"^\s*@\S+\s*", "", str(text or ""), count=1)
+    # A refusal binds exactly like the card it carries, so quoting either answers it.
+    normalized = strip_pending_refusal_header(normalized)
     normalized = re.sub(r"\s+", " ", normalized).strip()
     return hashlib.sha256(normalized.encode("utf-8")).hexdigest()
 
