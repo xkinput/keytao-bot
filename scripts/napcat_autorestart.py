@@ -146,7 +146,7 @@ def decide(cfg: Config, state: dict, now: float) -> str:
 def _valid_restarts(restarts, now: float) -> bool:
     """A restart in the future would hide from today's count, so it makes the budget unreadable."""
     return isinstance(restarts, list) and all(
-        _number(t) is not None and t <= now + FUTURE_TOLERANCE for t in restarts)
+        _number(t) is not None and t <= now for t in restarts)  # we wrote them with this clock
 
 
 def run_once(cfg: Config, now: float | None = None) -> str:

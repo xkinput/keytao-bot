@@ -141,7 +141,7 @@ class NapcatAutorestartTests(unittest.TestCase):
     def test_invalid_or_future_restart_history_fails_closed(self):
         now = _shanghai(2026, 12, 10, 3, 30)
         self.cfg.state_file.parent.mkdir(parents=True)
-        for restarts in ([now + 2 * 86400, now + 3 * 86400], 5, "x", [now - 60, None]):
+        for restarts in ([now + 2 * 86400, now + 3 * 86400], [now + 1], 5, "x", [now - 60, None]):
             self.cfg.state_file.write_text(json.dumps({"restarts": restarts}))
             self.run_at(now, offline_since=now - 700)  # must not raise either
         self.assertEqual(self.restarts(), 0)
