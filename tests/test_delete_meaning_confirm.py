@@ -1,7 +1,6 @@
 """Owner rule: explain what a user-deleted word means and confirm once before deleting it."""
 
 import json
-import re
 import unittest
 from unittest.mock import AsyncMock, patch
 
@@ -9,6 +8,8 @@ from keytao_bot.utils import keytao_review
 from tests.test_delete_gap_rule import DeleteGapFixture
 
 MEANING = "和马是日本的姓氏，也指马术运动中的一种和式马具。"
+# Captured at load time: an earlier suite can leave this reader patched to return no occupants.
+REAL_LOOKUP_CODES = keytao_review.lookup_codes
 
 
 def hits(word="和马"):
@@ -140,13 +141,6 @@ class DeleteMeaningConfirmTests(DeleteGapFixture):
         self.assertEqual(self.queries(), ['"和马" 百度百科 OR 维基百科'])
 
 
-def found_for_any(query, max_results=5):
-    word = re.match(r'"([^"]+)"', query).group(1)
-    return keytao_review._LookupResults([
-        {"title": f"{word}_百度百科", "url": f"https://baike.baidu.com/item/{word}", "snippet": f"{word}是一个词。"},
-    ])
-
-
 class BotResolvedDeleteMeaningTests(unittest.IsolatedAsyncioTestCase):
     """Only words the user named are asked about; occupants the bot resolved by code are not."""
 
@@ -165,14 +159,19 @@ class BotResolvedDeleteMeaningTests(unittest.IsolatedAsyncioTestCase):
 
         from tests.helpers import OfflineResponse, urlsplit
 
+        keytao_review._clear_review_caches()
+        self.enterContext(patch.object(keytao_review, "lookup_codes", REAL_LOOKUP_CODES))
         B24DisplaceTests_setUp(self)
         respond = self.http._response
         self.http._response = lambda method, url, kwargs: (
             OfflineResponse({"success": False}, 404) if urlsplit(url).path == "/api/bot/evidence/fetch"
             else respond(method, url, kwargs)
         )
-        # Every word has an encyclopedia entry, so only the origin rule can skip the confirmation.
-        self.enterContext(patch.object(keytao_review, "_search_web", AsyncMock(side_effect=found_for_any)))
+        # Every deleted word has a meaning, so only the origin rule can skip the confirmation.
+        # Word review keeps the shared empty search, so candidate ordering stays as in B24.
+        self.enterContext(patch.object(TOOLS, "_lookup_delete_meaning", AsyncMock(
+            side_effect=lambda word: ("found", f"{word}是一个词。"),
+        ), create=True))
         getattr(TOOLS, "_shown_delete_meanings", {}).clear()
 
     async def test_code_target_replacement_does_not_ask_about_the_resolved_occupant(self):
