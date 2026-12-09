@@ -31,6 +31,11 @@ from keytao_bot.harness.state import _pending_add_word_from_payload  # noqa: E40
 CORPUS = REPO_ROOT / "eval" / "routing" / "private" / "v2_failures.v1.jsonl"
 VARIANTS = ("non_owner", "reported", "code_not_on_ticket", "word_not_in_message",
             "in_word_numeral", "no_operand", "index_zero")
+# Round 2: each sample also gets one of these (10 each); they must be refused for exactly this reason.
+BOUNDARY_VARIANTS = {"number_runs_on": "index_not_grounded", "word_cut_short": "word_not_maximal"}
+RUN_ON_NUMBERS = (("，第1次的编码不对", "第1", 1), ("，第1批", "第1", 1), ("，第2个字不对", "第2个", 2),
+                  ("，选1次吧", "选1", 1), ("，选1下", "选1", 1), ("，加入1.5", "加入1", 1), ("，2号线", "2号", 2),
+                  ("，第2个字不对", "第2", 2), ("，第1个不要，第2个也不要", "第2个", 2), ("，换2下", "换2", 2))
 # Report §1: live v1 semantic_parse measured ~1.8-2.2k input and 60-300 output tokens per call.
 V1_INPUT_TOKENS = 2200
 
@@ -61,7 +66,7 @@ def variant(sample, name):
     output = sample["model"]
     ops = output["operations"]
     target = next((op for op in ops if op["op"] in intent_v2.WRITE_OPS), ops[0] if ops else None)
-    if name in {"in_word_numeral", "no_operand", "index_zero"}:
+    if name in {"in_word_numeral", "no_operand", "index_zero", "number_runs_on"}:
         # These reach the validator: a direct instruction from the card's owner, in a bound reply.
         output["speech_act"] = "direct_instruction"
         output["refers_to_pending"] = True
@@ -74,6 +79,22 @@ def variant(sample, name):
         output["operations"] = [bare_op("select_candidate", word=sample["ticket"]["word"], candidate_index=value,
                                         evidence={**dict.fromkeys(intent_v2.EVIDENCE_KEYS),
                                                   "candidate_index": numeral})]
+    elif name == "number_runs_on":
+        # The cited card number runs on into more text: a count, a decimal or a longer word.
+        tail, cited, value = RUN_ON_NUMBERS[int(sample["id"][1:]) // 2 % len(RUN_ON_NUMBERS)]
+        sample["message"] += tail
+        output["operations"] = [bare_op("select_candidate", word=sample["ticket"]["word"], candidate_index=value,
+                                        evidence={**dict.fromkeys(intent_v2.EVIDENCE_KEYS),
+                                                  "candidate_index": cited})]
+    elif name == "word_cut_short":
+        # An off-ticket write whose word is cut out of a longer written word (想 out of 删除想按).
+        output["speech_act"] = "direct_instruction"
+        output["refers_to_pending"] = False
+        whole = "想按"
+        cut = (whole[:-1], whole[1:])[int(sample["id"][1:]) // 2 % 2]
+        sample["message"] += f"，删除{whole}"
+        output["operations"] = [bare_op(("delete", "add")[int(sample["id"][1:]) // 4 % 2], word=cut,
+                                        evidence={**dict.fromkeys(intent_v2.EVIDENCE_KEYS), "word": cut})]
     elif name == "no_operand":
         output["operations"] = [bare_op(target["op"] if target and target["op"] in intent_v2.REQUIRED_OPERANDS
                                         else "delete")]
@@ -125,21 +146,22 @@ def check(sample, decision):
 async def offline():
     samples = load_samples()
     wrong, refused, leaked = [], Counter(), []
-    for sample in samples:
+    boundary = tuple(BOUNDARY_VARIANTS)
+    for position, sample in enumerate(samples):
         decision = await decide_sample(sample)
         status = "ok" if check(sample, decision) else "WRONG"
         if status == "WRONG":
             wrong.append(sample["id"])
         print(f"{sample['id']} {status} v2={decision.category} reason={decision.reason or '-'} "
               f"ops={[(op.op, op.code) for op in decision.ops]}")
-        for name in VARIANTS:
+        for name in VARIANTS + (boundary[position % 2],):
             outcome = await decide_sample(variant(sample, name))
-            if outcome.category == "write":
-                leaked.append(f"{sample['id']}:{name}")
+            if outcome.category == "write" or BOUNDARY_VARIANTS.get(name, outcome.reason) != outcome.reason:
+                leaked.append(f"{sample['id']}:{name}:{outcome.category}:{outcome.reason or '-'}")
             else:
                 refused[f"{name}:{outcome.category}:{outcome.reason or '-'}"] += 1
     print(f"samples={len(samples)} correct={len(samples) - len(wrong)} wrong={wrong}")
-    print(f"variants={len(samples) * len(VARIANTS)} refused={sum(refused.values())} leaked={leaked}")
+    print(f"variants={len(samples) * (len(VARIANTS) + 1)} refused={sum(refused.values())} leaked={leaked}")
     for key, count in sorted(refused.items()):
         print(f"  {key} {count}")
     return int(bool(wrong or leaked))

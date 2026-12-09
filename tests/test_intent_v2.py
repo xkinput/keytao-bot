@@ -330,8 +330,10 @@ class ShadowTurnTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((on, self.replay.store.get_record(self.replay.author)), (off, off_record))
         self.assertEqual(self.http.writes, [])
         self.assertEqual((off_lines, len(v2_calls)), ([], 1))
-        # v1 reads the sentence as a whole-word lookup and drops the card; v2 + validator would write.
-        self.assertEqual(on_lines[-1:], ["[intent_v2_shadow] agree=0 v2=write actual=cancel"])
+        # v1 reads the sentence as a whole-word lookup and drops the card; v2 cites 第一个, but 编 runs
+        # on after it, so the validator refuses the card number instead of writing.
+        self.assertEqual(on_lines[-1:],
+                         ["[intent_v2_shadow] agree=0 v2=reject actual=cancel reason=index_not_grounded"])
 
 
 # --- B1 round 1: evidence-grounded values, required operands, index range, failure kinds ---
@@ -367,7 +369,7 @@ class GroundingFixTests(unittest.TestCase):
 
     def test_standalone_ordinal_evidence_grounds_the_card_index(self):
         for message, index, evidence, code in (
-            ("加入1", 1, "加入1", "xxxf"), ("1", 1, "1", "xxxf"), ("先用第一个编码", 1, "第一个", "xxxf"),
+            ("加入1", 1, "加入1", "xxxf"), ("1", 1, "1", "xxxf"), ("先用第一个", 1, "第一个", "xxxf"),
             ("选2", 2, "选2", "xxxfo"), ("2号", 2, "2号", "xxxfo"), ("换3", 3, "换3", "xxxfoo"),
             ("用第2个", 2, "第2个", "xxxfo"), ("选2号", 2, "选2号", "xxxfo"),
         ):
@@ -410,6 +412,93 @@ class GroundingFixTests(unittest.TestCase):
                     [intent_v2.PlanOp("select_candidate", "翔安", candidate_index=index)], ticket(), f"加入{index}",
                 )
                 self.assertEqual((check.ok, check.reason), (False, "index_out_of_range"))
+
+
+# --- B1 round 2: a cited fragment must be the whole card number / the whole written word ---
+
+class EvidenceBoundaryTests(unittest.TestCase):
+    def select(self, message, index, evidence):
+        return decide([bare("select_candidate", word="翔安", candidate_index=index,
+                            evidence={"candidate_index": evidence})], message)
+
+    def test_card_number_running_into_more_text_is_not_grounded(self):
+        for message, index, evidence in (
+            ("第1次的编码不对，换一个", 1, "第1"), ("第1批", 1, "第1"), ("第2个字不对", 2, "第2个"),
+            ("第2个字不对", 2, "第2"), ("选1次吧", 1, "选1"), ("选1下", 1, "选1"), ("加入1.5", 1, "加入1"),
+            ("-1", 1, "1"), ("2号线", 2, "2号"), ("\u200b1", 1, "1"), ("第1个不要，第2个也不要", 2, "第2个"),
+            ("先用第一个编码", 1, "第一个"),  # 编 runs on after the ordinal; unsupported, see receipt
+        ):
+            with self.subTest(message=message, evidence=evidence):
+                decision = self.select(message, index, evidence)
+                self.assertEqual((decision.category, decision.reason), ("reject", "index_not_grounded"))
+
+    def test_card_index_must_be_a_real_int(self):
+        for index in (True, "1", 1.0):
+            with self.subTest(index=index):
+                check = intent_v2.validate_against_ticket([intent_v2.PlanOp(
+                    "select_candidate", "翔安", candidate_index=index, evidence={"candidate_index": "1"},
+                )], ticket(), "1")
+                self.assertEqual((check.ok, check.reason), (False, "invalid_candidate_index"))
+
+    def test_standalone_card_numbers_still_ground(self):
+        codes = {1: "xxxf", 2: "xxxfo", 3: "xxxfoo"}
+        for message, index, evidence in (
+            ("1", 1, "1"), ("选1", 1, "选1"), ("第一个", 1, "第一个"), ("加入1，顺延 想按", 1, "加入1"),
+            ("要第2个", 2, "第2个"), ("换2", 2, "换2"), ("3", 3, "3"), ("选1号", 1, "选1号"),
+            ("选1号", 1, "选1"), ("1。", 1, "1"), ("我选1", 1, "选1"),
+        ):
+            with self.subTest(message=message, evidence=evidence):
+                decision = self.select(message, index, evidence)
+                self.assertEqual([(op.word, op.code) for op in decision.ops], [("翔安", codes[index])], decision)
+
+    def off_ticket(self, message, op, word, **fields):
+        return decide([bare(op, word=word, **fields)], message, card=False, refers_to_pending=False)
+
+    def test_word_evidence_cut_from_a_longer_word_is_not_maximal(self):
+        for message, op, word, fields in (
+            ("删除想按", "delete", "想", {}),
+            ("加词 想按 abc", "add", "想", {"code": "abc", "evidence": {"code": "abc"}}),
+            ("加词 hello", "add", "hell", {}),
+            ("对调 想按 春风", "swap", "想按", {"displaced_word": "春", "evidence": {"displaced_word": "春"}}),
+        ):
+            with self.subTest(message=message, word=word):
+                evidence = {"word": word, **fields.pop("evidence", {})}
+                decision = self.off_ticket(message, op, word, evidence=evidence, **fields)
+                self.assertEqual((decision.category, decision.reason), ("reject", "word_not_maximal"))
+
+    def test_whole_word_evidence_still_grounds(self):
+        for message, op, word, fields in (
+            ("删除想按", "delete", "想按", {}), ("删词 想按", "delete", "想按", {}),
+            ("加词 想按 abc", "add", "想按", {"code": "abc", "evidence": {"code": "abc"}}),
+            ("把想按删了", "delete", "想按", {}), ("想按删掉", "delete", "想按", {}),
+            ("删除 和马", "delete", "和马", {}), ("加词「想」", "add", "想", {}), ("删想按", "delete", "想按", {}),
+            ("调换想按和翔安的编码", "swap", "想按",
+             {"displaced_word": "翔安", "evidence": {"displaced_word": "翔安"}}),
+        ):
+            with self.subTest(message=message, word=word):
+                evidence = {"word": word, **fields.pop("evidence", {})}
+                decision = self.off_ticket(message, op, word, evidence=evidence, **fields)
+                self.assertEqual([(item.op, item.word) for item in decision.ops], [(op, word)], decision)
+        # 加入1，顺延 想按: the displaced word is grounded by its citation when the card lists no occupants.
+        card = SimpleNamespace(word="翔安", candidates=[("xxxf",)], server_candidates=[("xxxf",)])
+        check = intent_v2.validate_against_ticket([intent_v2.PlanOp(
+            "select_candidate", "翔安", candidate_index=1, displace="shift", displaced_word="想按",
+            evidence={"candidate_index": "加入1", "displaced_word": "想按"},
+        )], card, "加入1，顺延 想按")
+        self.assertEqual((check.ok, [item.displaced_word for item in check.ops]), (True, ["想按"]))
+
+    def test_word_after_wei_needs_the_ticket_fact(self):
+        # 为 is not one of the parser's left-of-word prefixes, so an off-ticket 豪横 here is not maximal;
+        # as the card's own word it is grounded by the ticket fact instead.
+        decision = self.off_ticket("顶替 hzhr为豪横", "add", "豪横", code="hzhr",
+                                   evidence={"word": "豪横", "code": "hzhr"})
+        self.assertEqual((decision.category, decision.reason), ("reject", "word_not_maximal"))
+        card = SimpleNamespace(word="豪横", candidates=[], server_occupied_words={"hzhr": ["好坏"]})
+        check = intent_v2.validate_against_ticket([intent_v2.PlanOp(
+            "pending_recode", "豪横", code="hzhr", displace="shift", displaced_word="好坏",
+            evidence={"code": "hzhr"},
+        )], card, "顶替 hzhr为豪横")
+        self.assertEqual((check.ok, [(item.word, item.code) for item in check.ops]), (True, [("豪横", "hzhr")]))
 
 
 class FailureKindFixTests(unittest.IsolatedAsyncioTestCase):

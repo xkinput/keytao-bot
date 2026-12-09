@@ -8,6 +8,7 @@ real turn. W1–W8 stay where they are; G8 stays a fixed veto here too.
 """
 
 import re
+import unicodedata
 from dataclasses import dataclass, field
 from typing import Any, Dict, Mapping, Optional, Sequence, Tuple
 
@@ -50,8 +51,10 @@ REQUIRED_OPERANDS = {
 # Standalone card-number expressions only: 第N(个), 选/换/加入 + digits, N号. A bare number counts
 # only when it is the whole message. Numerals inside words (一下, 二手, 第一次) never match.
 _CARD_NUMBER = r"[1-9][0-9]?|[一二两三四五六七八九十]"
+_CARD_UNITS = ("个", "号", "项", "条", "位")
+_MINUS_SIGNS = ("-", "－", "−")
 _ORDINAL_EVIDENCE_RE = re.compile(
-    rf"(?:选|换|加入)?\s*第\s*(?P<nth>{_CARD_NUMBER})\s*(?P<nth_unit>个|号|项|条|位)?"
+    rf"(?:选|换|加入)?\s*第\s*(?P<nth>{_CARD_NUMBER})\s*(?P<nth_unit>{'|'.join(_CARD_UNITS)})?"
     rf"|(?:选|换|加入)\s*(?P<verb>[1-9][0-9]?)\s*号?"
     rf"|(?P<numbered>{_CARD_NUMBER})\s*号"
 )
@@ -312,30 +315,72 @@ def _cites_code(code: str, evidence: Optional[str], message: str) -> bool:
     return re.search(rf"(?<![a-z]){re.escape(code)}(?![a-z])", message.lower()) is not None
 
 
+def _is_punctuation(char: str) -> bool:
+    return unicodedata.category(char).startswith("P")
+
+
 def _cited_card_number(evidence: Optional[str], message: str) -> Optional[int]:
-    """The card number a cited standalone ordinal expression states, else None."""
+    """The card number a cited standalone ordinal expression states, else None.
+
+    The cited number must end where the message, whitespace or punctuation does (one card
+    unit such as 号 may follow): 第1次, 第2个字, 选1下, 2号线, 加入1.5 and -1 state no card number.
+    """
     from ..plugins.pending_card_helpers import _parse_small_card_number
 
     if not _cited(evidence, message):
         return None
     text = evidence.strip()
     if re.fullmatch(_CARD_NUMBER, text):
-        # A bare number is a card number only when it is the whole message.
-        return _parse_small_card_number(text) if re.sub(r"[\W_]+", "", message) == text else None
+        # A bare number is a card number only when it is the whole message (trailing 。 allowed).
+        core = message.strip()
+        while core and _is_punctuation(core[-1]):
+            core = core[:-1].rstrip()
+        return _parse_small_card_number(text) if core == text else None
     match = _ORDINAL_EVIDENCE_RE.fullmatch(text)
     if match is None:
         return None
     for found in re.finditer(re.escape(evidence), message):
         before = message[found.start() - 1:found.start()]
-        after = message[found.end():found.end() + 1]
-        if before.isdigit() or after.isdigit():
+        if before.isdigit() or before in _MINUS_SIGNS:
             continue
-        if text[-1] in "一二两三四五六七八九十" and re.match(r"[\u3400-\u9fff]", after):
-            continue  # 第一次, 第一时间: the numeral belongs to the following word
-        if match.group("verb") and text[-1].isdigit() and after in {"个", "条", "项", "位"}:
-            continue  # 选2个 is a count, not card 2
+        rest = message[found.end():]
+        if text[-1] not in _CARD_UNITS and rest[:1] in _CARD_UNITS:
+            if match.group("verb") and rest[0] != "号":
+                continue  # 选2个 is a count, not card 2
+            rest = rest[1:]
+        if rest and not (rest[0].isspace() or (_is_punctuation(rest[0]) and not rest[1:2].isdigit())):
+            continue  # 第1次, 第2个字, 2号线; 加入1.5 is a decimal
         return _parse_small_card_number(match.group("nth") or match.group("verb") or match.group("numbered"))
     return None
+
+
+def _is_whole_word(word: str, message: str) -> bool:
+    """Some occurrence of the word is not cut out of a longer word (想 is not cited by 删除想按).
+
+    Either the parser's own exact-target rule finds it, or it directly follows a parser command
+    verb (删, 加, 换, 顶替 ...) and ends where a non-word, or one of the parser's right-of-word
+    suffixes (和, 删了, 的编码 ...), begins.
+    """
+    from .authorization_grammar import DISPLACEMENT_VERBS, _WORD_RIGHT_SUFFIXES, _exact_target_spans
+    from .semantic_parser import _FRAME_MUTATION_RE
+
+    if _exact_target_spans(message, word):
+        return True
+    verb_before = re.compile(rf"(?:{_FRAME_MUTATION_RE.pattern}|{'|'.join(sorted(DISPLACEMENT_VERBS))})\Z")
+    for found in re.finditer(re.escape(word), message):
+        after = message[found.end():]
+        if verb_before.search(message[:found.start()]) and (
+            not after[:1].isalnum() or after.startswith(_WORD_RIGHT_SUFFIXES)
+        ):
+            return True
+    return False
+
+
+def _word_check(word: str, evidence: Optional[str], message: str) -> str:
+    """Empty when the cited evidence grounds the word, else the refusal reason."""
+    if not _cites_text(word, evidence, message):
+        return "word_not_grounded"
+    return "" if _is_whole_word(word, message) else "word_not_maximal"
 
 
 def _has_operands(item: PlanOp) -> bool:
@@ -370,12 +415,14 @@ def validate_against_ticket(ops: Sequence[PlanOp], ticket: Any, message: str) ->
             word = next(iter(facts.words))
         if item.op in TICKET_OPS and word is not None and word not in facts.words:
             return fail("word_not_on_ticket")
-        if word is not None and not (facts is not None and word in facts.words) and not _cites_text(
-            word, cited.get("word"), message,
-        ):
-            return fail("word_not_grounded")
+        if word is not None and not (facts is not None and word in facts.words):
+            reason = _word_check(word, cited.get("word"), message)
+            if reason:
+                return fail(reason)
         index_code = None
         if item.candidate_index is not None:
+            if isinstance(item.candidate_index, bool) or not isinstance(item.candidate_index, int):
+                return fail("invalid_candidate_index")
             if facts is None or not facts.candidates:
                 return fail("index_without_candidates")
             if not 1 <= item.candidate_index <= len(facts.candidates):
@@ -402,8 +449,10 @@ def validate_against_ticket(ops: Sequence[PlanOp], ticket: Any, message: str) ->
                     occupant_code = code
                 else:
                     return fail("displaced_word_not_occupant")
-            elif not _cites_text(displaced, cited.get("displaced_word"), message):
-                return fail("word_not_grounded")
+            else:
+                reason = _word_check(displaced, cited.get("displaced_word"), message)
+                if reason:
+                    return fail(reason)
         if code is not None and not (
             _cites_code(code, cited.get("code"), message)
             or code == index_code
