@@ -935,27 +935,10 @@ async def should_handle(bot: Bot, event: Event) -> bool:
             if isinstance(event, GroupMessageEvent):
                 if _route_draft_reminder(bot, event):
                     return True
-                reply_to_message = getattr(event, 'reply_to_message', None)
-                if reply_to_message:
-                    bot_info = await bot.get_me()
-                    reply_from = getattr(reply_to_message, 'from_', None)
-                    if reply_from and reply_from.id == bot_info.id:
-                        return True
+                if _chat_adapters.telegram_message_addresses_bot(bot, event):
+                    return True
 
                 message_text = event.get_plaintext().strip()
-                bot_info = await bot.get_me()
-                bot_username = bot_info.username
-
-                try:
-                    message_to_check = getattr(event, 'original_message', event.message)
-                    for segment in message_to_check:
-                        if segment.type == 'mention':
-                            mention_text = segment.data.get('text', '')
-                            if mention_text == f"@{bot_username}":
-                                return True
-                except Exception:
-                    pass
-
                 if (GROUP_TRIGGER_KEYWORD_ANY in message_text
                         or message_text.startswith(GROUP_TRIGGER_KEYWORD_START)
                         or _chat_routing._strip_leading_self_mentions(message_text) != message_text):

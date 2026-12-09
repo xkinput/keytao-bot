@@ -94,27 +94,11 @@ async def should_handle_bind(bot: Bot, event: Event) -> bool:
                     logger.info("[account_bind] Telegram group explicit /bind command, will handle without @bot")
                     return True
 
-                # Check if message is a reply to bot
-                reply_to_message = getattr(event, 'reply_to_message', None)
-                if reply_to_message:
-                    bot_info = await bot.get_me()
-                    # Check if the replied message is from the bot
-                    reply_from = getattr(reply_to_message, 'from_', None)
-                    if reply_from and reply_from.id == bot_info.id:
-                        logger.info("[account_bind] Message is a reply to bot, will handle")
-                        return True
-                
-                # Check for @mention
-                bot_info = await bot.get_me()
-                bot_username = bot_info.username
-                message_to_check = getattr(event, 'original_message', event.message)
-                
-                for segment in message_to_check:
-                    if segment.type == 'mention':
-                        mention_text = segment.data.get('text', '')
-                        if mention_text == f"@{bot_username}":
-                            logger.info(f"[account_bind] Bot mentioned in group, will handle")
-                            return True
+                from .chat_adapters import telegram_message_addresses_bot
+
+                if telegram_message_addresses_bot(bot, event):
+                    logger.info("[account_bind] Message replies to or mentions bot, will handle")
+                    return True
 
                 if any(keyword in message_text for keyword in GROUP_TRIGGER_KEYWORDS):
                     logger.info("[account_bind] Group message contains trigger keyword, will handle")
