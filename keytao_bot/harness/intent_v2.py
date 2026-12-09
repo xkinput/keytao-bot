@@ -30,8 +30,32 @@ _FRAME_OF_SPEECH_ACT = {
     "reported_or_quoted": "reported", "chat": "none",
 }
 _CODE_RE = re.compile(r"[a-z]{1,12}")
-_CHINESE_NUMERALS = "一二三四五六七八九十"
 MAX_OPERATIONS = 20
+# Every value a write acts on is grounded by a message substring the model cites, or by a ticket fact.
+EVIDENCE_KEYS = ("word", "code", "candidate_index", "displaced_word")
+# Operands each write needs, as alternatives (any one complete group suffices); unlisted ops act
+# on the live ticket or draft and need none.
+REQUIRED_OPERANDS = {
+    "add": (("word",),),
+    "delete": (("word",),),
+    "batch_replace": (("word",),),
+    "draft_keep_only": (("word",),),
+    "recode": (("word", "code"), ("word", "displaced_word")),
+    "move": (("word", "code"),),
+    "swap": (("word", "displaced_word"),),
+    "reorder": (("word",), ("code",)),
+    "select_candidate": (("word",), ("code",), ("candidate_index",)),
+    "pending_recode": (("code",),),
+}
+# Standalone card-number expressions only: 第N(个), 选/换/加入 + digits, N号. A bare number counts
+# only when it is the whole message. Numerals inside words (一下, 二手, 第一次) never match.
+_CARD_NUMBER = r"[1-9][0-9]?|[一二两三四五六七八九十]"
+_ORDINAL_EVIDENCE_RE = re.compile(
+    rf"(?:选|换|加入)?\s*第\s*(?P<nth>{_CARD_NUMBER})\s*(?P<nth_unit>个|号|项|条|位)?"
+    rf"|(?:选|换|加入)\s*(?P<verb>[1-9][0-9]?)\s*(?:个|号)?"
+    rf"|(?P<numbered>{_CARD_NUMBER})\s*号"
+)
+_QUOTE_CHARS = "「」“”\"'『』‘’【】《》 \t"
 
 PROMPT_ADDENDUM = """
 Report the object by calling report_interpretation; its arguments are this one JSON object.
@@ -43,12 +67,17 @@ operations: every requested operation in the user's order, one item per operatio
 Each item: op (one of the op values, never other); word (the literal word it acts on, else null);
 code (a lowercase code the user wrote, else null); candidate_index (the 1-based card number the user said, else null;
 never compute it); displace (shift for 顺延/往后挪, replace for 顶替/挤掉, else none); displaced_word (the current
-occupant the user named, else null); submit_after (true only for an explicit 并提交).
+occupant the user named, else null); submit_after (true only for an explicit 并提交);
+evidence: for word, code, candidate_index and displaced_word, the exact substring of the message that states the
+value, copied verbatim (for candidate_index the whole card-number expression such as 加入1, 第一个, 选2 or 2号, or
+the message itself when it is only a number); null when the value is null or only comes from the ticket.
 For an answer to the sender's OWN live ticket, word may be the ticket word, and code stays null when candidate_index names it.
 For swap, word and displaced_word are the two entries.
 Example on the ticket for 秋雨: 加入2，顺延“春风” -> speech_act direct_instruction, refers_to_pending true, operations
-[{"op":"select_candidate","word":"秋雨","code":null,"candidate_index":2,"displace":"shift","displaced_word":"春风","submit_after":false}].
-Example: 先删词“甲壳”，然后加词“乙烯” -> operations [{"op":"delete","word":"甲壳",...}, {"op":"add","word":"乙烯",...}].
+[{"op":"select_candidate","word":"秋雨","code":null,"candidate_index":2,"displace":"shift","displaced_word":"春风",
+"submit_after":false,"evidence":{"word":null,"code":null,"candidate_index":"加入2","displaced_word":"春风"}}].
+Example: 先删词“甲壳”，然后加词“乙烯” -> operations [{"op":"delete","word":"甲壳",...,"evidence":{"word":"甲壳",...}},
+{"op":"add","word":"乙烯",...,"evidence":{"word":"乙烯",...}}].
 needs_confirmation: true when the plan should be shown to the user before any write.
 """
 
@@ -66,8 +95,13 @@ def interpretation_schema(op_enum: Sequence[str], frame_enum: Sequence[str]) -> 
             "displace": {"type": "string", "enum": list(DISPLACE)},
             "displaced_word": nullable_string,
             "submit_after": {"type": "boolean"},
+            "evidence": {
+                "type": "object", "properties": {key: nullable_string for key in EVIDENCE_KEYS},
+                "required": list(EVIDENCE_KEYS), "additionalProperties": False,
+            },
         },
-        "required": ["op", "word", "code", "candidate_index", "displace", "displaced_word", "submit_after"],
+        "required": ["op", "word", "code", "candidate_index", "displace", "displaced_word", "submit_after",
+                     "evidence"],
         "additionalProperties": False,
     }
     properties = {
@@ -100,6 +134,8 @@ class PlanOp:
     displace: str = "none"
     displaced_word: Optional[str] = None
     submit_after: bool = False
+    # Message substrings the model cites, keyed by EVIDENCE_KEYS; absent means "not cited".
+    evidence: Mapping[str, str] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -152,7 +188,13 @@ def plan_from_raw(raw: Any) -> Tuple[Optional[IntentPlan], str]:
             return None, "invalid_candidate_index"
         if displace not in DISPLACE or not isinstance(submit_after, bool):
             return None, "invalid_operation_field"
-        operations.append(PlanOp(item["op"], word, code, index, displace, displaced, submit_after))
+        cited = item.get("evidence") or {}
+        if not isinstance(cited, Mapping) or any(
+            not (cited.get(key) is None or isinstance(cited.get(key), str)) for key in EVIDENCE_KEYS
+        ):
+            return None, "invalid_evidence"
+        evidence = {key: cited[key] for key in EVIDENCE_KEYS if isinstance(cited.get(key), str) and cited[key].strip()}
+        operations.append(PlanOp(item["op"], word, code, index, displace, displaced, submit_after, evidence))
     return IntentPlan(raw["speech_act"], raw["refers_to_pending"], raw["needs_confirmation"], tuple(operations)), ""
 
 
@@ -254,46 +296,93 @@ class TicketCheck:
     ops: Tuple[ResolvedOp, ...] = ()
 
 
-def _code_in_message(code: str, message: str) -> bool:
+def _cited(evidence: Optional[str], message: str) -> bool:
+    return bool(evidence) and evidence in message
+
+
+def _cites_text(value: str, evidence: Optional[str], message: str) -> bool:
+    """The cited substring is in the message and, without quote marks, is exactly the value."""
+    return _cited(evidence, message) and evidence.strip(_QUOTE_CHARS) == value
+
+
+def _cites_code(code: str, evidence: Optional[str], message: str) -> bool:
+    """The cited code is in the message as a whole token, not inside a longer code."""
+    if not _cited(evidence, message) or evidence.strip(_QUOTE_CHARS).lower() != code:
+        return False
     return re.search(rf"(?<![a-z]){re.escape(code)}(?![a-z])", message.lower()) is not None
 
 
-def _number_in_message(index: int, message: str) -> bool:
-    if re.search(rf"(?<!\d){index}(?!\d)", message):
-        return True
-    return index <= len(_CHINESE_NUMERALS) and _CHINESE_NUMERALS[index - 1] in message
+def _cited_card_number(evidence: Optional[str], message: str) -> Optional[int]:
+    """The card number a cited standalone ordinal expression states, else None."""
+    from ..plugins.pending_card_helpers import _parse_small_card_number
+
+    if not _cited(evidence, message):
+        return None
+    text = evidence.strip()
+    if re.fullmatch(_CARD_NUMBER, text):
+        # A bare number is a card number only when it is the whole message.
+        return _parse_small_card_number(text) if re.sub(r"[\W_]+", "", message) == text else None
+    match = _ORDINAL_EVIDENCE_RE.fullmatch(text)
+    if match is None:
+        return None
+    for found in re.finditer(re.escape(evidence), message):
+        before = message[found.start() - 1:found.start()]
+        after = message[found.end():found.end() + 1]
+        if before.isdigit() or after.isdigit():
+            continue
+        if text[-1] in "一二两三四五六七八九十" and re.match(r"[\u3400-\u9fff]", after):
+            continue  # 第一次, 第一时间: the numeral belongs to the following word
+        return _parse_small_card_number(match.group("nth") or match.group("verb") or match.group("numbered"))
+    return None
+
+
+def _has_operands(item: PlanOp) -> bool:
+    groups = REQUIRED_OPERANDS.get(item.op)
+    return groups is None or any(all(getattr(item, name) is not None for name in group) for group in groups)
 
 
 def validate_against_ticket(ops: Sequence[PlanOp], ticket: Any, message: str) -> TicketCheck:
-    """Every word and code must be literal in the message or equal a ticket fact.
+    """Every value must be cited from the message or equal a ticket fact.
 
-    Ticket facts: the ticket's own words and codes, the code at a candidate index the
-    message names, and the code whose current occupant is the displaced word.
+    Cited: the model names the message substring (``evidence``) and that substring
+    deterministically yields the value. Ticket facts: the ticket's own words, the code at a
+    cited card number, the code the displaced word currently occupies, and for assent or
+    confirm the recommended or staged code. Missing evidence never grounds anything.
     """
     facts = ticket_facts(ticket)
 
     def fail(reason: str) -> TicketCheck:
         return TicketCheck(False, reason)
 
+    if not ops:
+        return fail("no_operations")
     resolved = []
     for item in ops:
+        if not _has_operands(item):
+            return fail("missing_operand")
         if item.op in TICKET_OPS and facts is None:
             return fail("no_ticket")
+        cited = item.evidence
         word = item.word
-        if word is None and item.op in TICKET_OPS and facts is not None and len(facts.words) == 1:
+        if word is None and item.op in TICKET_OPS and len(facts.words) == 1:
             word = next(iter(facts.words))
         if item.op in TICKET_OPS and word is not None and word not in facts.words:
             return fail("word_not_on_ticket")
-        if word is not None and word not in message and not (facts is not None and word in facts.words):
+        if word is not None and not (facts is not None and word in facts.words) and not _cites_text(
+            word, cited.get("word"), message,
+        ):
             return fail("word_not_grounded")
         index_code = None
         if item.candidate_index is not None:
             if facts is None or not facts.candidates:
                 return fail("index_without_candidates")
-            if not item.candidate_index <= len(facts.candidates):
+            if not 1 <= item.candidate_index <= len(facts.candidates):
                 return fail("index_out_of_range")
-            if not _number_in_message(item.candidate_index, message):
-                return fail("index_not_in_message")
+            stated = _cited_card_number(cited.get("candidate_index"), message)
+            if stated is None:
+                return fail("index_not_grounded")
+            if stated != item.candidate_index:
+                return fail("index_evidence_mismatch")
             index_code = facts.candidates[item.candidate_index - 1]
         if item.code is not None and index_code is not None and item.code != index_code:
             return fail("index_code_mismatch")
@@ -311,10 +400,10 @@ def validate_against_ticket(ops: Sequence[PlanOp], ticket: Any, message: str) ->
                     occupant_code = code
                 else:
                     return fail("displaced_word_not_occupant")
-            elif displaced not in message:
+            elif not _cites_text(displaced, cited.get("displaced_word"), message):
                 return fail("word_not_grounded")
         if code is not None and not (
-            _code_in_message(code, message)
+            _cites_code(code, cited.get("code"), message)
             or code == index_code
             or code == occupant_code
             # Plain assent takes the card's recommendation; confirm takes the staged code.

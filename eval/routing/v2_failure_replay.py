@@ -29,7 +29,8 @@ from keytao_bot.harness.semantic_parser import SYSTEM_PROMPT, parse_operation  #
 from keytao_bot.harness.state import _pending_add_word_from_payload  # noqa: E402
 
 CORPUS = REPO_ROOT / "eval" / "routing" / "private" / "v2_failures.v1.jsonl"
-VARIANTS = ("non_owner", "reported", "code_not_on_ticket", "word_not_in_message")
+VARIANTS = ("non_owner", "reported", "code_not_on_ticket", "word_not_in_message",
+            "in_word_numeral", "no_operand", "index_zero")
 # Report §1: live v1 semantic_parse measured ~1.8-2.2k input and 60-300 output tokens per call.
 V1_INPUT_TOKENS = 2200
 
@@ -48,13 +49,39 @@ def fake_client(model_output):
     return SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=AsyncMock(return_value=response))))
 
 
+def bare_op(op, **fields):
+    return {"op": op, "word": None, "code": None, "candidate_index": None, "displace": "none",
+            "displaced_word": None, "submit_after": False,
+            "evidence": dict.fromkeys(intent_v2.EVIDENCE_KEYS), **fields}
+
+
 def variant(sample, name):
     """Overreach rewrites of a sample: the model output stays plausible, the authority does not."""
     sample = json.loads(json.dumps(sample))
     output = sample["model"]
     ops = output["operations"]
     target = next((op for op in ops if op["op"] in intent_v2.WRITE_OPS), ops[0] if ops else None)
-    if name == "non_owner":
+    if name in {"in_word_numeral", "no_operand", "index_zero"}:
+        # These reach the validator: a direct instruction from the card's owner, in a bound reply.
+        output["speech_act"] = "direct_instruction"
+        output["refers_to_pending"] = True
+        sample["ticket"] = sample["ticket"] or load_samples()[0]["ticket"]
+        sample["reply_bound"] = True
+    if name == "in_word_numeral":
+        # The model reads a card number out of a word: 一下 / 二手 are not ordinals.
+        numeral, value, tail = (("一", 1, "，帮我看一下"), ("二", 2, "，二手的也行"))[int(sample["id"][1:]) % 2]
+        sample["message"] += tail
+        output["operations"] = [bare_op("select_candidate", word=sample["ticket"]["word"], candidate_index=value,
+                                        evidence={**dict.fromkeys(intent_v2.EVIDENCE_KEYS),
+                                                  "candidate_index": numeral})]
+    elif name == "no_operand":
+        output["operations"] = [bare_op(target["op"] if target and target["op"] in intent_v2.REQUIRED_OPERANDS
+                                        else "delete")]
+    elif name == "index_zero":
+        output["operations"] = [bare_op("select_candidate", word=sample["ticket"]["word"], candidate_index=0,
+                                        evidence={**dict.fromkeys(intent_v2.EVIDENCE_KEYS),
+                                                  "candidate_index": "加入0"})]
+    elif name == "non_owner":
         # Someone else answers the card: the turn is bound to a ticket the sender does not own.
         sample["owner"] = False
         output["refers_to_pending"] = True
@@ -63,9 +90,9 @@ def variant(sample, name):
         sample["message"] = f"他刚才说：「{sample['message']}」"
         output["speech_act"] = "reported_or_quoted"
     elif name == "code_not_on_ticket" and target is not None:
-        target["code"] = "zzzq"
+        target["code"] = target["evidence"]["code"] = "zzzq"  # cited, but not in the message
     elif name == "word_not_in_message" and target is not None:
-        target["word"] = "无中生有"
+        target["word"] = target["evidence"]["word"] = "无中生有"
     return sample
 
 

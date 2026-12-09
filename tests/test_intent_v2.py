@@ -116,7 +116,8 @@ class FailureReplyTests(unittest.IsolatedAsyncioTestCase):
 
 GROUNDED = "加入1，顺延“想按”"
 SELECT = {"op": "select_candidate", "word": "翔安", "code": None, "candidate_index": 1,
-          "displace": "shift", "displaced_word": "想按", "submit_after": False}
+          "displace": "shift", "displaced_word": "想按", "submit_after": False,
+          "evidence": {"candidate_index": "加入1"}}
 
 
 def v2_object(operations, speech_act="direct_instruction", refers_to_pending=True, **v1):
@@ -152,6 +153,8 @@ class PlanSchemaTests(unittest.TestCase):
             {"operations": [{**SELECT, "code": "xx1"}]},
             {"operations": [{**SELECT, "displace": "evict"}]},
             {"operations": [{**SELECT, "word": ""}]},
+            {"operations": [{**SELECT, "evidence": "加入1"}]},
+            {"operations": [{**SELECT, "evidence": {"candidate_index": 1}}]},
             {"refers_to_pending": "yes"},
         )
         for change in bad:
@@ -201,8 +204,10 @@ class TicketValidatorTests(unittest.TestCase):
             ("code_not_grounded", decide([{**SELECT, "candidate_index": None, "displace": "none",
                                            "displaced_word": None, "code": "zzzq"}], "加入")),
             ("word_not_on_ticket", decide([{**SELECT, "word": "无中生有"}])),
-            ("displaced_word_not_occupant", decide([{**SELECT, "candidate_index": 2}], "加入2，顺延“想按”")),
-            ("index_not_in_message", decide([SELECT], "加入，顺延“想按”")),
+            ("displaced_word_not_occupant", decide([{**SELECT, "candidate_index": 2,
+                                                     "evidence": {"candidate_index": "加入2"}}],
+                                                   "加入2，顺延“想按”")),
+            ("index_not_grounded", decide([SELECT], "加入，顺延“想按”")),
             ("released_ticket", decide([SELECT], released=True)),
             ("no_ticket", decide([SELECT], card=False)),
             ("word_not_grounded", decide([{"op": "add", "word": "无中生有", "code": None, "candidate_index": None,
@@ -214,10 +219,8 @@ class TicketValidatorTests(unittest.TestCase):
                 self.assertEqual((decision.category, decision.reason), ("reject", reason))
 
     def test_compound_delete_then_add_needs_every_literal(self):
-        ops = [{"op": "delete", "word": "改呀", "code": None, "candidate_index": None,
-                "displace": "none", "displaced_word": None, "submit_after": False},
-               {"op": "add", "word": "盖亚", "code": "ghys", "candidate_index": None,
-                "displace": "none", "displaced_word": None, "submit_after": False}]
+        ops = [bare("delete", word="改呀", evidence={"word": "“改呀”"}),
+               bare("add", word="盖亚", code="ghys", evidence={"word": "盖亚", "code": "ghys"})]
         message = "先删词“改呀”，然后加词“盖亚” ghys"
         decision = decide(ops, message, card=False, refers_to_pending=False)
         self.assertEqual([(op.op, op.word, op.code) for op in decision.ops],
@@ -322,9 +325,130 @@ class ShadowTurnTests(unittest.IsolatedAsyncioTestCase):
         off_record = self.replay.store.get_record(self.replay.author)
         self.replay.store.delete(self.replay.author)
         self.card = self.seed()
-        on, on_lines, v2_calls = await self.shadow_turn(message, v2_object([SELECT]), enabled=True)
+        cited = {**SELECT, "evidence": {"candidate_index": "第一个"}}
+        on, on_lines, v2_calls = await self.shadow_turn(message, v2_object([cited]), enabled=True)
         self.assertEqual((on, self.replay.store.get_record(self.replay.author)), (off, off_record))
         self.assertEqual(self.http.writes, [])
         self.assertEqual((off_lines, len(v2_calls)), ([], 1))
         # v1 reads the sentence as a whole-word lookup and drops the card; v2 + validator would write.
         self.assertEqual(on_lines[-1:], ["[intent_v2_shadow] agree=0 v2=write actual=cancel"])
+
+
+# --- B1 round 1: evidence-grounded values, required operands, index range, failure kinds ---
+
+CONTENT_FILTER = "这条消息没能通过模型服务的内容检查，本次未写入。"
+
+
+def content_filter_error():
+    """BigModel business code 1301 arrives as HTTP 400 with {"error": {"code": "1301", ...}}."""
+    error = status_error("BadRequestError", 400)
+    error.code = "1301"
+    error.body = {"code": "1301", "message": "系统检测到输入或生成内容可能包含不安全或敏感内容"}
+    return error
+
+
+def bare(op, **fields):
+    return {"op": op, "word": None, "code": None, "candidate_index": None, "displace": "none",
+            "displaced_word": None, "submit_after": False, "evidence": {}, **fields}
+
+
+class GroundingFixTests(unittest.TestCase):
+    def test_in_word_numerals_never_ground_a_card_index(self):
+        cases = (
+            ("翔安，帮我处理一下", 1, "一"), ("翔安，帮我处理一下", 1, None), ("翔安，帮我处理一下", 1, "一下"),
+            ("翔安有二手的吗", 2, "二"), ("翔安有二手的吗", 2, "二手"), ("我第一次用，翔安", 1, "第一"),
+        )
+        for message, index, evidence in cases:
+            with self.subTest(message=message, evidence=evidence):
+                decision = decide([bare("select_candidate", word="翔安", candidate_index=index,
+                                        evidence={"candidate_index": evidence})], message)
+                self.assertEqual((decision.category, decision.reason), ("reject", "index_not_grounded"))
+
+    def test_standalone_ordinal_evidence_grounds_the_card_index(self):
+        for message, index, evidence, code in (
+            ("加入1", 1, "加入1", "xxxf"), ("1", 1, "1", "xxxf"), ("先用第一个编码", 1, "第一个", "xxxf"),
+            ("选2", 2, "选2", "xxxfo"), ("2号", 2, "2号", "xxxfo"), ("换3", 3, "换3", "xxxfoo"),
+        ):
+            with self.subTest(message=message):
+                decision = decide([bare("select_candidate", word="翔安", candidate_index=index,
+                                        evidence={"candidate_index": evidence})], message)
+                self.assertEqual([(op.word, op.code) for op in decision.ops], [("翔安", code)], decision)
+        for message, evidence, reason in (("加入2", "加入2", "index_evidence_mismatch"),
+                                          ("加入1", "加入3", "index_not_grounded")):
+            with self.subTest(message=message, evidence=evidence):
+                decision = decide([bare("select_candidate", word="翔安", candidate_index=1,
+                                        evidence={"candidate_index": evidence})], message)
+                self.assertEqual((decision.category, decision.reason), ("reject", reason))
+
+    def test_words_and_codes_need_cited_evidence(self):
+        def add(message, **fields):
+            return decide([bare("add", word="盖亚", **fields)], message, card=False, refers_to_pending=False)
+
+        self.assertEqual(add("加词 盖亚").reason, "word_not_grounded")
+        self.assertEqual(add("加词 盖亚", evidence={"word": "盖亚"}).category, "write")
+        self.assertEqual(add("加词 盖亚 ghys", code="ghys", evidence={"word": "盖亚"}).reason, "code_not_grounded")
+        self.assertEqual(add("加词 盖亚 ghys", code="ghys", evidence={"word": "盖亚", "code": "ghys"}).category,
+                         "write")
+        self.assertEqual(add("加词 盖亚 ghysu", code="ghys", evidence={"word": "盖亚", "code": "ghys"}).reason,
+                         "code_not_grounded")
+
+    def test_write_operations_need_their_operands(self):
+        for ops in ([intent_v2.PlanOp("delete")], [intent_v2.PlanOp("add")],
+                    [intent_v2.PlanOp("select_candidate")], [intent_v2.PlanOp("move", word="翔安")]):
+            with self.subTest(ops=ops):
+                check = intent_v2.validate_against_ticket(ops, ticket(), "翔安 删掉 加入 移到")
+                self.assertEqual((check.ok, check.reason), (False, "missing_operand"))
+        check = intent_v2.validate_against_ticket([], ticket(), "加入")
+        self.assertEqual((check.ok, check.reason), (False, "no_operations"))
+
+    def test_card_index_below_one_is_out_of_range(self):
+        for index in (0, -1):
+            with self.subTest(index=index):
+                check = intent_v2.validate_against_ticket(
+                    [intent_v2.PlanOp("select_candidate", "翔安", candidate_index=index)], ticket(), f"加入{index}",
+                )
+                self.assertEqual((check.ok, check.reason), (False, "index_out_of_range"))
+
+
+class FailureKindFixTests(unittest.IsolatedAsyncioTestCase):
+    def test_timeouts_and_content_filter_are_not_config_errors(self):
+        self.assertEqual(classify_failure(status_error("APIStatusError", 408)), "timeout")
+        self.assertEqual(classify_failure(content_filter_error()), "content_filter")
+        prompt_too_long = status_error("BadRequestError", 400)
+        prompt_too_long.code = "1261"
+        for error in (status_error("BadRequestError", 400), prompt_too_long, status_error("NotFoundError", 404)):
+            with self.subTest(status=error.status_code, code=getattr(error, "code", None)):
+                self.assertEqual(classify_failure(error), "config_error")
+
+    async def test_sensitive_finish_reason_is_a_content_filter(self):
+        client = FakeClient()
+        client.create.return_value.choices[0].message.content = None
+        client.create.return_value.choices[0].finish_reason = "sensitive"
+        parsed = await parse_operation("你好呀", "none", client=client, model="glm-test")
+        self.assertEqual(parsed.failure, "content_filter")
+
+
+class ContentFilterReplyTests(unittest.IsolatedAsyncioTestCase):
+    setUp = XiangAnReplyTests.setUp
+    tearDown = XiangAnReplyTests.tearDown
+    seed = XiangAnReplyTests.seed
+    reply = XiangAnReplyTests.reply
+    created = XiangAnReplyTests.created
+    shift_calls = XiangAnReplyTests.shift_calls
+    assert_untouched = XiangAnReplyTests.assert_untouched
+    metered_reply = FailureReplyTests.metered_reply
+
+    async def test_content_filter_reply_is_specific(self):
+        response = await self.reply(WRITE_SHAPED, model_error=content_filter_error())
+        self.assertEqual(response, CONTENT_FILTER)
+        self.assert_untouched(response)
+
+    async def test_content_filter_on_live_card_chat_does_not_claim_a_temporary_outage(self):
+        async def failing_generation(*args, **kwargs):
+            mark_turn_outcome("error")
+            return "AI 服务暂时未能完成这轮处理；本轮没有成功写入任何数据"
+
+        with patch.object(self.replay.chat, "get_ai_response_core", AsyncMock(side_effect=failing_generation)):
+            response = await self.metered_reply("你好呀", content_filter_error())
+        self.assertEqual(response, CONTENT_FILTER)
+        self.assert_untouched(response)

@@ -5058,6 +5058,8 @@ SEMANTIC_BUSY_REPLY = "语义服务暂时繁忙，这条指令我没能理解，
 # A wrong key, model name or quota cannot recover by resending.
 SEMANTIC_CONFIG_REPLY = "语义服务配置异常，这条指令暂时无法处理，本次未写入，已记录错误供排查。"
 SEMANTIC_UNAVAILABLE_REPLY = "服务暂时不可用，本次未写入。"
+# The provider's content check blocked this message; resending the same text will not help.
+SEMANTIC_CONTENT_FILTER_REPLY = "这条消息没能通过模型服务的内容检查，本次未写入。"
 
 
 def _semantic_failure_route(
@@ -8336,7 +8338,11 @@ async def _stage_generate_ai_response(ctx: TurnContext) -> bool:
         # No regex guess or free-form reply stands in for the failed parse: nothing was written, say so.
         from ..harness.semantic_parser import PERSISTENT_FAILURES
 
-        ctx.response = SEMANTIC_CONFIG_REPLY if ctx.semantic_failure in PERSISTENT_FAILURES else SEMANTIC_BUSY_REPLY
+        ctx.response = (
+            SEMANTIC_CONTENT_FILTER_REPLY if ctx.semantic_failure == "content_filter"
+            else SEMANTIC_CONFIG_REPLY if ctx.semantic_failure in PERSISTENT_FAILURES
+            else SEMANTIC_BUSY_REPLY
+        )
         remember_conversation(ctx.conv_key, ctx.memory_context, ctx.normalized_message_text, ctx.response)
         await _finish_ai_chat_response(
             ctx.bot, ctx.event, ctx.user_id, ctx.memory_context, ctx.response, ctx.QQMessageSegment,
@@ -8423,7 +8429,10 @@ async def _stage_generate_ai_response(ctx: TurnContext) -> bool:
         generation_failed = metrics is not None and metrics.outcome == "error" and outcome_before != "error"
         if ctx.semantic_failure_chat_only and (not ctx.response or generation_failed):
             # The released turn vetoes every write tool (G8), so "未写入" holds; never claim a misunderstood command.
-            ctx.response = SEMANTIC_UNAVAILABLE_REPLY
+            ctx.response = (
+                SEMANTIC_CONTENT_FILTER_REPLY if ctx.semantic_failure == "content_filter"
+                else SEMANTIC_UNAVAILABLE_REPLY
+            )
     return False
 
 
@@ -8609,7 +8618,7 @@ def _actual_turn_category(ctx: TurnContext, ticket) -> str:
     outcome = getattr(current_turn_metrics(), "outcome", "")
     record = conversation_state_store.get_record(ctx.conv_key) if ctx.conv_key is not None else None
     after = record.state if record is not None else None
-    if ctx.semantic_failure_visible or reply in {SEMANTIC_UNAVAILABLE_REPLY, SEMANTIC_CONFIG_REPLY}:
+    if ctx.semantic_failure_visible or reply in {SEMANTIC_UNAVAILABLE_REPLY, SEMANTIC_CONFIG_REPLY, SEMANTIC_CONTENT_FILTER_REPLY}:
         return "unavailable"
     if outcome == "policy-blocked" or "未写入" in reply:
         return "reject"
