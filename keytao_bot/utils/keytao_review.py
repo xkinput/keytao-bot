@@ -243,13 +243,15 @@ COMMON_KNOWN_RELAXED_MIN_SCORE = 0.35
 CSS_REVIEW_TYPES = {"CSS", "CSSSingle"}
 NO_PRONUNCIATION_CHAIN_TYPES = CSS_REVIEW_TYPES | {"Supplement", "Symbol", "Link"}
 # Proxy requests fan out in parallel by source. One proxy attempt is capped at
-# 2 seconds; if it is unavailable, the reliable direct path still gets its
-# existing two 2.25-second attempts plus 0.5-second backoff. That 7-second
-# sequential chain fits a source's 8-second envelope, while the evidence
-# deadline leaves another 2 seconds for cancellation and aggregation.
+# 5 seconds: a keytao-next cache miss fetches mainland sources from Vercel with
+# a 4-second upstream attempt, and for zdic/baidu the proxy is the only carrier
+# that works (direct fetches time out or get 403). If the proxy is unavailable,
+# the direct path gets the remaining 3 seconds of the source's 8-second
+# envelope (one 2.25-second attempt), while the evidence deadline leaves
+# another 2 seconds for cancellation and aggregation.
 PRONUNCIATION_EVIDENCE_TIMEOUT = 10.0
 PRONUNCIATION_SOURCE_TIMEOUT = 8.0
-PRONUNCIATION_PROXY_REQUEST_TIMEOUT = 2.0
+PRONUNCIATION_PROXY_REQUEST_TIMEOUT = 5.0
 PRONUNCIATION_SEARCH_FALLBACK_TIMEOUT = 5.0
 PRONUNCIATION_FETCH_ATTEMPT_TIMEOUT = 2.25
 PRONUNCIATION_FETCH_MAX_ATTEMPTS = 2
