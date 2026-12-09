@@ -5917,6 +5917,34 @@ async def _stage_understand_operation(ctx: TurnContext) -> bool:
                 and not await to_me()(ctx.bot, ctx.event, {})):
             ctx.response = None
             return True
+        keyword_only_chat = False
+        if (validated.op == "chat" and raw is not None and validated.refers_to_pending is False
+                and all(value.startswith("frame_backstop:") for value in violations)
+                and pending_snapshot is None
+                and ctx.platform == "qq"
+                and ctx.memory_context is not None and ctx.memory_context.space_type == "group"
+                and not (ctx.reply_reference.is_reply and ctx.reply_reference.is_to_bot)
+                and (GROUP_TRIGGER_KEYWORD_ANY in ctx.message_text
+                     or ctx.message_text.lstrip().startswith(GROUP_TRIGGER_KEYWORD_START))):
+            try:
+                keyword_only_chat = not await to_me()(ctx.bot, ctx.event, {})
+            except (AttributeError, TypeError):
+                keyword_only_chat = False  # unknown addressing keeps the existing route
+        if keyword_only_chat:
+            # Only a trigger keyword reached the bot and the model read chat: answer on the
+            # tool-free conversation route, never G11 or a word-query recovery (no add card).
+            ctx.semantic_nonwrite_route = "chat"
+            ctx.released_pending_turn = ctx.semantic_pending_released = True
+            ctx.scoped_pending_state = ctx.scoped_pending_intent = ctx.scoped_pending_response = None
+            ctx.response = None
+            _current_conversational_turn.set(None)
+            await _stage_generate_ai_response(ctx)
+            if isinstance(ctx.response, UnansweredChatReply):
+                ctx.response = enforce_conversational_reply(message, "", ctx.history or [])
+            for stage in RESPONSE_STAGES:
+                if await stage(ctx):
+                    return True
+            return True
         mixed_operations = has_mixed_entry_operations(message)
         mixed_operation_reply = "这条消息包含多个操作，尚未取得完整计划。本次未写入，请分别发送明确的操作指令。"
         if (
