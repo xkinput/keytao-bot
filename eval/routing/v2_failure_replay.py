@@ -70,11 +70,18 @@ def variant(sample, name):
 
 
 async def decide_sample(sample, client=None, model="offline-v2"):
-    parsed = await parse_operation(sample["message"], "ticket" if sample["ticket"] else "none",
-                                   client=client or fake_client(sample["model"]), model=model, v2=True)
+    from keytao_bot.plugins.chat_routing import _pending_context_for_command_intent
+
+    ticket = _pending_add_word_from_payload(sample["ticket"]) if sample["ticket"] else None
+    fake = fake_client(sample["model"]) if client is None else None
+    # The same serialized ticket the live parse sends, so a live run measures a model that sees the card.
+    parsed = await parse_operation(sample["message"], _pending_context_for_command_intent(ticket),
+                                   client=client or fake, model=model, v2=True)
+    if fake is not None and ticket is not None:
+        sent = fake.chat.completions.create.await_args.kwargs["messages"][1]["content"]
+        assert ticket.word in sent, f"{sample['id']}: ticket missing from pending_context"
     if parsed.unavailable:
         return intent_v2.ShadowDecision("unavailable", parsed.failure or "")
-    ticket = _pending_add_word_from_payload(sample["ticket"]) if sample["ticket"] else None
     return intent_v2.decide(
         parsed.plan, ticket=ticket, message=sample["message"], sender_is_owner=sample.get("owner", True),
         reply_bound=sample["reply_bound"], ticket_released=False, plan_error=parsed.plan_error or parsed.error,
