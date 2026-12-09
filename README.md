@@ -286,6 +286,18 @@ ENVIRONMENT=dev nb run
 - `WARNING`：警告信息
 - `ERROR`：仅错误
 
+### QQ 掉线自动重启（生产宿主机）
+
+`qq_watchdog` 每分钟把 QQ 在线状态写到 `data/qq_status.json`。宿主机 cron 每分钟运行一次 `scripts/napcat_autorestart.py`：账号确认离线满 10 分钟就执行一次 `docker restart napcat`（同一次掉线最多 1 次，每天最多 2 次）。重启、达到上限、重启后仍离线都会由 watchdog 发 Telegram 告警。
+
+在宿主机 root 的 crontab 里加一行：
+
+```
+* * * * * /usr/bin/python3 /root/project/keytao-bot/scripts/napcat_autorestart.py >> /var/log/napcat-autorestart.log 2>&1
+```
+
+日志在 `/var/log/napcat-autorestart.log`，重启预算和锁在 `/var/lib/napcat-autorestart/`。
+
 ## 📚 技术栈
 
 - **NoneBot2**：机器人框架

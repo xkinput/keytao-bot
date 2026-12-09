@@ -1,6 +1,10 @@
 import asyncio
+import importlib.util
+import json
 import sys
+import tempfile
 import unittest
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
@@ -48,11 +52,20 @@ async def _dispatch_to_watchdog(bot, event) -> None:
             await matcher().simple_run(bot, event, {})
 
 
+_spec = importlib.util.spec_from_file_location(
+    "napcat_autorestart", Path(__file__).resolve().parents[1] / "scripts" / "napcat_autorestart.py")
+autorestart = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(autorestart)
+
+
 class QQWatchdogTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
+        data_dir = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.cron = autorestart.Config(data_dir, data_dir / "host-state", "docker")
         states = patch.multiple(
             watchdog, _reported={}, _pending={}, _checking=set(),
-            _background_tasks=set(),
+            _background_tasks=set(), _offline_since=None,
+            STATUS_FILE=self.cron.status_file, AUTORESTART_EVENTS_DIR=self.cron.events_dir,
         )
         states.start()
         self.addCleanup(states.stop)
@@ -177,3 +190,46 @@ class QQWatchdogTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("aliyun", text)
         self.assertIn("docker restart napcat", text)
         self.assertNotIn("WebUI 重新登录", text)
+
+    async def test_status_file_feeds_the_host_cron_and_keeps_outage_start(self):
+        watchdog._record_status(False, now=1000.0)
+        watchdog._record_status(None, now=1600.0)  # NapCat link down: outage start must not move
+        self.assertEqual(json.loads(self.cron.status_file.read_text()),
+                         {"online": None, "offline_since": 1000.0, "heartbeat_at": 1600.0})
+        watchdog._record_status(False, now=1660.0)
+        with patch.object(watchdog, "_offline_since", None):  # keytao-bot restarted mid-outage
+            self.assertEqual(watchdog._load_offline_since(), 1000.0)
+
+        with patch.object(autorestart, "_docker_restart", return_value=0) as restart:
+            autorestart.run_once(self.cron, now=1660.0)
+        restart.assert_called_once()
+
+        watchdog._record_status(True, now=1720.0)
+        self.assertIsNone(json.loads(self.cron.status_file.read_text())["offline_since"])
+
+    async def test_host_cron_events_become_distinct_alerts_and_are_consumed(self):
+        events = [
+            ("restarted", {"offline_since": 0.0, "restarts_today": 1, "daily_limit": 2}),
+            ("budget_exhausted", {"offline_since": 0.0, "restarts_today": 2, "daily_limit": 2}),
+            ("still_offline", {"offline_since": 0.0}),
+            ("restart_failed", {"offline_since": 0.0, "exit_code": 1}),
+        ]
+        for offset, (kind, fields) in enumerate(events):
+            autorestart._emit(self.cron, 660.0 + offset, kind, **fields)
+        with patch.object(watchdog, "_send_tg", new_callable=AsyncMock,
+                          side_effect=[True, False, True, True, True]) as send:
+            await watchdog._deliver_autorestart_events()  # Telegram refuses the second one
+            self.assertEqual(len(list(self.cron.events_dir.glob("*.json"))), 3)
+            await watchdog._deliver_autorestart_events()
+
+        texts = [call.args[0] for call in send.await_args_list]
+        self.assertEqual(texts[1], texts[2])  # the refused alert is retried, not lost
+        restarted, budget, still, failed = texts[0], texts[2], texts[3], texts[4]
+        self.assertIn("已自动重启", restarted)
+        self.assertIn("已达上限", budget)
+        self.assertIn("需要人工处理", budget)
+        self.assertIn("仍离线", still)
+        self.assertIn("需要人工处理", still)
+        self.assertIn("需要人工处理", failed)
+        self.assertNotIn("需要人工处理", restarted)
+        self.assertEqual(list(self.cron.events_dir.glob("*.json")), [])
