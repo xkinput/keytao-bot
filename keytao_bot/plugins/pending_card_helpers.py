@@ -8,6 +8,7 @@ import re
 from typing import Any, Dict, List, Optional, Tuple
 import unicodedata
 
+from ..utils.intent_gate import intent_gate
 from ..harness.authorization_grammar import (
     _multi_add_authorization_contract,
     _parse_code_word_changes,
@@ -412,6 +413,16 @@ def model_add_can_offer_confirmation(request, message: str) -> bool:
 
 
 def render_understood_pending_answer(request, state, prompt: str, message: str = "") -> str:
+    """Gated entry; the rule body is ``_render_understood_pending_answer_rule``."""
+    text = _render_understood_pending_answer_rule(request, state, prompt, message)
+    decision = intent_gate(
+        message, state, request, rule="G13.understood_answer_restated",
+        outcome="pass" if text else "veto",
+    )
+    return "" if decision.vetoed else text
+
+
+def _render_understood_pending_answer_rule(request, state, prompt: str, message: str = "") -> str:
     """Round-trip a model answer through the existing ticket's closed parsers."""
     from ..harness.semantic_parser import _pending_values
 

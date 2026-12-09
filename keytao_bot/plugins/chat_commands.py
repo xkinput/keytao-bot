@@ -14,6 +14,7 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from nonebot.log import logger
 
+from ..utils.intent_gate import intent_gate, veto_on_match
 from ..utils.community_vote import submitted_vote_receipt
 from ..harness.orchestrator import AUTHORITATIVE_LINK_TOOLS, AgentRequestContext
 from ..harness.conversation import (
@@ -9113,7 +9114,7 @@ def _quoted_draft_selection_request(
     raw = _strip_command_message_prefixes(message_text).strip()
     if (
         not raw
-        or re.search(r"[?？\"'“”‘’「」『』]", raw)
+        or veto_on_match("G3.quoted_draft_selection", r"[?？\"'“”‘’「」『』]", raw)
         or re.search(r"(?:不要|别|无需|不用|算了|取消)", raw)
     ):
         return None
@@ -12683,7 +12684,7 @@ def _pending_pronunciation_correction(
     raw = _strip_command_message_prefixes(message).strip()
     if (
         not raw
-        or re.search(r"[?？\"'“”‘’「」《》【】]", raw)
+        or veto_on_match("G3.pronunciation_correction", r"[?？\"'“”‘’「」《》【】]", raw)
         or re.search(r"(?:不要|别|不用|无需|解释|为什么|怎么|如何|假设|如果)", raw)
     ):
         return None
@@ -13605,8 +13606,10 @@ async def _resolve_target_recodes(request, message, original_operands, platform,
                 if match and (prefixed or match["connector"]):
                     matches.append((word, match["code"]))
             clauses.append(matches)
-    if (len(clauses) != len(request.operands) or any(not matches for matches in clauses)
-        or Counter(matches[0][1] for matches in clauses) != Counter(request.codes)):
+    if intent_gate(message, None, request, rule="G12.recode_clause", outcome="veto" if (
+        len(clauses) != len(request.operands) or any(not matches for matches in clauses)
+        or Counter(matches[0][1] for matches in clauses) != Counter(request.codes)
+    ) else "pass").vetoed:
         return None, (), "改码目标无法与本条消息逐项对应；请逐项写明词条和目标编码，本次未写入。"
     entries = {}
     words, codes = [], []
@@ -13640,7 +13643,8 @@ async def _resolve_target_recodes(request, message, original_operands, platform,
 
 async def resolve_model_replace(request, platform, user_id, *, message="", original_operands=()):
     """Resolve model old/new fields against exact dictionary rows, never prose."""
-    if has_numbered_replacement_clause(message):
+    if intent_gate(message, None, request, rule="G12.numbered_replacement",
+                   outcome="veto" if has_numbered_replacement_clause(message) else "pass").vetoed:
         return None, (), "请同时写明编号 1 的删词和编号 2 的加词，两项编码须相同。本次未写入。"
     if request.op == "reorder" and not request.codes and len(request.operands) >= 2:
         parsed_explicit = _parse_explicit_order_reorder_command(message)

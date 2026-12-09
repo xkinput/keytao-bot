@@ -14,6 +14,7 @@ from urllib.parse import urlsplit
 
 from nonebot.log import logger
 
+from keytao_bot.utils.intent_gate import intent_gate
 from keytao_bot.utils.community_vote import submitted_vote_receipt, submitted_vote_receipts
 from keytao_bot.utils.llm_policy import (
     chat_usage_metrics,
@@ -2835,6 +2836,9 @@ class AgentOrchestrator:
                             and result_data.get("policyBlocked") is True
                             and result_data.get("blockReason") == "verb_not_matched"
                             and result_data.get("missing") == ["executionVerb"]
+                            and intent_gate(
+                                None, None, None, rule="G6.orchestrator_verb", outcome="rewrite",
+                            ).rewritten
                         ):
                             if termination_state is not None:
                                 termination_state["model_authored_reply"] = False

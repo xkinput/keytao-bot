@@ -8,6 +8,7 @@ from typing import Any, Iterable, Optional
 import unicodedata
 from urllib.parse import urlsplit
 
+from .intent_gate import intent_gate, veto_on_match
 from .candidate_inventory import protected_candidate_occupants
 from .commonness_copy import (
     candidate_commonness_comparisons_copy,
@@ -706,7 +707,7 @@ def parse_pending_assent_phrase(
     )
     question = _NATURAL_QUESTION_RE.search(source) is not None
     framed = bool(
-        re.search(r"[\"'`“”‘’「」『』]", source)
+        veto_on_match("G3.assent_quote", r"[\"'`“”‘’「」『』]", source)
         or _NATURAL_UNSAFE_FRAME_RE.search(source)
     )
 
@@ -748,31 +749,18 @@ def parse_pending_assent_phrase(
             add_requested=add_requested,
             cancel_requested=cancel_requested,
         )
-    if question:
-        return PendingAssentPhrase(
-            True, False, submit_after, "question", add_requested,
-            cancel_requested,
-        )
-    if negation:
-        return PendingAssentPhrase(
-            True, False, submit_after, "negation", add_requested,
-            cancel_requested,
-        )
-    if framed:
-        return PendingAssentPhrase(
-            True, False, submit_after, "framed", add_requested,
-            cancel_requested,
-        )
-    if other_action:
-        return PendingAssentPhrase(
-            True, False, submit_after, "other_action", add_requested,
-            cancel_requested,
-        )
-    if not whole_match:
-        return PendingAssentPhrase(
-            True, False, submit_after, "extra_content", add_requested,
-            cancel_requested,
-        )
+    for rule, reason, hit in (
+        ("G1.question", "question", question),
+        ("G1.negation", "negation", negation),
+        ("G1.framed", "framed", framed),
+        ("G1.other_action", "other_action", other_action),
+        ("G1.extra_content", "extra_content", not whole_match),
+    ):
+        if intent_gate(source, None, None, rule=rule, outcome="veto" if hit else "pass").vetoed:
+            return PendingAssentPhrase(
+                True, False, submit_after, reason, add_requested,
+                cancel_requested,
+            )
     return PendingAssentPhrase(
         True,
         True,
@@ -1248,7 +1236,7 @@ def parse_pending_candidate_selection(text: str) -> PendingCandidateSelection | 
     source = unicodedata.normalize("NFKC", str(text or "")).strip().rstrip("。.").strip()
     if (
         not source
-        or re.search(r"[?？\"'“”‘’「」『』]", source)
+        or veto_on_match("G3.candidate_selection", r"[?？\"'“”‘’「」『』]", source)
         or re.search(r"(?:不要|别|取消|删除|移除|解释|复述|他说)", source)
     ):
         return None

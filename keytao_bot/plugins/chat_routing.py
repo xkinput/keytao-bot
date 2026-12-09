@@ -11,6 +11,7 @@ from typing import Any, Awaitable, Callable, Dict, List, Optional, Tuple
 
 from nonebot.log import logger
 
+from ..utils.intent_gate import intent_gate, veto_on_match
 from ..harness.state import (
     ActiveDraftOperation,
     AdvertisedWordSetSnapshot,
@@ -387,7 +388,7 @@ def _parse_explicit_order_reorder_command(
         not source
         or "\n" in source
         or "\r" in source
-        or re.search(r"[?？\"'“”‘’「」『』]", source)
+        or veto_on_match("G3.explicit_order_reorder", r"[?？\"'“”‘’「」『』]", source)
         or re.search(r"^(?:不要|别|无需|不用|不必|先不要|暂不|不要再)", source)
         or re.search(r"^(?:他说|她说|他们说|有人说|引用|转述|例如|比如)[：:]?", source)
         or _NEGATIVE_MODAL_RE.search(source)
@@ -458,7 +459,7 @@ def _parse_word_list_reorder_command(
     ).strip()
     if (
         not source
-        or re.search(r"[?？\"'“”‘’『』]", source)
+        or veto_on_match("G3.word_list_reorder", r"[?？\"'“”‘’『』]", source)
         or re.search(r"^(?:不要|别|无需|不用|不必)", source)
         or re.search(r"^(?:他说|她说|他们说|有人说|引用|转述)[：:]?", source)
     ):
@@ -580,7 +581,7 @@ def _parse_code_list_reorder_command(
     ).strip()
     if (
         not source
-        or re.search(r"[?？\"'“”‘’「」『』]", source)
+        or veto_on_match("G3.code_list_reorder", r"[?？\"'“”‘’「」『』]", source)
         or re.search(r"^(?:不要|别|无需|不用|不必|先不要|暂不|不要再)", source)
         or re.search(r"^(?:他说|她说|他们说|有人说|引用|转述|例如|比如)[：:]?", source)
     ):
@@ -1175,6 +1176,8 @@ def _pending_assent_rejection_response(
         if live_words and assent.rejection != "negation"
         else ""
     )
+    if not intent_gate(message_text, state, None, rule="G2.assent_rejection", outcome="veto").vetoed:
+        return None
     return render_remediation_reply(
         reasons.get(
             assent.rejection,
@@ -1735,7 +1738,7 @@ def _pending_numbered_eviction_intent(
     source = _strip_command_message_prefixes(
         trusted_mutation_source(message_text)
     ).strip()
-    if not source or re.search(r"[?？\"'“”‘’「」『』]", source):
+    if not source or veto_on_match("G3.numbered_eviction", r"[?？\"'“”‘’「」『』]", source):
         return None
     match = next(
         (
@@ -1945,7 +1948,7 @@ def _structural_pending_add_word_selector(
         return numbered_eviction
     if (
         not stripped
-        or re.search(r"[?？\"'“”‘’「」『』]", stripped)
+        or veto_on_match("G3.add_word_selector", r"[?？\"'“”‘’「」『』]", stripped)
     ):
         return None
     reply_number = re.fullmatch(
@@ -2746,7 +2749,7 @@ def _resolve_multi_word_pending_candidate_selection(
     ).strip()
     if (
         not source
-        or re.search(r"[?？\"'“”‘’「」『』]", source)
+        or veto_on_match("G3.multi_word_selection", r"[?？\"'“”‘’「」『』]", source)
         or re.search(r"(?:不要|别|取消|删除|移除|解释|复述|他说)", source)
     ):
         return None, None, None
