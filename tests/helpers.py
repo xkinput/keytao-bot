@@ -1619,7 +1619,8 @@ async def B19PartialReplyBindingTests_assert_refused(self, reply_id, message="å°
     await self.turn(message, reply_id, raw=raw)
     self.assertEqual(self.http.writes, writes)
     self.assertIs(self.replay.store.get_record(self.replay.author), record)
-    self.assertEqual(record, snapshot)
+    # The refusal re-shows this card, so its message id is bound like the card's.
+    self.assertEqual(replace(record, origin_message_id=snapshot.origin_message_id), snapshot)
     self.assertRegex(self.replay.last_response, REFUSAL)
 
 # Source: test_b20_display.py

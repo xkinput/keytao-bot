@@ -13,6 +13,7 @@ from keytao_bot.harness.state import (
     MemoryConversationStateStore,
     PendingAddWord,
     PendingToolConfirm,
+    create_pending_trusted_word_record,
 )
 
 GENERIC = "当前还有待确认的操作，请先处理或取消，本次未写入。"
@@ -186,6 +187,95 @@ class PendingReplyClarityTests(unittest.IsolatedAsyncioTestCase):
                 self.assertIn("「基督徒」jdtv → jdt", delivered)
                 self.assertIn("回复「确认」执行，或「取消」。", delivered)
 
+    def deliver(self, text, memory):
+        token = self.chat.current_draft_delivery_claims.set([])
+        try:
+            return self.chat._prepare_user_facing_reply(text, memory)
+        finally:
+            self.chat.current_draft_delivery_claims.reset(token)
+
+    async def test_repeated_refusals_keep_one_header_and_both_quotes_bind(self):
+        _kind, make_state, card = CARDS[1]
+        for platform in ("qq", "telegram"):
+            with self.subTest(platform=platform):
+                memory = harness.ChatMemoryContext(
+                    platform=platform, user_id="342076716", space_type="group",
+                    space_id="10001", speaker_name="测试用户",
+                )
+                address = memory.conversation_address
+                self.store.set(address, make_state(), owner_label="测试用户")
+                self.store.bind_origin_prompt_digest(address, self.routing._prompt_capability_digest(card))
+                record = self.store.get_record(address)
+                self.store.bind_origin_message_ids(record, ["100"])
+                history, quotes = [{"role": "assistant", "content": card}], [("100", card)]
+                for attempt in range(3):
+                    delivered = self.deliver(self.chat._pending_block_reply(record, history), memory)
+                    self.assertEqual(delivered.count("本次未写入："), 1, delivered)
+                    self.assertTrue(delivered.endswith(card), delivered)
+                    # QQ binds each delivered message id the same way it binds the card's.
+                    bound = self.chat._pending_reply_record(delivered, memory)
+                    if platform == "qq":
+                        self.assertIs(bound, record)
+                        self.chat._bind_pending_reply_message_ids(bound, {"message_id": f"10{attempt + 1}"})
+                    history.append({"role": "assistant", "content": delivered})
+                    quotes.append((f"10{attempt + 1}", delivered))
+                self.assertEqual(record.origin_prompt_digest, self.routing._prompt_capability_digest(card))
+                for message_id, text in quotes:
+                    reference = harness.ReplyReferenceInfo(
+                        is_reply=True, is_to_bot=True, text=text, message_id=message_id,
+                    )
+                    self.assertTrue(self.routing._verified_bot_reply_matches_record(reference, record), text)
+                    # An unquoted answer checks the latest bot message the same way.
+                    self.assertEqual(self.routing._prompt_capability_digest(text), record.origin_prompt_digest)
+
+    async def test_records_without_answer_forms_never_offer_confirm(self):
+        records = (
+            ("context word", create_pending_trusted_word_record("和马", "hems", "Phrase"), ()),
+            ("broken plan", PendingToolConfirm("keytao_understood_command", {"command_text": "加词 盖亚 ghys"}),
+             ("测试用户 的指令确认", "加词 盖亚 ghys", "可回复「取消」。")),
+            ("broken choice", PendingToolConfirm("keytao_choice_offer", {
+                "_choice_reason": "「盖亚」已在词库", "options": [{"label": "A", "description": "保留 ghys"}]}),
+             ("测试用户 的方案选择", "「盖亚」已在词库", "A. 保留 ghys", "可回复「取消」。")),
+        )
+        for name, state, fragments in records:
+            with self.subTest(record=name):
+                self.store.delete(self.author)
+                self.store.set(self.author, state, owner_label="测试用户")
+                response = self.chat._pending_block_reply(self.store.get_record(self.author), [])
+                self.assertNotIn("「确认」", response)
+                self.assertNotIn("待确认\n", response)
+                self.assertIn("本次未写入", response)
+                for fragment in fragments:
+                    self.assertIn(fragment, response)
+
+    async def test_quote_never_refuses_a_displacement_for_a_context_record(self):
+        self.store.set(self.author, create_pending_trusted_word_record("和马", "hems", "Phrase"), owner_label="测试用户")
+        ctx = self.chat.TurnContext(
+            bot=None, event=None, platform="qq", user_id=self.author.actor_id,
+            message_text="顶替", normalized_message_text="顶替",
+            conv_key=self.author, space_key=self.author.space_key,
+            memory_context=self.memory, owner_label="测试用户", history=[],
+            reply_reference=harness.ReplyReferenceInfo(
+                is_reply=True, is_to_bot=True, text="Another unrelated bot message", message_id="999",
+            ),
+        )
+        with (
+            patch.object(self.commands, "parse_reviewed_displacement", return_value=object()),
+            patch.object(self.commands, "try_handle_reviewed_displacement", AsyncMock(return_value="DISPLACED")),
+        ):
+            await self.chat._try_reviewed_operand_reply(ctx)
+        self.assertEqual(ctx.response, "DISPLACED")
+
+    async def test_executing_record_says_it_is_running_not_how_to_confirm(self):
+        _kind, make_state, card = CARDS[1]
+        history = self.seed(make_state(), card)
+        record = self.store.get_record(self.author)
+        self.assertTrue(self.store.begin_execution(record))
+        response = self.chat._pending_block_reply(record, history)
+        self.assertIn("正在执行（测试用户 的顺延调码确认）", response)
+        self.assertIn("「基督徒」jdtv → jdt", response)
+        self.assertNotIn("「确认」", response)
+
 
 def write_receipt(items, user_id="342076716", platform="qq"):
     return {
@@ -262,6 +352,22 @@ class UncommittedDraftNoteTests(unittest.TestCase):
         reply = self.deliver("✅ 已加入草稿：盖亚 ghys", receipts, "加词 盖亚，加入并提交")
         self.assertIn("已提交审核", reply)
         self.assertNotIn(NOTE, reply)
+
+    def test_warning_that_mentions_the_dictionary_keeps_the_note(self):
+        reply = self.deliver(
+            "✅ 已加入草稿：盖亚 ghys\n⚠️ 「盖亚」已入库，编码重复",
+            [write_receipt([item(1, "盖亚", "ghys")])], "加词 盖亚 ghys",
+        )
+        self.assertEqual(reply.count(NOTE), 1, reply)
+
+    def test_no_write_or_skipped_only_adds_no_note(self):
+        for name, extra in (("noWrite", {"noWrite": True}), ("skipped", {"skipped": [{"word": "盖亚", "reason": "duplicate"}]})):
+            with self.subTest(result=name):
+                receipt = write_receipt([item(1, "盖亚", "ghys")])
+                receipt["writeReceipt"].update(writtenItems=[], **extra)
+                reply = self.deliver("ℹ️ 草稿里已有「盖亚」ghys，未重复写入。", [receipt], "加词 盖亚")
+                self.assertNotIn(NOTE, reply)
+                self.assertNotIn("已写入草稿", reply)
 
 
 if __name__ == "__main__":

@@ -2447,16 +2447,30 @@ def _pending_block_reply(
     reason: str = "当前还有待确认的操作",
 ) -> str:
     """Refuse this turn by showing the pending card as its owner saw it."""
-    if record is None:
-        # Released without any ticket: the turn was routed as a question or chat.
+    if record is None or isinstance(record.state, (PendingTrustedWordRecord, PendingAdvertisedWordSets)):
+        # No ticket to answer (context records grant nothing): the turn was routed as a question or chat.
         return "这条消息按提问处理，本次未写入。"
-    state = record.state
-    # The delivered card is the source of truth; any card type that binds its
-    # digest is reproduced verbatim, with its own confirm/cancel forms.
+    if record.execution_id:
+        # Its answer forms are spent; say what is running instead.
+        reason, card = "上一项操作正在执行", _chat_render._format_pending_state_details(record.state)
+    else:
+        card = _pending_card_text(record, history)
+    return trust_gate_reply(
+        _chat_routing.pending_refusal(
+            reason, _chat_routing._pending_owner_label(record), _pending_card_kind(record), card.strip(),
+        ),
+        _current_turn_message.get(""),
+    )
+
+
+def _pending_card_text(record: PendingStateRecord, history: Optional[List[Dict[str, Any]]]) -> str:
+    """The card as its owner saw it, with its own confirm/cancel forms."""
+    # The delivered card is the source of truth. A refusal binds like the card it
+    # carries, so either one found in history yields the original card text.
     card = next((
-        str(row.get("content") or "") for row in reversed(history or [])
+        _chat_routing.strip_pending_refusal_header(content) for row in reversed(history or [])
         if row.get("role") == "assistant" and record.origin_prompt_digest
-        and _chat_routing._prompt_capability_digest(str(row.get("content") or "")) == record.origin_prompt_digest
+        and _chat_routing._prompt_capability_digest(content := str(row.get("content") or "")) == record.origin_prompt_digest
     ), "") or (
         _render_live_shift_record(record)
         or _render_live_single_candidate_record(record)
@@ -2465,32 +2479,34 @@ def _pending_block_reply(
         or _render_live_duplicate_record(record)
         or _render_live_word_set_record(record)
     )
+    if card:
+        return card
+    function_name = getattr(record.state, "function_name", "")
+    details = _chat_render._format_pending_state_details(record.state)
+    if function_name in {"keytao_choice_offer", "keytao_understood_command"}:
+        # Its own renderer rejected the sealed plan, so only 取消 still works.
+        return details + "\n可回复「取消」。"
+    return details + "\n" + _chat_render.pending_confirmation_copy_for_tool(function_name)
+
+
+def _pending_card_kind(record: PendingStateRecord) -> str:
+    state = record.state
     function_name = getattr(state, "function_name", "")
-    if not card:
-        card = (
-            _chat_render._format_pending_state_details(state) + "\n"
-            + _chat_render.pending_confirmation_copy_for_tool(function_name)
-        )
     if isinstance(state, PendingAddWord):
-        kind = "选编码卡片"
-    elif isinstance(state, PendingAdvertisedWordSets):
-        kind = "候选词列表"
-    elif function_name == "keytao_submit_batch" and state.args.get("_recent_own_write") is True:
-        kind = "未提交的草稿"
-    else:
-        kind = {
-            "keytao_shift_phrase_code": "顺延调码确认",
-            "keytao_batch_add_to_draft": "写入草稿确认",
-            "keytao_create_phrase": "加词确认",
-            "keytao_remove_draft_item": "删除确认",
-            "keytao_batch_remove_draft_items": "删除确认",
-            "keytao_submit_batch": "提交确认",
-            "keytao_recall_batch": "撤回确认",
-        }.get(function_name, "操作确认")
-    return trust_gate_reply(
-        f"{reason}（{_chat_routing._pending_owner_label(record)} 的{kind}），本次未写入：\n{card.strip()}",
-        _current_turn_message.get(""),
-    )
+        return "选编码卡片"
+    if function_name == "keytao_submit_batch" and state.args.get("_recent_own_write") is True:
+        return "未提交的草稿"
+    return {
+        "keytao_shift_phrase_code": "顺延调码确认",
+        "keytao_batch_add_to_draft": "写入草稿确认",
+        "keytao_create_phrase": "加词确认",
+        "keytao_remove_draft_item": "删除确认",
+        "keytao_batch_remove_draft_items": "删除确认",
+        "keytao_submit_batch": "提交确认",
+        "keytao_recall_batch": "撤回确认",
+        "keytao_choice_offer": "方案选择",
+        "keytao_understood_command": "指令确认",
+    }.get(function_name, "操作确认")
 
 
 def _reply_carries_live_candidate_state(
@@ -3052,6 +3068,16 @@ def _enforce_candidate_reply_contract(
 UNCOMMITTED_DRAFT_NOTE = "尚未提交，还不会进审核或生效；要提交就发「提交」。"
 
 
+def _draft_write_changed(delta: Dict[str, Any]) -> bool:
+    """False only when the server says nothing changed: noWrite, or skipped items alone."""
+    if delta.get("noWrite") is True:
+        return False
+    return not (
+        delta.get("skipped")
+        and not (delta.get("writtenItems") or delta.get("updatedItems") or delta.get("receiptItemsUnavailable"))
+    )
+
+
 def _append_unreported_submit_status(
     prepared: str,
     deliveries: List[Dict[str, Any]],
@@ -3109,15 +3135,18 @@ def _append_unreported_submit_status(
             bare_result = prefix in _reply_copy.BARE_ACTION_CLAIM_PREFIXES and match.group() != _reply_copy.PENDING_REVIEW_CLAIM
             if current_action or bare_result:
                 return "本次没有可核验的对应操作成功回执，无法确认操作已完成；请查看草稿核对。"
-    if not claim_receipts["write"]:
+    if not any(
+        receipt.get("operationKind") == "draft_write" and _draft_write_changed(receipt.get("writeReceipt") or {})
+        for receipt in deliveries
+    ):
         return prepared
     if parse_pending_assent_phrase(_current_turn_message.get("")).cancel_requested:
         return prepared
     if UNCOMMITTED_DRAFT_NOTE in prepared:
         return prepared
-    if any(receipt.get("operationKind") == "draft_submit" for receipt in deliveries):
-        return prepared
-    if _reply_copy.has_submitted_draft_receipt(prepared):
+    # Only this turn's receipts say whether it was submitted; reply wording such
+    # as a warning that a word 「已入库」 does not.
+    if any(receipt.get("operationKind") in {"draft_submit", "dictionary_approval"} for receipt in deliveries):
         return prepared
     record = (
         conversation_state_store.get_record(conv_key)
@@ -3283,6 +3312,9 @@ def _prepare_user_facing_reply(
         }:
             prepared = "\n".join(lines[1:]).lstrip()
     if live_record is not None and not live_record.execution_id and (
+        # A refusal carries the card; the card keeps its own binding.
+        _chat_routing.strip_pending_refusal_header(prepared) == prepared
+    ) and (
         (
             advertised_reply_contract(prepared).requires_live_state
             and _advertised_reply_matches_live_record(prepared, live_record)
@@ -5652,7 +5684,11 @@ async def _try_reviewed_operand_reply(ctx: TurnContext) -> bool:
     elif draft_operation_coordinator.find_for_actor((ctx.platform, ctx.user_id)) is not None:
         return False
     elif displacement is not None:
-        if record is not None and ctx.reply_reference.is_reply and not _verified_pending_reply(ctx, record):
+        if (
+            # Context records are not tickets: a quote need not answer them.
+            record is not None and not isinstance(record.state, (PendingTrustedWordRecord, PendingAdvertisedWordSets))
+            and ctx.reply_reference.is_reply and not _verified_pending_reply(ctx, record)
+        ):
             response = _pending_block_reply(
                 record, ctx.history if ctx.history is not None else get_history(ctx.conv_key),
                 "这条回复未对应当前待确认操作",

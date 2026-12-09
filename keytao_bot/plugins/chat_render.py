@@ -823,6 +823,16 @@ def _format_pending_state_details(state: PendingState) -> str:
             if isinstance(display.get("items"), list)
             else []
         )
+    elif function_name in {"keytao_understood_command", "keytao_choice_offer"}:
+        # Whatever plan text the record carries, even when it no longer validates.
+        options = [option for option in args.get("options") or [] if isinstance(option, dict)] if isinstance(args.get("options"), list) else []
+        lines.extend(str(text) for text in (
+            args.get("_choice_reason"), args.get("command_text"),
+            *(f"{option['label']}. {option.get('description') or ''}".strip() if option.get("label")
+              else option.get("command_text") for option in options),
+        ) if text)
+        if not lines:
+            lines.append("记录内容不完整")
     else:
         lines.append("待确认")
 
