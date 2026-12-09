@@ -18,6 +18,7 @@ from keytao_bot.harness.state import (
     PendingAddWord,
     PendingToolConfirm,
 )
+from keytao_bot.harness.semantic_parser import SemanticParse
 
 
 class SemanticDirectExecTests(unittest.IsolatedAsyncioTestCase):
@@ -439,7 +440,7 @@ class SemanticDirectExecTests(unittest.IsolatedAsyncioTestCase):
                     payload = raw_operation(op=op, operands=list(operands), codes=list(codes), confidence=confidence)
                     if confidence is None:
                         payload.pop("confidence")
-                    with patch("keytao_bot.harness.semantic_parser.parse_operation", AsyncMock(return_value=payload)):
+                    with patch("keytao_bot.harness.semantic_parser.parse_operation", AsyncMock(return_value=SemanticParse.from_raw(payload))):
                         handled, ctx = await self.stage(message, op, operands, codes)
                     if op == "swap":
                         self.assertFalse(handled, ctx.response)
@@ -492,7 +493,7 @@ class SemanticDirectExecTests(unittest.IsolatedAsyncioTestCase):
                     conv_key=self.author, space_key=self.author.space_key, owner_label="Offline owner",
                     reply_reference=harness.ReplyReferenceInfo(is_reply=True, is_to_bot=True, text="Another bot message"),
                 )
-                with patch("keytao_bot.harness.semantic_parser.parse_operation", AsyncMock(return_value=payload)):
+                with patch("keytao_bot.harness.semantic_parser.parse_operation", AsyncMock(return_value=SemanticParse.from_raw(payload))):
                     self.assertFalse(await self.chat._stage_understand_operation(ctx), ctx.response)
                 self.assertEqual(self.calls, [])
                 self.assertEqual(self.writes, [])

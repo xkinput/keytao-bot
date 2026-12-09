@@ -18,6 +18,7 @@ from keytao_bot.harness.state import (
     PendingAddWord,
     PendingToolConfirm,
 )
+from keytao_bot.harness.semantic_parser import SemanticParse
 
 
 class SemanticQueryRouteTests(unittest.IsolatedAsyncioTestCase):
@@ -766,7 +767,7 @@ class SemanticQueryRouteTests(unittest.IsolatedAsyncioTestCase):
     async def test_ambiguous_draft_cancel_asks_for_the_operation_before_tools(self):
         ctx = self.context("撤销草稿")
         raw = raw_operation(op="draft_clear", operands=[], codes=[])
-        classify = AsyncMock(return_value=raw)
+        classify = AsyncMock(return_value=SemanticParse.from_raw(raw))
         clear = AsyncMock(return_value=self.chat.DraftActionResult("当前草稿已经是空的。"))
         with (
             patch.dict(os.environ, {"KEYTAO_SEMANTIC_ROUTE_OPS": "draft_clear,draft_recall,direct_exec"}),

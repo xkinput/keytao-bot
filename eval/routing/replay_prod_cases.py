@@ -238,7 +238,8 @@ class Replay:
         message_token = self.chat._current_turn_message.set(message)
         turn_token = self.chat._current_conversational_turn.set(None)
         try:
-            with patch.object(semantic_parser, "parse_operation", AsyncMock(return_value=raw)):
+            with patch.object(semantic_parser, "parse_operation",
+                              AsyncMock(return_value=semantic_parser.SemanticParse.from_raw(raw))):
                 stages = self.chat.STAGES
                 start = next(i for i, stage in enumerate(stages) if stage.__name__ == "_stage_understand_operation_early")
                 for stage in stages[start:]:
@@ -363,10 +364,10 @@ async def run(rows, *, live=False, record_path=None):
                             tracked = _UsageClient(client)
                             current = replay.store.get_record(replay.author)
                             pending_context = replay.chat._pending_context_for_command_intent(current.state if current else None)
-                            raw = await asyncio.wait_for(parse_operation(
+                            raw = (await asyncio.wait_for(parse_operation(
                                 turn["message"], pending_context, client=tracked,
                                 model=model, timeout=15.0,
-                            ), timeout=15.0)
+                            ), timeout=15.0)).raw
                             usage.update(tracked.usage)
                             completed.append({"id": row["id"], "turn": index,
                                               "message": turn["message"], "pending_context": pending_context,

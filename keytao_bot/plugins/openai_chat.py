@@ -13,7 +13,6 @@ from datetime import datetime, timezone
 from functools import lru_cache
 from itertools import islice
 from pathlib import Path
-from types import SimpleNamespace
 from typing import Any, AsyncIterator, Awaitable, Callable, Optional, List, Dict, Tuple
 
 from nonebot import on_message, on_command, get_driver
@@ -5049,32 +5048,6 @@ def _owner_bound_literal_text(ctx: TurnContext, record: PendingStateRecord) -> s
 SEMANTIC_BUSY_REPLY = "语义服务暂时繁忙，这条指令我没能理解，本次未写入，请稍后再发一次。"
 
 
-class _SemanticFailureRecorder:
-    """Wrap the semantic-parse client to remember why ``create()`` failed."""
-
-    def __init__(self, client: Any, failures: List[str]):
-        self._client = client
-        self._failures = failures
-        self.chat = SimpleNamespace(completions=SimpleNamespace(create=self._create))
-
-    def with_options(self, **options: Any) -> "_SemanticFailureRecorder":
-        with_options = getattr(self._client, "with_options", None)
-        client = with_options(**options) if callable(with_options) else self._client
-        return _SemanticFailureRecorder(client, self._failures)
-
-    async def _create(self, **body: Any) -> Any:
-        try:
-            return await self._client.chat.completions.create(**body)
-        except asyncio.CancelledError:
-            # parse_operation's wait_for deadline cancels the call; a cancelled turn re-raises past this.
-            self._failures.append("TimeoutError")
-            raise
-        except Exception as error:
-            status = getattr(error, "status_code", None)
-            self._failures.append(f"{type(error).__name__}:{status}" if status else type(error).__name__)
-            raise
-
-
 def _semantic_failure_is_user_visible(
     ctx: TurnContext,
     fast_request: Any,
@@ -5863,15 +5836,15 @@ async def _stage_understand_operation(ctx: TurnContext) -> bool:
                 pending_snapshot = None
             message = ctx.normalized_message_text
             pending_context = _pending_context_for_command_intent(pending_snapshot)
-            semantic_failures: List[str] = []
             async with AsyncOpenAI(
                 api_key=OPENAI_API_KEY, base_url=OPENAI_BASE_URL,
                 timeout=8.0, max_retries=1,
             ) as client:
-                raw = await parse_operation(
-                    message, pending_context, client=_SemanticFailureRecorder(client, semantic_failures),
+                parsed = await parse_operation(
+                    message, pending_context, client=client,
                     model=WORD_QUERY_INTENT_MODEL, timeout=8.0,
                 )
+            raw = parsed.raw
             validated, violations = validate_operation(raw, message, pending_snapshot, shift_known_words=(
                 _chat_commands._standalone_shift_bound_words(
                     conversation_state_store.get_record(ctx.conv_key),
@@ -5892,9 +5865,11 @@ async def _stage_understand_operation(ctx: TurnContext) -> bool:
         except Exception as error:
             logger.warning(f"[semantic_shadow] failed={type(error).__name__}")
             return False
-        if raw is None and semantic_failures:
+        if parsed.unavailable:
             visible = _semantic_failure_is_user_visible(ctx, fast_request, pending_snapshot, message)
-            logger.warning(f"[semantic_parse] failed={semantic_failures[-1]} user_visible={int(visible)}")
+            logger.warning(
+                f"[semantic_parse] failed={parsed.error} user_visible={int(visible)} kind={parsed.failure}"
+            )
             # Closed deterministic stages below still own their grammar; only a
             # turn that would fall through to free-form generation says so.
             ctx.semantic_failure_visible = visible
@@ -6444,10 +6419,10 @@ async def _stage_understand_operation(ctx: TurnContext) -> bool:
                             api_key=OPENAI_API_KEY, base_url=OPENAI_BASE_URL,
                             timeout=15.0, max_retries=1,
                         ) as client:
-                            raw = await parse_operation(
+                            raw = (await parse_operation(
                                 message, pending_context, client=client,
                                 model=WORD_QUERY_INTENT_MODEL,
-                            )
+                            )).raw
                         validated, violations = validate_operation(raw, message, pending_snapshot, shift_known_words=(
                             _chat_commands._standalone_shift_bound_words(
                                 conversation_state_store.get_record(ctx.conv_key),

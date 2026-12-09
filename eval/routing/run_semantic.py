@@ -264,9 +264,10 @@ async def collect_live(rows, configuration, concurrency, completed):
     async def record_one(index, row, is_gold):
         async with semaphore:
             tracked = _UsageClient(client)
-            raw = await parse_operation(row["message"], pending_context(row, is_gold), client=tracked, model=model)
+            parsed = await parse_operation(row["message"], pending_context(row, is_gold), client=tracked, model=model)
             completed[index] = {
-                "id": row["id"], "raw": raw, "model": model, "usage": dict(tracked.usage),
+                "id": row["id"], "raw": parsed.raw, "model": model, "usage": dict(tracked.usage),
+                **({"failure": parsed.failure} if parsed.failure else {}),
             }
 
     tasks = [asyncio.create_task(record_one(index, row, is_gold)) for index, (row, is_gold) in enumerate(rows)]
