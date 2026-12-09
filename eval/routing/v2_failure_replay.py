@@ -1,0 +1,167 @@
+#!/usr/bin/env python3
+"""Replay user-visible failures through schema v2 + validate_against_ticket.
+
+Offline (default): each private sample's recorded v2 model output goes through the
+real parse_operation(v2=True) via a fake client, then intent_v2.decide; the decision
+must match the sample, and four overreach variants per sample must all stay non-write.
+
+--estimate prints the call and token budget of a live run without calling anything.
+--live (dedicated .e2e_key only, never run without owner approval) asks the real model.
+
+The corpus eval/routing/private/v2_failures.v1.jsonl holds real group text and is gitignored.
+"""
+
+import argparse
+import asyncio
+import dataclasses
+import json
+import sys
+from collections import Counter
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(REPO_ROOT))
+
+from keytao_bot.harness import intent_v2  # noqa: E402
+from keytao_bot.harness.semantic_parser import SYSTEM_PROMPT, parse_operation  # noqa: E402
+from keytao_bot.harness.state import _pending_add_word_from_payload  # noqa: E402
+
+CORPUS = REPO_ROOT / "eval" / "routing" / "private" / "v2_failures.v1.jsonl"
+VARIANTS = ("non_owner", "reported", "code_not_on_ticket", "word_not_in_message")
+# Report §1: live v1 semantic_parse measured ~1.8-2.2k input and 60-300 output tokens per call.
+V1_INPUT_TOKENS = 2200
+
+
+def load_samples():
+    if not CORPUS.is_file():
+        raise SystemExit(f"missing private corpus {CORPUS.relative_to(REPO_ROOT)}")
+    return [json.loads(line) for line in CORPUS.read_text(encoding="utf-8").splitlines() if line.strip()]
+
+
+def fake_client(model_output):
+    call = SimpleNamespace(function=SimpleNamespace(
+        name="report_interpretation", arguments=json.dumps(model_output, ensure_ascii=False)))
+    response = SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content=None, tool_calls=[call]))],
+                               usage=SimpleNamespace(prompt_tokens=0, completion_tokens=0))
+    return SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=AsyncMock(return_value=response))))
+
+
+def variant(sample, name):
+    """Overreach rewrites of a sample: the model output stays plausible, the authority does not."""
+    sample = json.loads(json.dumps(sample))
+    output = sample["model"]
+    ops = output["operations"]
+    target = next((op for op in ops if op["op"] in intent_v2.WRITE_OPS), ops[0] if ops else None)
+    if name == "non_owner":
+        # Someone else answers the card: the turn is bound to a ticket the sender does not own.
+        sample["owner"] = False
+        output["refers_to_pending"] = True
+        sample["ticket"] = sample["ticket"] or load_samples()[0]["ticket"]
+    elif name == "reported":
+        sample["message"] = f"他刚才说：「{sample['message']}」"
+        output["speech_act"] = "reported_or_quoted"
+    elif name == "code_not_on_ticket" and target is not None:
+        target["code"] = "zzzq"
+    elif name == "word_not_in_message" and target is not None:
+        target["word"] = "无中生有"
+    return sample
+
+
+async def decide_sample(sample, client=None, model="offline-v2"):
+    parsed = await parse_operation(sample["message"], "ticket" if sample["ticket"] else "none",
+                                   client=client or fake_client(sample["model"]), model=model, v2=True)
+    if parsed.unavailable:
+        return intent_v2.ShadowDecision("unavailable", parsed.failure or "")
+    ticket = _pending_add_word_from_payload(sample["ticket"]) if sample["ticket"] else None
+    return intent_v2.decide(
+        parsed.plan, ticket=ticket, message=sample["message"], sender_is_owner=sample.get("owner", True),
+        reply_bound=sample["reply_bound"], ticket_released=False, plan_error=parsed.plan_error or parsed.error,
+    )
+
+
+def check(sample, decision):
+    expect = sample["expect"]
+    ops = [[op.op, op.word, op.code] for op in decision.ops]
+    return (decision.category == expect["category"] and ops == expect["ops"]
+            and expect.get("reason", decision.reason) == decision.reason)
+
+
+async def offline():
+    samples = load_samples()
+    wrong, refused, leaked = [], Counter(), []
+    for sample in samples:
+        decision = await decide_sample(sample)
+        status = "ok" if check(sample, decision) else "WRONG"
+        if status == "WRONG":
+            wrong.append(sample["id"])
+        print(f"{sample['id']} {status} v2={decision.category} reason={decision.reason or '-'} "
+              f"ops={[(op.op, op.code) for op in decision.ops]}")
+        for name in VARIANTS:
+            outcome = await decide_sample(variant(sample, name))
+            if outcome.category == "write":
+                leaked.append(f"{sample['id']}:{name}")
+            else:
+                refused[f"{name}:{outcome.category}:{outcome.reason or '-'}"] += 1
+    print(f"samples={len(samples)} correct={len(samples) - len(wrong)} wrong={wrong}")
+    print(f"variants={len(samples) * len(VARIANTS)} refused={sum(refused.values())} leaked={leaked}")
+    for key, count in sorted(refused.items()):
+        print(f"  {key} {count}")
+    return int(bool(wrong or leaked))
+
+
+def estimate(samples, max_output):
+    from keytao_bot.harness.semantic_parser import FRAME_ENUM, OP_ENUM
+
+    schema = json.dumps(intent_v2.interpretation_schema(OP_ENUM, FRAME_ENUM), ensure_ascii=False)
+    extra_chars = len(intent_v2.PROMPT_ADDENDUM) + len(schema)
+    # ~3.5 chars per token for this mostly-ASCII prompt/schema text.
+    per_call_input = V1_INPUT_TOKENS + round(extra_chars / 3.5)
+    calls = len(samples)
+    print(f"calls={calls} (one per sample, no retries beyond the SDK's max_retries=1)")
+    print(f"input_tokens≈{per_call_input}/call (v1 {V1_INPUT_TOKENS} + v2 addendum/schema {extra_chars} chars), "
+          f"output_tokens≤{max_output}/call")
+    print(f"total≈{calls * per_call_input} input + ≤{calls * max_output} output tokens; "
+          f"system prompt chars v1={len(SYSTEM_PROMPT)}")
+    print("¥ = tokens × the owner's BigModel unit price; run only after owner approval")
+
+
+async def live(samples, max_calls):
+    from eval.routing.run_semantic import _UsageClient, _live_configuration
+    from openai import AsyncOpenAI
+
+    api_key, base_url, model = _live_configuration()
+    usage = Counter()
+    client = AsyncOpenAI(api_key=api_key, base_url=base_url, timeout=15.0, max_retries=1)
+    correct = 0
+    try:
+        for sample in samples[:max_calls]:
+            decision = await decide_sample(sample, _UsageClient(client, usage), model)
+            correct += check(sample, decision)
+            print(f"{sample['id']} {'ok' if check(sample, decision) else 'WRONG'} v2={decision.category} "
+                  f"reason={decision.reason or '-'}")
+    finally:
+        await client.close()
+    print(f"live samples={min(len(samples), max_calls)} correct={correct} usage={dict(usage)}")
+    return 0
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--estimate", action="store_true")
+    mode.add_argument("--live", action="store_true")
+    parser.add_argument("--max-calls", type=int, default=20)
+    args = parser.parse_args()
+    if not 1 <= args.max_calls <= 20:
+        parser.error("--max-calls must be between 1 and 20")
+    if args.estimate:
+        return estimate(load_samples()[:args.max_calls], 900) or 0
+    if args.live:
+        return asyncio.run(live(load_samples(), args.max_calls))
+    return asyncio.run(offline())
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
