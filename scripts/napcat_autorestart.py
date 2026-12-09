@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import fcntl
 import json
+import math
 import os
 import subprocess
 import time
@@ -22,6 +23,7 @@ OFFLINE_AFTER = 600   # seconds the account must be confirmed offline before a r
 STALE_AFTER = 180     # watchdog heartbeat is every 60 s; older status means keytao-bot is down
 COOLDOWN = 600        # seconds after a restart before the next decision
 DAILY_LIMIT = 2       # restarts per Asia/Shanghai calendar day
+FUTURE_TOLERANCE = 5  # seconds a timestamp may lead our clock; more means the clock stepped back
 CONTAINER = "napcat"
 DOCKER_TIMEOUT = 120
 SHANGHAI = timezone(timedelta(hours=8))  # Asia/Shanghai has had no DST since 1991
@@ -50,7 +52,13 @@ def _log(now: float, message: str) -> None:
 
 
 def _number(value):
-    return value if isinstance(value, (int, float)) and not isinstance(value, bool) else None
+    """A finite timestamp, else None (json.loads accepts NaN and Infinity)."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    try:
+        return value if math.isfinite(value) else None
+    except OverflowError:  # an int too large for a float
+        return None
 
 
 def _day(timestamp: float):
@@ -91,6 +99,8 @@ def decide(cfg: Config, state: dict, now: float) -> str:
         return "no usable qq_status.json, not restarting"
     if now - heartbeat > STALE_AFTER:
         return "qq_status.json heartbeat is stale (keytao-bot down?), not restarting"
+    if heartbeat > now + FUTURE_TOLERANCE:
+        return "qq_status.json heartbeat is in the future (clock stepped back?), not restarting"
     online = status.get("online")
     since = _number(status.get("offline_since"))
 
@@ -114,7 +124,7 @@ def decide(cfg: Config, state: dict, now: float) -> str:
     if state.get("handled_offline_since") == since:
         return "this outage was already handled"
 
-    restarts = [t for t in state.get("restarts", []) if _number(t) is not None and now - t < 2 * 86400]
+    restarts = [t for t in state.get("restarts", []) if now - t < 2 * 86400]  # validated in run_once
     today = sum(1 for t in restarts if _day(t) == _day(now))
     state["handled_offline_since"] = since
     if today >= DAILY_LIMIT:
@@ -133,6 +143,12 @@ def decide(cfg: Config, state: dict, now: float) -> str:
     return f"restarted {CONTAINER}"
 
 
+def _valid_restarts(restarts, now: float) -> bool:
+    """A restart in the future would hide from today's count, so it makes the budget unreadable."""
+    return isinstance(restarts, list) and all(
+        _number(t) is not None and t <= now + FUTURE_TOLERANCE for t in restarts)
+
+
 def run_once(cfg: Config, now: float | None = None) -> str:
     now = time.time() if now is None else now
     cfg.lock_file.parent.mkdir(parents=True, exist_ok=True)
@@ -143,6 +159,8 @@ def run_once(cfg: Config, now: float | None = None) -> str:
             _log(now, "another run holds the lock, skipping")
             return "locked"
         state = _read_json(cfg.state_file) if cfg.state_file.exists() else {}
+        if state is not None and not _valid_restarts(state.get("restarts", []), now):
+            state = None
         if state is None:  # fail closed: without the budget we must not restart
             _log(now, f"{cfg.state_file} is unreadable, not restarting")
             return "state unreadable"

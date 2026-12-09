@@ -58,6 +58,7 @@ _reported: dict[str, set[str]] = {}
 _checking: set[str] = set()
 # Start of the current confirmed-offline outage (epoch seconds); survives bot restarts via STATUS_FILE.
 _offline_since: float | None = None
+_undeletable_events: set[str] = set()  # handled event files we could not delete; never resend them
 # strong references to fire-and-forget tasks, so the event loop cannot collect
 # them mid-flight (asyncio only keeps weak references to running tasks)
 _background_tasks: set[asyncio.Task] = set()
@@ -209,6 +210,14 @@ def _autorestart_alert(event: dict) -> str:
     return f"⚠️ {title}\n账号：{account}\n时间：{datetime.fromtimestamp(at).strftime('%H:%M:%S')}\n\n{detail}"
 
 
+def _discard_event(path: Path) -> None:
+    try:
+        path.unlink(missing_ok=True)
+    except OSError as error:
+        _undeletable_events.add(path.name)
+        logger.warning(f"[watchdog] cannot delete autorestart event {path.name}: {type(error).__name__}")
+
+
 async def _deliver_autorestart_events() -> None:
     """Send the host cron's alert events in order; keep a file until Telegram accepts it."""
     try:
@@ -216,15 +225,17 @@ async def _deliver_autorestart_events() -> None:
     except OSError:
         return
     for path in paths:
+        if path.name in _undeletable_events:
+            continue
         try:
             text = _autorestart_alert(json.loads(path.read_text()))
-        except (OSError, ValueError, KeyError, TypeError) as error:
+        except (OSError, ValueError, KeyError, TypeError, OverflowError) as error:
             logger.warning(f"[watchdog] dropping unreadable autorestart event {path.name}: {type(error).__name__}")
-            path.unlink(missing_ok=True)
+            _discard_event(path)
             continue
         if not await _send_tg(text):
             return  # retried on the next heartbeat
-        path.unlink(missing_ok=True)
+        _discard_event(path)
         logger.info(f"[watchdog] autorestart alert sent: {path.name}")
 
 

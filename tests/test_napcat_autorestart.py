@@ -23,7 +23,9 @@ def _shanghai(*args) -> float:
 
 class NapcatAutorestartTests(unittest.TestCase):
     def setUp(self):
-        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        tmp = tempfile.TemporaryDirectory()  # not enterContext: the host runs Python 3.9
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name)
         self.calls = root / "docker-calls"
         fake_docker = root / "docker"
         # Slow enough that two concurrent cron runs overlap.
@@ -116,6 +118,34 @@ class NapcatAutorestartTests(unittest.TestCase):
         self.run_at(next_day + 600, offline_since=next_day)
         self.assertEqual(self.restarts(), 3)
         self.assertEqual(self.events(), ["restarted", "restarted", "restarted"])
+
+    def test_future_heartbeat_does_not_restart(self):
+        # The host clock stepped back after the bot wrote the file, then the bot hung.
+        now = _shanghai(2026, 12, 10, 3, 30)
+        for ahead in (6, 3600, 365 * 86400):  # tolerance is 5 s
+            self.run_at(now, offline_since=now - 700, heartbeat_at=now + ahead)
+        self.assertEqual(self.restarts(), 0)
+        self.assertEqual(self.events(), [])
+
+    def test_non_finite_timestamps_do_not_restart(self):
+        now = _shanghai(2026, 12, 10, 3, 30)
+        self.cfg.status_file.parent.mkdir(parents=True)
+        for since, heartbeat in (("NaN", now), (now - 700, "NaN"), ("-Infinity", now), (now - 700, "Infinity")):
+            self.cfg.state_file.unlink(missing_ok=True)
+            self.cfg.status_file.write_text(  # json.loads accepts these bare tokens
+                f'{{"online": false, "offline_since": {since}, "heartbeat_at": {heartbeat}}}')
+            autorestart.run_once(self.cfg, now=now)
+        self.assertEqual(self.restarts(), 0)
+        self.assertEqual(self.events(), [])
+
+    def test_invalid_or_future_restart_history_fails_closed(self):
+        now = _shanghai(2026, 12, 10, 3, 30)
+        self.cfg.state_file.parent.mkdir(parents=True)
+        for restarts in ([now + 2 * 86400, now + 3 * 86400], 5, "x", [now - 60, None]):
+            self.cfg.state_file.write_text(json.dumps({"restarts": restarts}))
+            self.run_at(now, offline_since=now - 700)  # must not raise either
+        self.assertEqual(self.restarts(), 0)
+        self.assertEqual(self.events(), [])
 
 
 if __name__ == "__main__":

@@ -64,7 +64,7 @@ class QQWatchdogTests(unittest.IsolatedAsyncioTestCase):
         self.cron = autorestart.Config(data_dir, data_dir / "host-state", "docker")
         states = patch.multiple(
             watchdog, _reported={}, _pending={}, _checking=set(),
-            _background_tasks=set(), _offline_since=None,
+            _background_tasks=set(), _offline_since=None, _undeletable_events=set(),
             STATUS_FILE=self.cron.status_file, AUTORESTART_EVENTS_DIR=self.cron.events_dir,
         )
         states.start()
@@ -233,3 +233,23 @@ class QQWatchdogTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("需要人工处理", failed)
         self.assertNotIn("需要人工处理", restarted)
         self.assertEqual(list(self.cron.events_dir.glob("*.json")), [])
+
+    async def test_undeletable_or_odd_event_neither_kills_heartbeat_nor_repeats(self):
+        self.cron.events_dir.mkdir(parents=True)
+        for name, event in (
+            ("660000-restarted.json", {"kind": "restarted", "at": 660.0, "offline_since": 0.0,
+                                       "restarts_today": 1, "daily_limit": 2}),
+            ("661000-still_offline.json", {"kind": "still_offline", "at": 1e300}),  # OverflowError
+            ("662000-restart_failed.json", {"kind": "restart_failed", "at": 662.0, "exit_code": 1}),
+        ):
+            (self.cron.events_dir / name).write_text(json.dumps(event))
+        with (
+            patch.object(watchdog, "get_bots", return_value={}),
+            patch.object(watchdog.asyncio, "sleep", side_effect=[None, None, asyncio.CancelledError()]),
+            patch.object(watchdog, "_send_tg", new_callable=AsyncMock, return_value=True) as send,
+            patch.object(Path, "unlink", side_effect=PermissionError),  # e.g. root-owned event files
+        ):
+            with self.assertRaises(asyncio.CancelledError):  # only the shutdown cancel ends the loop
+                await watchdog._heartbeat_loop()
+        self.assertEqual(send.await_count, 2)  # both real alerts once, never resent every minute
+        self.assertTrue(json.loads(self.cron.status_file.read_text())["heartbeat_at"])
