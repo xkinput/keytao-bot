@@ -1,0 +1,189 @@
+"""Owner rule: a pure delete that empties a code with longer entries under it must fill the code."""
+
+import unittest
+from unittest.mock import AsyncMock, patch
+
+HEMS_CODES = ["hems", "hemsu", "hemsuo"]
+
+
+class DeleteGapRuleTests(unittest.IsolatedAsyncioTestCase):
+    from tests.helpers import (
+        B19PartialReplyBindingTests_matcher_send as matcher_send,
+        B19PartialReplyBindingTests_matcher_finish as matcher_finish,
+        B19PartialReplyBindingTests_turn as turn,
+        B24DisplaceTests_tearDown as tearDown,
+    )
+
+    def setUp(self):
+        from tests.helpers import B24DisplaceTests_setUp, DisplaceHTTP, OfflineResponse, TOOLS, urlsplit
+
+        B24DisplaceTests_setUp(self)
+        self.tools = TOOLS
+
+        class GapHTTP(DisplaceHTTP):
+            def _response(self, method, url, kwargs):
+                path = urlsplit(url).path
+                if path == "/api/bot/evidence/fetch":
+                    return OfflineResponse({"success": False}, 404)
+                if path == "/api/phrases/encode":
+                    word = (kwargs.get("params") or {})["word"]
+                    self.requests.append((method, path, {"word": word}))
+                    return OfflineResponse({
+                        "input": word, "type": "二字词", "codes": HEMS_CODES, "altCodes": [],
+                        "flyKeyVariants": [], "phrasePinyins": ["he ma"],
+                        "pronunciationSource": "zdic-phrase", "standardPronunciationStatus": "found",
+                        "chars": [{"char": char, "pinyin": pinyin, "pinyins": [pinyin],
+                                   "pronunciationLookupStatus": "found", "phoneticCode": code, "shapeCode": "u"}
+                                  for char, pinyin, code in zip(word, ("he", "ma"), ("he", "ms"))],
+                    })
+                return super()._response(method, url, kwargs)
+
+        self.http = GapHTTP()
+        self.http.entries = [
+            {"word": "和马", "code": "hems", "type": "Phrase", "weight": 100},
+            {"word": "河马", "code": "hemsu", "type": "Phrase", "weight": 100},
+            {"word": "合码", "code": "hemsi", "type": "Phrase", "weight": 100},
+        ]
+        self.enterContext(patch.object(TOOLS.http_client, "_keytao_client", self.http))
+        self.enterContext(patch.object(TOOLS.httpx, "AsyncClient", side_effect=lambda **_kwargs: self.http, create=True))
+        self.actor = self.replay.author.actor_id
+
+    def posted(self, suffix):
+        return [body for method, path, body in self.http.requests if method == "POST" and path.endswith(suffix)]
+
+    async def delete(self, word="和马", code="hems", phrase_type="Phrase"):
+        return await self.tools.keytao_batch_add_to_draft(
+            "qq", self.actor, [{"action": "Delete", "word": word, "code": code, "type": phrase_type}],
+        )
+
+    async def test_refuses_delete_that_strands_code_and_lists_capped_candidates(self):
+        self.http.entries += [
+            {"word": "禾苗", "code": "hemsa", "type": "Phrase", "weight": 100},
+            {"word": "荷码", "code": "hemse", "type": "Phrase", "weight": 101},
+        ]
+        result = await self.delete()
+        self.assertIs(result.get("gapFillRequired"), True, result)
+        self.assertEqual(self.posted("/pull-requests/batch-draft"), [])
+        gap, = result["gapFills"]
+        self.assertEqual(gap["code"], "hems")
+        self.assertEqual(gap["deleted"], [{"word": "和马", "code": "hems", "type": "Phrase"}])
+        self.assertEqual(len(gap["candidates"]), 3)
+        self.assertTrue(all(row["code"].startswith("hems") and len(row["code"]) == 5 for row in gap["candidates"]))
+        self.assertIn("未删除「和马」", result["message"])
+        self.assertIn(f"删除 {gap['candidates'][0]['word']} {gap['candidates'][0]['code']}；"
+                      f"添加 {gap['candidates'][0]['word']} hems", result["message"])
+        self.assertIn("删词 和马 hems", result["message"])
+
+    async def test_allows_delete_when_code_keeps_a_duplicate(self):
+        self.http.entries.append({"word": "和吗", "code": "hems", "type": "Phrase", "weight": 101})
+        result = await self.delete()
+        self.assertNotIn("gapFillRequired", result)
+        self.assertIs(result.get("requiresConfirmation"), True, result)
+        self.assertEqual(len(self.posted("/pull-requests/batch-draft")), 1)
+
+    async def test_allows_delete_without_longer_entries(self):
+        self.http.entries = [{"word": "和马", "code": "hems", "type": "Phrase", "weight": 100}]
+        result = await self.delete()
+        self.assertNotIn("gapFillRequired", result)
+        self.assertIs(result.get("requiresConfirmation"), True, result)
+
+    async def test_other_dictionary_occupant_keeps_code_filled(self):
+        self.http.entries.append({"word": "hems", "code": "hems", "type": "English", "weight": 100})
+        result = await self.delete()
+        self.assertNotIn("gapFillRequired", result)
+        self.assertIs(result.get("requiresConfirmation"), True, result)
+
+    async def test_longer_entry_in_other_dictionary_still_requires_fill(self):
+        self.http.entries = [
+            {"word": "和马", "code": "hems", "type": "Phrase", "weight": 100},
+            {"word": "荷", "code": "hemsv", "type": "CSS", "weight": 100},
+        ]
+        result = await self.delete()
+        self.assertIs(result.get("gapFillRequired"), True, result)
+        self.assertEqual(result["gapFills"][0]["candidates"],
+                         [{"word": "荷", "code": "hemsv", "type": "CSS", "weight": 100}])
+
+    async def test_two_letter_deeper_entry_requires_fill(self):
+        self.http.entries = [
+            {"word": "和马", "code": "hems", "type": "Phrase", "weight": 100},
+            {"word": "河马", "code": "hemsuo", "type": "Phrase", "weight": 100},
+        ]
+        result = await self.delete()
+        self.assertIs(result.get("gapFillRequired"), True, result)
+        self.assertEqual([row["code"] for row in result["gapFills"][0]["candidates"]], ["hemsuo"])
+
+    async def test_draft_forward_move_fills_code(self):
+        self.http.rows = [
+            {"id": 1, "action": "Delete", "word": "河马", "code": "hemsu", "type": "Phrase", "weight": 100},
+            {"id": 2, "action": "Create", "word": "河马", "code": "hems", "type": "Phrase", "weight": 100},
+        ]
+        result = await self.delete()
+        self.assertNotIn("gapFillRequired", result)
+        self.assertIs(result.get("requiresConfirmation"), True, result)
+
+    async def test_unverifiable_occupancy_refuses_delete(self):
+        from tests.helpers import OfflineResponse
+
+        respond = self.http._response
+
+        def failing(method, url, kwargs):
+            if url.endswith("/by-code/batch"):
+                return OfflineResponse({"success": False, "message": "offline outage"}, 500)
+            return respond(method, url, kwargs)
+
+        self.http._response = failing
+        result = await self.delete()
+        self.assertIs(result.get("success"), False, result)
+        self.assertIn("无法核验", result["message"])
+        self.assertEqual(self.posted("/pull-requests/batch-draft"), [])
+
+    async def test_single_delete_tool_is_gated(self):
+        result = await self.tools.keytao_create_phrase("qq", self.actor, "和马", "hems", action="Delete")
+        self.assertIs(result.get("gapFillRequired"), True, result)
+        self.assertEqual(self.posted("/pull-requests/batch"), [])
+
+    async def test_submit_refuses_orphan_delete_from_another_client(self):
+        audit = {"success": True, "verdict": "manual_review", "autoApprove": False,
+                 "summary": "Offline audit", "issues": []}
+        self.http.rows = [{"id": 1, "action": "Delete", "word": "和马", "code": "hems", "type": "Phrase", "weight": 100}]
+        with patch.object(self.tools, "audit_draft_items", AsyncMock(return_value=audit)):
+            blocked = await self.tools.keytao_submit_batch("qq", self.actor)
+            self.assertIs(blocked.get("gapFillRequired"), True, blocked)
+            self.assertTrue(blocked["message"].startswith("未提交：草稿删除「和马」后 hems"), blocked["message"])
+            self.assertEqual(self.posted("/submit"), [])
+            self.http.rows += [
+                {"id": 2, "action": "Delete", "word": "河马", "code": "hemsu", "type": "Phrase", "weight": 100},
+                {"id": 3, "action": "Create", "word": "河马", "code": "hems", "type": "Phrase", "weight": 100},
+            ]
+            self.http.version += 1
+            preview = await self.tools.keytao_submit_batch("qq", self.actor)
+        self.assertNotIn("gapFillRequired", preview)
+        self.assertEqual(len(self.posted("/submit")), 1, preview)
+
+    async def test_chat_delete_explains_and_copied_forward_move_lands_in_one_batch(self):
+        from tests.helpers import raw_operation
+
+        await self.bot.deliver(event=None, message="喵喵在。")
+        await self.turn("删词 和马", self.bot.last_id, raw=raw_operation(op="delete", operands=["和马"], codes=[]))
+        reply = self.replay.last_response
+        self.assertEqual(self.http.writes, [], reply)
+        self.assertIn("未删除「和马」：删除后 hems 会变成空码", reply)
+        self.assertIn("删除 河马 hemsu；添加 河马 hems", reply)
+        self.assertIn("删词 和马 hems", reply)
+
+        await self.turn("删除 河马 hemsu；添加 河马 hems", self.bot.last_id, raw=raw_operation(
+            op="recode", operands=["河马"], codes=["hemsu", "hems"],
+        ))
+        await self.turn("删词 和马 hems", self.bot.last_id, raw=raw_operation(
+            op="delete", operands=["和马"], codes=["hems"],
+        ))
+        self.assertEqual(
+            [(row["action"], row["word"], row["code"]) for row in self.http.rows],
+            [("Delete", "河马", "hemsu"), ("Create", "河马", "hems"), ("Delete", "和马", "hems")],
+            self.replay.last_response,
+        )
+        self.assertEqual({body["batchId"] for _path, body in self.http.writes}, {self.http.batch_id})
+
+
+if __name__ == "__main__":
+    unittest.main()

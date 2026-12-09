@@ -1650,6 +1650,200 @@ async def _lookup_codes_raw(codes: List[str]) -> Dict:
         }
 
 
+GAP_FILL_CANDIDATE_LIMIT = 3
+_GAP_PROBE_MAX_CODE_LENGTH = 6
+
+
+def _gap_item_fields(item: Dict) -> Tuple[str, str, str, str, str]:
+    return (
+        str(item.get("action") or "Create").strip(),
+        str(item.get("word") or "").strip(),
+        str(item.get("oldWord") or item.get("old_word") or "").strip(),
+        str(item.get("code") or "").strip().lower(),
+        str(item.get("type") or "Phrase").strip() or "Phrase",
+    )
+
+
+def _pure_delete_gaps(items: List[Dict]) -> Dict[str, List[Dict]]:
+    """Codes a batch deletes from without re-creating the word or refilling the code."""
+    rows = [_gap_item_fields(item) for item in items if isinstance(item, dict)]
+    placed = [row for row in rows if row[0] in {"Create", "Change"}]
+    placed_words = {row[1] for row in placed}
+    placed_codes = {row[3] for row in placed}
+    gaps: Dict[str, List[Dict]] = {}
+    for action, word, _old_word, code, phrase_type in rows:
+        if (
+            action == "Delete" and word and word not in placed_words
+            and code not in placed_codes and re.fullmatch(r"[a-z]{1,12}", code)
+        ):
+            gaps.setdefault(code, []).append({"word": word, "code": code, "type": phrase_type})
+    return gaps
+
+
+async def _lookup_code_rows(codes: List[str]) -> Optional[Dict[str, List[Dict]]]:
+    """All-dictionary occupancy for every code, or None when any code is unverifiable."""
+    chunks = [codes[index:index + 100] for index in range(0, len(codes), 100)]
+    results = await asyncio.gather(*(_lookup_codes_raw(chunk) for chunk in chunks))
+    rows: Dict[str, List[Dict]] = {}
+    for result in results:
+        if result.get("success") is not True or not isinstance(result.get("results"), list):
+            return None
+        for entry in result["results"]:
+            if not isinstance(entry, dict) or not isinstance(entry.get("phrases"), list):
+                return None
+            rows[str(entry.get("code") or "")] = [
+                phrase for phrase in entry["phrases"]
+                if isinstance(phrase, dict) and str(phrase.get("word") or "").strip()
+            ]
+    return rows if all(code in rows for code in codes) else None
+
+
+def _project_code_occupants(live: Dict[str, List[Dict]], items: List[Dict]) -> Dict[str, Dict[Tuple[str, str], Dict]]:
+    projected = {
+        code: {
+            (str(row.get("type") or "Phrase"), str(row.get("word")).strip()): {
+                "word": str(row.get("word")).strip(), "code": code,
+                "type": str(row.get("type") or "Phrase"), "weight": row.get("weight"),
+            }
+            for row in rows
+        }
+        for code, rows in live.items()
+    }
+    for action, word, old_word, code, phrase_type in (
+        _gap_item_fields(item) for item in items if isinstance(item, dict)
+    ):
+        occupants = projected.get(code)
+        if occupants is None:
+            continue
+        if action in {"Delete", "Change"}:
+            occupants.pop((phrase_type, old_word if action == "Change" else word), None)
+        if action in {"Create", "Change"}:
+            occupants[(phrase_type, word)] = {
+                "word": word, "code": code, "type": phrase_type, "weight": None,
+            }
+    return projected
+
+
+def _rank_gap_fill_candidates(rows: List[Dict]) -> List[Dict]:
+    """Prefer common words, then shorter codes and lower weights, capped for display."""
+    rows = sorted(rows, key=lambda row: (
+        len(row["code"]),
+        row["weight"] if isinstance(row["weight"], int) else 1 << 30,
+        row["code"], row["word"],
+    ))
+    best: Dict[str, Dict] = {}
+    for row in rows:
+        best.setdefault(row["word"], row)
+    ordered_words = list(best)[:12]
+    try:
+        from keytao_bot.utils.word_commonness import lookup_word_commonness
+
+        ordered_words = [
+            row["word"] for row in lookup_word_commonness(ordered_words)["words"]
+        ]
+    except Exception as error:
+        logger.warning(f"[gap_fill] commonness order unavailable: {type(error).__name__}")
+    return [dict(best[word]) for word in ordered_words[:GAP_FILL_CANDIDATE_LIMIT]]
+
+
+async def _empty_code_gaps(items: List[Dict], only_codes: Optional[set] = None) -> Dict:
+    """Codes a pure delete leaves empty while longer codes under them still hold entries."""
+    gaps = {
+        code: deleted for code, deleted in _pure_delete_gaps(items).items()
+        if only_codes is None or code in only_codes
+    }
+    if not gaps:
+        return {"success": True, "gaps": []}
+    letters = "abcdefghijklmnopqrstuvwxyz"
+    longer = {code: [code + letter for letter in letters] for code in gaps}
+    live = await _lookup_code_rows(sorted({*gaps, *(value for codes in longer.values() for value in codes)}))
+    if live is None:
+        return {"success": False, "message": "无法核验删除编码及其后续长码的占用情况"}
+    projected = _project_code_occupants(live, items)
+    gaps = {code: deleted for code, deleted in gaps.items() if not projected[code]}
+    candidates = {
+        code: [row for value in longer[code] for row in projected[value].values()]
+        for code in gaps
+    }
+    # ponytail: probes two extra letters at most; deeper prefixes need a server prefix query.
+    deeper = {
+        code: [value + letter for value in longer[code] for letter in letters]
+        for code in gaps
+        if not candidates[code] and len(code) + 2 <= _GAP_PROBE_MAX_CODE_LENGTH
+    }
+    if deeper:
+        live = await _lookup_code_rows(sorted({value for codes in deeper.values() for value in codes}))
+        if live is None:
+            return {"success": False, "message": "无法核验删除编码后续长码的占用情况"}
+        projected = _project_code_occupants(live, items)
+        for code, codes in deeper.items():
+            candidates[code] = [row for value in codes for row in projected[value].values()]
+    found: List[Dict] = []
+    for code, deleted in sorted(gaps.items()):
+        deleted_words = {row["word"] for row in deleted}
+        rows = [row for row in candidates[code] if row["word"] not in deleted_words]
+        if rows:
+            found.append({"code": code, "deleted": deleted, "candidates": _rank_gap_fill_candidates(rows)})
+    return {"success": True, "gaps": found}
+
+
+def _gap_fill_message(gaps: List[Dict], *, submit: bool = False) -> str:
+    lines: List[str] = []
+    for gap in gaps:
+        code = gap["code"]
+        deleted = "、".join(f"「{row['word']}」" for row in gap["deleted"])
+        longer = "、".join(dict.fromkeys(row["code"] for row in gap["candidates"]))
+        lead = f"未提交：草稿删除{deleted}后" if submit else f"未删除{deleted}：删除后"
+        lines.append(
+            f"{lead} {code} 会变成空码，而更长编码 {longer} 上还有词条，"
+            f"需要同时给 {code} 安排词条。"
+        )
+        # Plain lines: fresh closed-grammar commands, not answers to a live ticket.
+        lines.append(f"先把一个长码词前移到 {code}（任选一行照抄）：")
+        lines.extend(
+            f"删除 {row['word']} {row['code']}；添加 {row['word']} {code}"
+            for row in gap["candidates"]
+        )
+        if submit:
+            lines.append("再提交。")
+        else:
+            lines.append("再照抄：")
+            lines.extend(f"删词 {row['word']} {code}" for row in gap["deleted"])
+    return "\n".join(lines)
+
+
+async def _gap_fill_guard(
+    platform: str,
+    platform_id: str,
+    items: List[Dict],
+    batch_id: Optional[str],
+) -> Optional[Dict]:
+    """Refuse a write whose pure delete would leave an empty code with longer entries under it."""
+    new_gaps = _pure_delete_gaps(items)
+    if not new_gaps:
+        return None
+    draft_items: List[Dict] = []
+    if batch_id:
+        draft = await keytao_list_draft_items(platform, platform_id, batch_id=batch_id)
+        if draft.get("success") is not True or not isinstance(draft.get("items"), list):
+            return _inject_known_batch_url({
+                "success": False,
+                "message": "无法读取当前草稿，无法核验删除后是否留下空码；本次未写入。",
+            }, batch_id)
+        draft_items = draft["items"]
+    checked = await _empty_code_gaps([*draft_items, *items], only_codes=set(new_gaps))
+    if checked.get("success") is not True:
+        return _inject_known_batch_url({"success": False, "message": f"{checked['message']}；本次未写入。"}, batch_id)
+    if not checked["gaps"]:
+        return None
+    return _inject_known_batch_url({
+        "success": False,
+        "gapFillRequired": True,
+        "gapFills": checked["gaps"],
+        "message": _gap_fill_message(checked["gaps"]),
+    }, batch_id)
+
+
 async def keytao_create_phrase(
     platform: str,
     platform_id: str,
@@ -1815,6 +2009,9 @@ async def _keytao_create_phrase_after_pending_check(
             result["batchUrl"] = make_batch_url(batch_id)
         return result
     _stamp_item_review_flag(item, validation)
+    gap_block = await _gap_fill_guard(platform, platform_id, [item], batch_id)
+    if gap_block is not None:
+        return gap_block
 
     url = f"{KEYTAO_API_BASE}/api/bot/pull-requests/batch"
     
@@ -2692,6 +2889,23 @@ async def keytao_submit_batch(
             "auditDigest": audited_digest,
             "autoReview": auto_review,
         }, batch_id)
+    if not confirmed:
+        # Web or multi-step drafts can still hold a delete that strands a code.
+        gap_check = await _empty_code_gaps(list(auto_review.get("snapshotItems") or []))
+        if gap_check.get("success") is not True or gap_check["gaps"]:
+            return _inject_known_batch_url({
+                "success": False,
+                "batchId": batch_id,
+                **(
+                    {
+                        "gapFillRequired": True,
+                        "gapFills": gap_check["gaps"],
+                        "message": _gap_fill_message(gap_check["gaps"], submit=True),
+                    }
+                    if gap_check.get("success") is True
+                    else {"message": f"{gap_check['message']}；本次未提交。"}
+                ),
+            }, batch_id)
     submission_content_version = audited_content_version
     approved_item_ids = auto_review.get("approvedItemIds") or []
     snapshot_item_ids = [item.get("id") for item in auto_review.get("snapshotItems", [])]
@@ -5135,6 +5349,10 @@ async def _keytao_batch_add_to_draft_after_pending_check(
             result["draftItems"] = snapshot.get("items", [])
             result["draftTotal"] = snapshot.get("count", 0)
         return result
+
+    gap_block = await _gap_fill_guard(platform, platform_id, valid_items, batch_id)
+    if gap_block is not None:
+        return gap_block
 
     url = f"{KEYTAO_API_BASE}/api/bot/pull-requests/batch-draft"
     request_data = {
