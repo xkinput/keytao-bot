@@ -302,9 +302,50 @@ class DeleteGapRuleTests(DeleteGapFixture):
         # A moved word is not a delete the user named, so the refusal carries no meaning line.
         self.assertNotIn("释义", result["message"])
 
-    async def test_lengthening_a_words_own_code_is_allowed_when_nothing_else_sits_below(self):
-        # Moving the only word deeper under its own code is a recode, not a stranded code.
+    async def test_lengthening_a_words_own_code_needs_the_old_code_filled(self):
+        # Owner decision: the recoded word at its new, longer code still leaves the old code to fill.
         self.http.entries = [{"word": "和马", "code": "hems", "type": "Phrase", "weight": 100}]
+        result = await self.move("和马", "hems", "hemsuo")
+        self.assertIs(result.get("gapFillRequired"), True, result)
+        self.assertEqual(result["gapFills"][0]["occupiedCodes"], ["hemsuo"])
+        self.assertEqual(result["gapFills"][0]["candidates"], [])
+        self.assertIn("先给 hems 添加一个词（加到同一份草稿里），\n再照抄：", result["message"])
+        self.assertTrue(result["message"].endswith("再照抄：\n删除 和马 hems；添加 和马 hemsuo"), result["message"])
+        self.assertNotIn("删除 和马 hemsuo", result["message"])
+        self.assertEqual(self.posted("/pull-requests/batch-draft"), [])
+        self.assertEqual(self.http.writes, [])
+
+    async def test_lengthening_offers_other_words_but_never_the_recoded_word(self):
+        self.http.entries = [
+            {"word": "和马", "code": "hems", "type": "Phrase", "weight": 100},
+            {"word": "河马", "code": "hemsu", "type": "Phrase", "weight": 100},
+        ]
+        result = await self.move("和马", "hems", "hemsuo")
+        self.assertIs(result.get("gapFillRequired"), True, result)
+        self.assertEqual([row["word"] for row in result["gapFills"][0]["candidates"]], ["河马"])
+        self.assertIn("删除 河马 hemsu；添加 河马 hems", result["message"])
+        self.assertNotIn("删除 和马 hemsuo", result["message"])
+        self.assertEqual(self.http.writes, [])
+
+    async def test_lengthening_with_the_old_code_filled_is_allowed(self):
+        fill = {"action": "Create", "word": "河马", "code": "hems", "type": "Phrase"}
+        for where in ("same batch", "draft"):
+            with self.subTest(where):
+                self.http.entries = [{"word": "和马", "code": "hems", "type": "Phrase", "weight": 100}]
+                self.http.rows = [{**fill, "id": 1, "weight": 100}] if where == "draft" else []
+                result = await self.tools.keytao_batch_add_to_draft("qq", self.actor, [
+                    {"action": "Delete", "word": "和马", "code": "hems", "type": "Phrase"},
+                    {"action": "Create", "word": "和马", "code": "hemsuo", "type": "Phrase"},
+                    *([fill] if where == "same batch" else []),
+                ])
+                self.assertNotIn("gapFillRequired", result)
+                self.assertIs(result.get("requiresConfirmation"), True, result)
+
+    async def test_lengthening_is_allowed_when_the_old_code_keeps_another_word(self):
+        self.http.entries = [
+            {"word": "和马", "code": "hems", "type": "Phrase", "weight": 100},
+            {"word": "和吗", "code": "hems", "type": "Phrase", "weight": 101},
+        ]
         result = await self.move("和马", "hems", "hemsuo")
         self.assertNotIn("gapFillRequired", result)
         self.assertIs(result.get("requiresConfirmation"), True, result)

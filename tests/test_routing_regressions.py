@@ -989,11 +989,15 @@ class B7PhrasingRouteTests(unittest.IsolatedAsyncioTestCase):
                                                   raw_operation(op="recode", operands=[], codes=["dsllv", "dsllva"]))
                     reply = fixture.replay.last_response
                     if occupants == 1:
-                        self.assertEqual([(row["action"], row["word"], row["code"]) for row in fixture.http.rows],
-                                         [("Delete", "大绿", "dsllv"), ("Create", "大绿", "dsllva")],
-                                         (reply, fixture.http.requests))
-                        self.assertEqual(len(fixture.http.writes), 1, reply)
-                        self.assertIn("已加入草稿", reply)
+                        # Owner decision: lengthening 大绿 empties dsllv while dsllva holds an entry,
+                        # so the bound recode is refused until dsllv gets a word in the same draft.
+                        self.assertEqual(fixture.http.rows, [], (reply, fixture.http.requests))
+                        self.assertEqual(fixture.http.writes, [], reply)
+                        self.assertIn("删除「大绿」后 dsllv 会变成空码", reply)
+                        self.assertIn("先给 dsllv 添加一个词", reply)
+                        self.assertIn("再照抄：\n删除 大绿 dsllv；添加 大绿 dsllva", reply)
+                        self.assertNotIn("删除 大绿 dsllva", reply)
+                        self.assertNotIn("已加入草稿", reply)
                     else:
                         self.assertEqual(fixture.http.rows, [], reply)
                         self.assertEqual(fixture.http.writes, [], reply)
