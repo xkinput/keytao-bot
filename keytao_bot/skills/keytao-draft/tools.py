@@ -12,13 +12,13 @@ import secrets
 import threading
 import time
 import unicodedata
-from urllib.parse import quote
+from urllib.parse import quote, urlparse
 import httpx
 from collections import OrderedDict
 from typing import Dict, List, Optional, Tuple
 from nonebot.log import logger
 
-from keytao_bot.utils import http_client, review_flags
+from keytao_bot.utils import http_client, keytao_review, review_flags
 from keytao_bot.utils.http_client import KeytaoApiError
 from keytao_bot.utils.keytao_encoding import (
     build_alternate_pronunciation_codes,
@@ -1664,20 +1664,99 @@ def _gap_item_fields(item: Dict) -> Tuple[str, str, str, str, str]:
     )
 
 
+def _explicit_delete_rows(items: List[Dict]) -> List[Tuple[str, str, str, str, str]]:
+    """Deletes whose word the batch does not place again (a move re-creates it)."""
+    rows = [_gap_item_fields(item) for item in items if isinstance(item, dict)]
+    placed_words = {row[1] for row in rows if row[0] in {"Create", "Change"}}
+    return [row for row in rows if row[0] == "Delete" and row[1] and row[1] not in placed_words]
+
+
 def _pure_delete_gaps(items: List[Dict]) -> Dict[str, List[Dict]]:
     """Codes a batch deletes from without re-creating the word or refilling the code."""
-    rows = [_gap_item_fields(item) for item in items if isinstance(item, dict)]
-    placed = [row for row in rows if row[0] in {"Create", "Change"}]
-    placed_words = {row[1] for row in placed}
-    placed_codes = {row[3] for row in placed}
+    placed_codes = {
+        row[3] for row in (_gap_item_fields(item) for item in items if isinstance(item, dict))
+        if row[0] in {"Create", "Change"}
+    }
     gaps: Dict[str, List[Dict]] = {}
-    for action, word, _old_word, code, phrase_type in rows:
-        if (
-            action == "Delete" and word and word not in placed_words
-            and code not in placed_codes and re.fullmatch(r"[a-z]{1,12}", code)
-        ):
+    for _action, word, _old_word, code, phrase_type in _explicit_delete_rows(items):
+        if code not in placed_codes and re.fullmatch(r"[a-z]{1,12}", code):
             gaps.setdefault(code, []).append({"word": word, "code": code, "type": phrase_type})
     return gaps
+
+
+DELETE_MEANING_WARNING = "delete_meaning"
+_DELETE_MEANING_TIMEOUT_SECONDS = 8.0
+_SHOWN_MEANING_TTL_SECONDS = 1800.0
+# ponytail: process-local, so a restart asks once more; move into the pending store if that matters.
+_shown_delete_meanings: Dict[Tuple[str, str, str, str, str], float] = {}
+
+
+async def _lookup_delete_meaning(word: str) -> Tuple[str, str]:
+    """("found", sentence), ("missing", "") or ("failed", "") from encyclopedia search hits."""
+    try:
+        results = await asyncio.wait_for(
+            keytao_review._search_web(f'"{word}" 百度百科 OR 维基百科', max_results=5),
+            timeout=_DELETE_MEANING_TIMEOUT_SECONDS,
+        )
+    except Exception:
+        return "failed", ""
+    for result in results:
+        host = urlparse(str(result.get("url") or "")).netloc
+        title = re.sub(r"\s+", "", re.split(r"[（(_|｜-]", str(result.get("title") or ""), maxsplit=1)[0])
+        if title == word and any(domain in host for domain in keytao_review.CONTEXT_ENTITY_SOURCE_DOMAINS):
+            snippet = re.sub(r"\s+", " ", str(result.get("snippet") or "")).strip()
+            sentence = re.split(r"(?<=[。！？!?；;])", snippet, maxsplit=1)[0]
+            return "found", sentence[:80] or title
+    if not results and getattr(results, "lookup_status", "completed") != "completed":
+        return "failed", ""
+    return "missing", ""
+
+
+async def _delete_meaning_notes(rows: List[Tuple[str, str, str, str, str]]) -> Dict[str, str]:
+    """One line per deleted word whose meaning was found or could not be checked."""
+    words = list(dict.fromkeys(row[1] for row in rows))
+    # ponytail: one search per distinct word, all at once; throttle if big delete batches trip engines.
+    looked = await asyncio.gather(*(_lookup_delete_meaning(word) for word in words))
+    notes: Dict[str, str] = {}
+    for word, (status, sentence) in zip(words, looked):
+        if status == "found":
+            notes[word] = f"「{word}」释义：{sentence}"
+        elif status == "failed":
+            notes[word] = f"「{word}」释义查询失败，无法确认是否为有意义的词"
+    return notes
+
+
+def _remember_shown_meanings(platform: str, platform_id: str, rows: List[Dict]) -> None:
+    now = time.monotonic()
+    for key in [key for key, expires in _shown_delete_meanings.items() if expires <= now]:
+        del _shown_delete_meanings[key]
+    for row in rows:
+        key = (platform, platform_id, row["type"], row["code"], row["word"])
+        _shown_delete_meanings[key] = now + _SHOWN_MEANING_TTL_SECONDS
+
+
+async def _attach_delete_meaning_warnings(
+    platform: str, platform_id: str, items: List[Dict], data: Dict,
+) -> None:
+    """Hold an explicit delete for one confirmation when its word has, or may have, a meaning."""
+    if data.get("requiresConfirmation") is not True:
+        return
+    now = time.monotonic()
+    rows = [
+        row for row in _explicit_delete_rows(items)
+        if _shown_delete_meanings.get((platform, platform_id, row[4], row[3], row[1]), 0.0) <= now
+    ]
+    notes = await _delete_meaning_notes(rows) if rows else {}
+    warnings = [
+        {
+            "warningType": DELETE_MEANING_WARNING,
+            "item": {"action": "Delete", "word": row[1], "code": row[3], "type": row[4]},
+            "message": notes[row[1]],
+        }
+        for row in rows if row[1] in notes
+    ]
+    if warnings:
+        data["warnings"] = [*(data.get("warnings") or []), *warnings]
 
 
 async def _lookup_code_rows(codes: List[str]) -> Optional[Dict[str, List[Dict]]]:
@@ -1787,7 +1866,9 @@ async def _empty_code_gaps(items: List[Dict], only_codes: Optional[set] = None) 
     return {"success": True, "gaps": found}
 
 
-def _gap_fill_message(gaps: List[Dict], *, submit: bool = False) -> str:
+def _gap_fill_message(
+    gaps: List[Dict], *, submit: bool = False, meanings: Optional[Dict[str, str]] = None,
+) -> str:
     lines: List[str] = []
     for gap in gaps:
         code = gap["code"]
@@ -1796,6 +1877,9 @@ def _gap_fill_message(gaps: List[Dict], *, submit: bool = False) -> str:
         lines.append(
             f"删除{deleted}后 {code} 会变成空码，而更长编码 {longer} 上还有词条，"
             f"需要同时给 {code} 安排词条；本次{'未提交' if submit else '未删除'}。"
+        )
+        lines.extend(
+            (meanings or {})[row["word"]] for row in gap["deleted"] if row["word"] in (meanings or {})
         )
         # Plain lines: fresh closed-grammar commands, not answers to a live ticket.
         lines.append(f"先把一个长码词前移到 {code}（任选一行照抄，出现重码提示时回复确认）：")
@@ -1835,11 +1919,17 @@ async def _gap_fill_guard(
         return _inject_known_batch_url({"success": False, "message": f"{checked['message']}；本次未写入。"}, batch_id)
     if not checked["gaps"]:
         return None
+    deleted = [row for gap in checked["gaps"] for row in gap["deleted"]]
+    meanings = await _delete_meaning_notes(
+        [("Delete", row["word"], "", row["code"], row["type"]) for row in deleted]
+    )
+    # The copied delete command is the consent; do not ask about the meaning again.
+    _remember_shown_meanings(platform, platform_id, deleted)
     return _inject_known_batch_url({
         "success": False,
         "gapFillRequired": True,
         "gapFills": checked["gaps"],
-        "message": _gap_fill_message(checked["gaps"]),
+        "message": _gap_fill_message(checked["gaps"], meanings=meanings),
     }, batch_id)
 
 
@@ -2057,6 +2147,8 @@ async def _keytao_create_phrase_after_pending_check(
             if response.status_code == 200:
                 data = response.json()
                 data.setdefault("batchId", batch_id)
+                if not confirmed:
+                    await _attach_delete_meaning_warnings(platform, platform_id, [item], data)
                 if preview_only and not data.get("requiresConfirmation"):
                     return _inject_known_batch_url({
                         "success": False,
@@ -2081,6 +2173,8 @@ async def _keytao_create_phrase_after_pending_check(
                 # Conflict or warning
                 data = response.json()
                 data.setdefault("batchId", batch_id)
+                if not confirmed:
+                    await _attach_delete_meaning_warnings(platform, platform_id, [item], data)
                 logger.info(f"[keytao_create_phrase] API response (400): {json.dumps(data, ensure_ascii=False)}")
                 # Attach draft snapshot so AI can report current state even when this item has a warning
                 if data.get("requiresConfirmation"):
@@ -5425,6 +5519,8 @@ async def _keytao_batch_add_to_draft_after_pending_check(
             if isinstance(data.get("draftItems"), list):
                 data["draftItems"] = [enrich_pr_item_labels(item) for item in data["draftItems"]]
             data.setdefault("batchId", batch_id)
+            if not confirmed:
+                await _attach_delete_meaning_warnings(platform, platform_id, valid_items, data)
             if collision_replanned:
                 data["collisionReplanned"] = True
                 data["effectiveItems"] = [dict(item) for item in valid_items]

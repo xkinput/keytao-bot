@@ -146,6 +146,7 @@ _DISCOVERY = (
     ('tests.test_intent_batch_a', ()),
     ('tests.test_intent_gate', ()),
     ('tests.test_delete_gap_rule', ()),
+    ('tests.test_delete_meaning_confirm', ()),
 )
 
 

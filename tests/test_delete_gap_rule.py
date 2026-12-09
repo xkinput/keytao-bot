@@ -3,10 +3,14 @@
 import unittest
 from unittest.mock import AsyncMock, patch
 
+from keytao_bot.utils import keytao_review
+
 HEMS_CODES = ["hems", "hemsu", "hemsuo"]
 
 
-class DeleteGapRuleTests(unittest.IsolatedAsyncioTestCase):
+class DeleteGapFixture(unittest.IsolatedAsyncioTestCase):
+    """Real keytao-draft tools over a fake KeyTao server and a fake encyclopedia search."""
+
     from tests.helpers import (
         B19PartialReplyBindingTests_matcher_send as matcher_send,
         B19PartialReplyBindingTests_matcher_finish as matcher_finish,
@@ -62,6 +66,9 @@ class DeleteGapRuleTests(unittest.IsolatedAsyncioTestCase):
         self.enterContext(patch.object(TOOLS.http_client, "_keytao_client", self.http))
         self.enterContext(patch.object(TOOLS.httpx, "AsyncClient", side_effect=lambda **_kwargs: self.http, create=True))
         self.actor = self.replay.author.actor_id
+        self.search = AsyncMock(return_value=keytao_review._LookupResults([]))
+        self.enterContext(patch.object(keytao_review, "_search_web", self.search))
+        getattr(TOOLS, "_shown_delete_meanings", {}).clear()
 
     def posted(self, suffix):
         return [body for method, path, body in self.http.requests if method == "POST" and path.endswith(suffix)]
@@ -71,6 +78,8 @@ class DeleteGapRuleTests(unittest.IsolatedAsyncioTestCase):
             "qq", self.actor, [{"action": "Delete", "word": word, "code": code, "type": phrase_type}],
         )
 
+
+class DeleteGapRuleTests(DeleteGapFixture):
     async def test_refuses_delete_that_strands_code_and_lists_capped_candidates(self):
         self.http.entries += [
             {"word": "禾苗", "code": "hemsa", "type": "Phrase", "weight": 100},
