@@ -140,6 +140,7 @@ _DISCOVERY = (
     ('tests.test_word_discovery', ()),
     ('tests.test_add_and_select', ('tests.test_add_and_select.SelectionCommandTests',)),
     ('tests.test_intent_batch_a', ()),
+    ('tests.test_intent_gate', ()),
 )
 
 
