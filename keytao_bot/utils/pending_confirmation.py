@@ -595,7 +595,8 @@ _LITERAL_QUOTE_SPAN_RE = re.compile(
 
 
 def unquote_literal_spans(text: str, literals: Optional[Iterable[str]] = None) -> str:
-    """Drop quote marks that only delimit a literal: every span, or only spans naming ``literals``."""
+    """Drop quote marks that only delimit a literal: spans naming ``literals``, or
+    (without ``literals``) every span that quotes no command or report wording."""
     allowed = None if literals is None else {
         unicodedata.normalize("NFKC", str(value or "")).strip()
         for value in literals
@@ -604,7 +605,16 @@ def unquote_literal_spans(text: str, literals: Optional[Iterable[str]] = None) -
 
     def literal(match: re.Match) -> str:
         content = next(group for group in match.groups() if group is not None)
-        if allowed is None or unicodedata.normalize("NFKC", content).strip() in allowed:
+        if allowed is None:
+            commanded = any(
+                pattern.search(content)
+                for pattern in (
+                    _NATURAL_ACTION_ASSENT_RE, _NATURAL_OTHER_ACTION_RE,
+                    _NATURAL_SUBMIT_RE, _NATURAL_UNSAFE_FRAME_RE,
+                )
+            )
+            return match.group(0) if commanded else content
+        if unicodedata.normalize("NFKC", content).strip() in allowed:
             return content
         return match.group(0)
 

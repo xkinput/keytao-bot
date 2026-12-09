@@ -4030,6 +4030,7 @@ class TurnContext:
     scoped_pending_response: Optional[str] = None
     released_pending_turn: bool = False
     semantic_pending_released: bool = False
+    semantic_failure_visible: bool = False
     semantic_nonwrite_route: str = ""
     semantic_query_reply: str = ""
     semantic_query_candidates_prepared: bool = False
@@ -5900,14 +5901,9 @@ async def _stage_understand_operation(ctx: TurnContext) -> bool:
         if raw is None and semantic_failures:
             visible = _semantic_failure_is_user_visible(ctx, fast_request, pending_snapshot, message)
             logger.warning(f"[semantic_parse] failed={semantic_failures[-1]} user_visible={int(visible)}")
-            if visible:
-                # No regex guess stands in for the model: nothing was written, say so.
-                ctx.response = SEMANTIC_BUSY_REPLY
-                remember_conversation(ctx.conv_key, ctx.memory_context, message, ctx.response)
-                await _finish_ai_chat_response(
-                    ctx.bot, ctx.event, ctx.user_id, ctx.memory_context, ctx.response, ctx.QQMessageSegment,
-                )
-                return True
+            # Closed deterministic stages below still own their grammar; only a
+            # turn that would fall through to free-form generation says so.
+            ctx.semantic_failure_visible = visible
         if (validated.op == "chat" and validated.frame == "reported"
                 and ctx.memory_context is not None and ctx.memory_context.space_type == "group"
                 and not await to_me()(ctx.bot, ctx.event, {})):
@@ -8293,7 +8289,11 @@ async def _stage_handle_simple_word_query(ctx: TurnContext) -> bool:
                 ctx.bot, ctx.event, ctx.user_id, ctx.memory_context, ctx.response, ctx.QQMessageSegment,
             )
             return True
-    if ctx.response is None and not _is_scheme_concept_question(ctx.normalized_message_text):
+    if (
+        ctx.response is None and not ctx.semantic_failure_visible
+        and not _is_scheme_concept_question(ctx.normalized_message_text)
+    ):
+        # Without the semantic parse, a whole sentence must not be guessed into a word lookup.
         ctx.response = await _try_handle_simple_single_word_query(
             ctx.normalized_message_text,
             ctx.platform,
@@ -8308,6 +8308,14 @@ async def _stage_handle_simple_word_query(ctx: TurnContext) -> bool:
 
 async def _stage_generate_ai_response(ctx: TurnContext) -> bool:
     """Production scenario: unresolved turns reach the model with history and reply context."""
+    if ctx.response is None and ctx.semantic_failure_visible:
+        # No regex guess or free-form reply stands in for the failed parse: nothing was written, say so.
+        ctx.response = SEMANTIC_BUSY_REPLY
+        remember_conversation(ctx.conv_key, ctx.memory_context, ctx.normalized_message_text, ctx.response)
+        await _finish_ai_chat_response(
+            ctx.bot, ctx.event, ctx.user_id, ctx.memory_context, ctx.response, ctx.QQMessageSegment,
+        )
+        return True
     if ctx.response is None:
         if ctx.history is None:
             ctx.history = get_history(ctx.conv_key)

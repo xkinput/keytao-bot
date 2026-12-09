@@ -73,6 +73,8 @@ from ..utils.pending_confirmation import (
     pending_confirmation_copy,
     render_executable_suggestion,
     render_remediation_reply,
+    _NATURAL_OTHER_ACTION_RE,
+    _NATURAL_UNSAFE_FRAME_RE,
     unquote_literal_spans,
     validated_front_insert_recommendation,
 )
@@ -1079,10 +1081,15 @@ def _faithful_remediation_command(
     A reply that also chose a candidate or shifted an occupant gets no
     suggestion: bare 「加入」 would silently write the recommended code instead.
     """
-    literal = re.sub(r"[?？\"'`“”‘’「」『』]", "", message_text)
+    literal = _NATURAL_UNSAFE_FRAME_RE.sub("", message_text)
+    literal = re.sub(r"[?？\"'`“”‘’「」『』]", "", literal)
     literal = re.sub(r"(?:吗|么|嘛|呢|好不好|行不行)\s*[。.!！]*$", "", literal)
     literal = _strip_command_message_prefixes(literal).strip()
-    if literal and _pending_assent_phrase_for_state(state, literal).matched:
+    changes_action = bool(
+        re.search(r"[0-9０-９]|第\s*[一二三四五六七八九十]|[a-zａ-ｚ]{2,}", literal, re.IGNORECASE)
+        or _NATURAL_OTHER_ACTION_RE.search(literal)
+    )
+    if not changes_action or _pending_assent_phrase_for_state(state, literal).matched:
         return "加入并提交" if submit_after else "加入"
     return ""
 
