@@ -1673,6 +1673,7 @@ async def get_ai_response_core(
     help_turn: bool = False,
     lightweight_prompt: bool = False,
     preserved_record: Optional[PendingStateRecord] = None,
+    released_for_new_command: bool = False,
 ) -> Optional[str]:
     """Call OpenAI-compatible API with function calling support.
 
@@ -1763,6 +1764,15 @@ async def get_ai_response_core(
                 fallback_context.user_id,
             )
 
+        # G8 entry, before the orchestrator picks the sandbox or the real store: a new
+        # write command voids the author's unanswered card, then writes go on.
+        if preserve_pending and released_for_new_command and _void_ticket_for_new_write(
+            message, conversation_state_store.get_record(
+                memory_context.conversation_address if memory_context is not None
+                else ConversationAddress.private(platform, user_id)
+            ), history, platform, user_id,
+        ):
+            preserve_pending, preserved_record = False, None
         orchestrator = AgentOrchestrator(
             client_factory=lambda: client_cls(
                 api_key=OPENAI_API_KEY,
@@ -2487,6 +2497,46 @@ def _pending_card_text(record: PendingStateRecord, history: Optional[List[Dict[s
         # Its own renderer rejected the sealed plan, so only 取消 still works.
         return details + "\n可回复「取消」。"
     return details + "\n" + _chat_render.pending_confirmation_copy_for_tool(function_name)
+
+
+def _void_ticket_for_new_write(
+    message: str,
+    record: Optional[PendingStateRecord],
+    history: Optional[List[Dict[str, Any]]],
+    platform: str,
+    user_id: str,
+) -> bool:
+    """Void the author's live card for a new write command through the 取消 path."""
+    from ..harness.operation_request import understand_message
+
+    if (
+        record is None or record.execution_id
+        or not isinstance(record.state, (PendingAddWord, PendingToolConfirm))
+        or _is_recent_write_pointer(record)
+        or not message_authorizes_mutation(message)
+        # Answer forms of this card stay answers, never a replacing command.
+        or understand_message(message, record.state).refers_to_pending is True
+        or _pending_tool_assent_intent(record.state, message) is not None
+    ):
+        return False
+    card = _pending_card_text(record, history)
+    if not (
+        conversation_state_store.complete_execution(record)
+        and _intent_gate.intent_gate(message, record, None, rule="G8.new_write_replaces_ticket", outcome="rewrite").rewritten
+    ):
+        return False
+    lines = [line.strip().removeprefix("- ") for line in card.splitlines() if line.strip()]
+    summary = (lines[0] + (lines[1] if lines[0].endswith("：") and len(lines) > 1 else "")).rstrip("。：")
+    head, sep, _rest = summary.partition("、")
+    if sep or len(head) > 30:
+        summary = head[:30] + "…"
+    deliveries = current_draft_delivery_claims.get()
+    if deliveries is not None:
+        deliveries.append({
+            "platform": str(platform), "platformId": str(user_id), "operationKind": "ticket_replacement",
+            "previousNonce": record.nonce, "notice": f"之前那张{_pending_card_kind(record)}（{summary}）已作废。",
+        })
+    return True
 
 
 def _pending_card_kind(record: PendingStateRecord) -> str:
@@ -3298,6 +3348,10 @@ def _prepare_user_facing_reply(
     ):
         notice = "原待确认提交已取消，已改为以下新操作。"
         if notice not in prepared:
+            prepared = notice + "\n" + prepared
+    for receipt in own_deliveries:
+        notice = receipt.get("notice") if receipt.get("operationKind") == "ticket_replacement" else ""
+        if notice and notice not in prepared:
             prepared = notice + "\n" + prepared
     if (
         live_record is not None and not live_record.execution_id
@@ -4123,6 +4177,8 @@ class TurnContext:
     scoped_pending_response: Optional[str] = None
     released_pending_turn: bool = False
     semantic_pending_released: bool = False
+    # The semantic route judged this message no answer to the author's ticket.
+    released_for_new_command: bool = False
     semantic_failure_visible: bool = False
     # Semantic parse failed on a live card for a message that does not look like a write:
     # answer read-only, never touch the card, and admit an unavailable service plainly.
@@ -6426,6 +6482,7 @@ async def _stage_understand_operation(ctx: TurnContext) -> bool:
             if "pending_release" in route_ops and validated.refers_to_pending is False and not closed_answer:
                 ctx.released_pending_turn = True
                 ctx.semantic_pending_released = True
+                ctx.released_for_new_command = True
                 ctx.current_pending_record = current_record
                 ctx.scoped_pending_state = ctx.scoped_pending_intent = ctx.scoped_pending_response = None
             elif (
@@ -8557,6 +8614,7 @@ async def _stage_generate_ai_response(ctx: TurnContext) -> bool:
                 and not _is_recent_write_pointer(ctx.current_pending_record)
             ),
             preserved_record=ctx.current_pending_record,
+            released_for_new_command=ctx.released_for_new_command,
             resolved_advertised_words=ctx.resolved_advertised_words,
             advertised_snapshot_token=ctx.advertised_snapshot_token,
             docs_guard_allowed=docs_guard_allowed,

@@ -8,6 +8,8 @@ from unittest.mock import AsyncMock, patch
 
 from tests import test_state_machine as harness
 
+from keytao_bot.utils import intent_gate as gate
+
 from keytao_bot.harness.state import (
     DraftOperationCoordinator,
     MemoryConversationStateStore,
@@ -265,6 +267,90 @@ class PendingReplyClarityTests(unittest.IsolatedAsyncioTestCase):
         ):
             await self.chat._try_reviewed_operand_reply(ctx)
         self.assertEqual(ctx.response, "DISPLACED")
+
+    async def new_write(self, message, *, released_for_new_command=True, record=None):
+        """A turn the semantic route released to the model, which then tries a write."""
+        client = harness._FakeClient([
+            harness._FakeAIResponse("tool_calls", "", [call("keytao_create_phrase", {"word": "盖亚", "code": "ghys"})]),
+            harness._FakeAIResponse("stop", "已处理。"),
+        ])
+        ctx = self.chat.TurnContext(
+            bot=None, event=None, platform="qq", user_id=self.author.actor_id,
+            message_text=message, normalized_message_text=message,
+            conv_key=self.author, space_key=self.author.space_key,
+            memory_context=self.memory, owner_label="测试用户", history=[{"role": "assistant", "content": CARDS[1][2]}],
+        )
+        ctx.command_intent_cache, ctx.command_intent_for = self.routing.command_intent_memoizer(message, message)
+        ctx.released_pending_turn = ctx.semantic_pending_released = True
+        ctx.released_for_new_command = released_for_new_command
+        ctx.current_pending_record = record or self.store.get_record(self.author)
+        tool = AsyncMock(return_value={"success": False, "message": "offline"})
+        claims = self.chat.current_draft_delivery_claims.set([])
+        try:
+            with (
+                patch.object(self.chat, "AsyncOpenAI", return_value=client),
+                patch.object(self.chat, "get_history", return_value=ctx.history),
+                patch.object(self.commands.tool_executor, "_invoke_effective_tool", tool),
+            ):
+                await self.chat._stage_generate_ai_response(ctx)
+            delivered = self.chat._prepare_user_facing_reply(str(ctx.response), self.memory)
+        finally:
+            self.chat.current_draft_delivery_claims.reset(claims)
+        return delivered, tool
+
+    async def test_new_write_command_voids_the_card_and_runs(self):
+        _kind, make_state, card = CARDS[1]
+        self.seed(make_state(), card)
+        with patch.object(gate, "_logger") as logger:
+            delivered, tool = await self.new_write("加词 盖亚 ghys")
+        self.assertIn("[rule_usage] rule=G8.new_write_replaces_ticket outcome=rewrite",
+                      [entry.args[0] for entry in logger.info.call_args_list])
+        self.assertIsNone(self.store.get_record(self.author))
+        self.assertEqual([entry.args[0] for entry in tool.await_args_list], ["keytao_create_phrase"])
+        self.assertTrue(delivered.startswith("之前那张顺延调码确认（将执行：「基督徒」jdtv → jdt…）已作废。\n"), delivered)
+        self.assertNotIn("本次未写入：", delivered)
+        print(f"\n[qq] replaced:\n{delivered}")
+
+    async def test_card_survives_what_is_not_a_new_write_command(self):
+        _kind, make_state, card = CARDS[1]
+        cases = (
+            ("confirm form", "确认并提交", True),   # the card's own confirm-and-submit answer
+            ("cancel form", "撤销", True),           # answers the card like 取消
+            ("question", "荷马怎么打？", True),
+            ("chat route", "加词 盖亚 ghys", False),  # released as a question/chat, not a new command
+        )
+        for name, message, flagged in cases:
+            with self.subTest(case=name):
+                self.store.delete(self.author)
+                self.seed(make_state(), card)
+                record = self.store.get_record(self.author)
+                delivered, tool = await self.new_write(message, released_for_new_command=flagged)
+                self.assertIs(self.store.get_record(self.author), record)
+                self.assertNotIn("已作废", delivered)
+                tool.assert_not_awaited()
+
+    async def test_new_write_never_voids_another_users_card(self):
+        _kind, make_state, card = CARDS[1]
+        other = harness.ChatMemoryContext(
+            platform="qq", user_id="other-user", space_type="group", space_id="10001", speaker_name="别人",
+        ).conversation_address
+        self.store.set(other, make_state(), owner_label="别人")
+        theirs = self.store.get_record(other)
+        delivered, _tool = await self.new_write("加词 盖亚 ghys", record=theirs)
+        self.assertIs(self.store.get_record(other), theirs)
+        self.assertIsNone(theirs.execution_id or None)
+        self.assertNotIn("已作废", delivered)
+
+    async def test_new_write_never_voids_an_executing_card(self):
+        _kind, make_state, card = CARDS[1]
+        self.seed(make_state(), card)
+        record = self.store.get_record(self.author)
+        self.assertTrue(self.store.begin_execution(record))
+        delivered, tool = await self.new_write("加词 盖亚 ghys")
+        self.assertIs(self.store.get_record(self.author), record)
+        self.assertIn("正在执行（测试用户 的顺延调码确认）", delivered)
+        self.assertNotIn("已作废", delivered)
+        tool.assert_not_awaited()
 
     async def test_executing_record_says_it_is_running_not_how_to_confirm(self):
         _kind, make_state, card = CARDS[1]

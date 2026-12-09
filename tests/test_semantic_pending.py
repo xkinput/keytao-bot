@@ -315,9 +315,9 @@ class SemanticPendingTests(unittest.IsolatedAsyncioTestCase):
         claims.assert_not_awaited()
         self.assert_untouched(record, original)
 
-    async def test_release_fallback_cannot_bypass_sandbox_with_structural_draft_clear(self):
+    async def test_release_fallback_voids_the_ticket_before_a_structural_draft_clear(self):
+        # Owner decision: a new write command voids the author's card through 取消, then runs as usual.
         record, _prompt = self.ticket()
-        original = copy.deepcopy(record)
         self.ctx = self.context("清空草稿")
         from keytao_bot.harness.operation_request import OperationRequest
         self.set_model("draft_clear", refers_to_pending=False)
@@ -329,12 +329,14 @@ class SemanticPendingTests(unittest.IsolatedAsyncioTestCase):
 
         async def fallback_only(orchestrator, *, message, context, **kwargs):
             seen.append(context)
-            self.assertIsNot(orchestrator._state_store, self.store)
-            self.assertIsNone(orchestrator._state_store.get_record(self.author))
-            self.assertFalse(context.mutations_allowed)
+            # The card is consumed before the real store and writes are handed to the model.
+            self.assertIs(orchestrator._state_store, self.store)
+            self.assertIsNone(self.store.get_record(self.author))
+            self.assertTrue(context.mutations_allowed)
             return await orchestrator._deterministic_fallback_handler(message, context) or "offline release clear fallback"
 
-        draft = AsyncMock(side_effect=AssertionError("Released fallback must not call real draft mutation helper"))
+        draft = AsyncMock(return_value="offline clear confirmation")
+        claims = self.chat.current_draft_delivery_claims.set([])
         token = self.chat._current_conversational_turn.set(None)
         try:
             with (
@@ -347,12 +349,15 @@ class SemanticPendingTests(unittest.IsolatedAsyncioTestCase):
                 patch.object(self.chat, "build_reply_context", AsyncMock(return_value="")),
             ):
                 self.assertFalse(await self.chat._stage_generate_ai_response(self.ctx))
+            delivered = self.chat._prepare_user_facing_reply(str(self.ctx.response), self.memory)
         finally:
             self.chat._current_conversational_turn.reset(token)
+            self.chat.current_draft_delivery_claims.reset(claims)
         self.assertEqual(len(seen), 1)
-        self.assertEqual(self.ctx.response, "offline release clear fallback")
-        draft.assert_not_awaited()
-        self.assert_untouched(record, original)
+        self.assertIsNone(self.store.get_record(self.author))
+        self.assertEqual(delivered.splitlines()[0], "之前那张选编码卡片（「午时」未收录：待确认，预审未完成）已作废。")
+        self.add.assert_not_awaited()
+        self.submit.assert_not_awaited()
 
     async def test_real_query_new_existing_and_multiword_results_preserve_ticket(self):
         code_by_word = {"奈飞": "nhfw", "云帆": "yjfj"}
