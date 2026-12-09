@@ -2,10 +2,12 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import functools
 import hashlib
 import html
 import importlib.util
+import itertools
 import json
 import math
 import re
@@ -242,17 +244,23 @@ COMMON_KNOWN_RELAXED_MIN_SCORE = 0.35
 CSS_REVIEW_TYPES = {"CSS", "CSSSingle"}
 NO_PRONUNCIATION_CHAIN_TYPES = CSS_REVIEW_TYPES | {"Supplement", "Symbol", "Link"}
 # Proxy requests fan out in parallel by source. One proxy attempt is capped at
-# 2 seconds; if it is unavailable, the reliable direct path still gets its
-# existing two 2.25-second attempts plus 0.5-second backoff. That 7-second
-# sequential chain fits a source's 8-second envelope, while the evidence
-# deadline leaves another 2 seconds for cancellation and aggregation.
+# 5 seconds: a keytao-next cache miss fetches mainland sources from Vercel with
+# a 4-second upstream attempt, and for zdic/baidu the proxy is the only carrier
+# that works (direct fetches time out or get 403). If the proxy is unavailable,
+# the direct path gets the remaining 3 seconds of the source's 8-second
+# envelope (one 2.25-second attempt), while the evidence deadline leaves
+# another 2 seconds for cancellation and aggregation.
 PRONUNCIATION_EVIDENCE_TIMEOUT = 10.0
 PRONUNCIATION_SOURCE_TIMEOUT = 8.0
-PRONUNCIATION_PROXY_REQUEST_TIMEOUT = 2.0
+PRONUNCIATION_PROXY_REQUEST_TIMEOUT = 5.0
 PRONUNCIATION_SEARCH_FALLBACK_TIMEOUT = 5.0
 PRONUNCIATION_FETCH_ATTEMPT_TIMEOUT = 2.25
 PRONUNCIATION_FETCH_MAX_ATTEMPTS = 2
-PRONUNCIATION_FETCH_RETRYABLE_STATUSES = (408, 425, 429, 500, 502, 503, 504)
+# 429/503 are not retried in-budget: they put the whole host in cooldown.
+PRONUNCIATION_FETCH_RETRYABLE_STATUSES = (408, 425, 500, 502, 504)
+EVIDENCE_HOST_THROTTLE_STATUSES = frozenset({429, 503})
+EVIDENCE_HOST_THROTTLE_DEFAULT_SECONDS = 60.0
+EVIDENCE_HOST_THROTTLE_MAX_SECONDS = 600.0
 PRONUNCIATION_WORD_BINDING_WINDOW_CHARS = 80
 PRONUNCIATION_WEB_RESOLUTION_TIMEOUT = 8.0
 PRONUNCIATION_UNKNOWN_RESOLUTION_TIMEOUT = 10.0
@@ -431,10 +439,20 @@ def _as_float(value: Any, default: float) -> float:
 # ---------------------------------------------------------------------------
 
 REVIEW_CACHE_TTL_SECONDS = 6 * 60 * 60
+# Results computed while a source was unavailable: kept briefly so retries in
+# the next turns do not refetch, but never for the full TTL.
+REVIEW_DEGRADED_CACHE_TTL_SECONDS = 5 * 60
 REVIEW_CACHE_MAX_ENTRIES = 512
 
 _review_cache: "OrderedDict[Tuple[str, str], Tuple[float, Any]]" = OrderedDict()
-_evidence_host_failures: Dict[str, Tuple[int, float]] = {}
+# host -> (timeout streak, open_until monotonic, epoch the state was set).
+_evidence_host_failures: Dict[str, Tuple[int, float, int]] = {}
+# Orders "request sent" against "cooldown set" without relying on the clock.
+_evidence_host_epochs = itertools.count(1)
+_evidence_host_semaphores: Dict[
+    str, Tuple[asyncio.AbstractEventLoop, asyncio.Semaphore]
+] = {}
+_commonness_web_inflight: Dict[str, "asyncio.Task[Dict]"] = {}
 
 
 def _cache_get(word: str, purpose: str) -> Optional[Any]:
@@ -450,9 +468,10 @@ def _cache_get(word: str, purpose: str) -> Optional[Any]:
     return value
 
 
-def _cache_set(word: str, purpose: str, value: Any) -> Any:
+def _cache_set(word: str, purpose: str, value: Any, ttl: Optional[float] = None) -> Any:
     key = (word, purpose)
-    _review_cache[key] = (time.monotonic() + REVIEW_CACHE_TTL_SECONDS, value)
+    lifetime = REVIEW_CACHE_TTL_SECONDS if ttl is None else ttl
+    _review_cache[key] = (time.monotonic() + lifetime, value)
     _review_cache.move_to_end(key)
     while len(_review_cache) > REVIEW_CACHE_MAX_ENTRIES:
         _review_cache.popitem(last=False)
@@ -464,6 +483,8 @@ def _clear_review_caches() -> None:
     _review_cache.clear()
     _semantic_review_cache.clear()
     _evidence_host_failures.clear()
+    _evidence_host_semaphores.clear()
+    _commonness_web_inflight.clear()
 
 
 def review_cache_entry_counts() -> Dict[str, int]:
@@ -1022,11 +1043,7 @@ async def _fetch_review_url(
     **fetch_options: Any,
 ) -> Any:
     host = str(urlparse(url).hostname or "").lower().rstrip(".")
-    _, retry_after = _evidence_host_failures.get(host, (0, 0.0))
-    if retry_after > time.monotonic():
-        raise TimeoutError(f"Evidence host circuit is open: {host}")
-    if retry_after:
-        _evidence_host_failures.pop(host, None)
+    _raise_if_evidence_host_cooling(host)
 
     async def attempt() -> Any:
         try:
@@ -1044,29 +1061,86 @@ async def _fetch_review_url(
                 raise http_client.TransientFetchError(str(error)) from error
             raise
 
+    sent_epoch = 0
     try:
-        response = await http_client.request_with_retries(
-            attempt,
-            method=fetch_options.get("method", "GET"),
-            idempotent=True,
-            url=url,
-            max_attempts=max_attempts,
-            retry_statuses=PRONUNCIATION_FETCH_RETRYABLE_STATUSES,
-            retry_connect_errors=True,
-            retry_exceptions=(http_client.TransientFetchError,),
-            retry_timeouts=False,
-        )
+        # Queueing for the host slot happens outside the per-attempt timeout,
+        # so a wait never counts as a host timeout; caller budgets bound it.
+        async with _evidence_host_gate(host):
+            # A request queued behind one that drew a 429 must not go out.
+            _raise_if_evidence_host_cooling(host)
+            sent_epoch = next(_evidence_host_epochs)
+            response = await http_client.request_with_retries(
+                attempt,
+                method=fetch_options.get("method", "GET"),
+                idempotent=True,
+                url=url,
+                max_attempts=max_attempts,
+                retry_statuses=PRONUNCIATION_FETCH_RETRYABLE_STATUSES,
+                retry_connect_errors=True,
+                retry_exceptions=(http_client.TransientFetchError,),
+                retry_timeouts=False,
+            )
     except Exception as error:
+        if not sent_epoch or _evidence_host_state_is_newer(host, sent_epoch):
+            raise
         if _is_timeout_error(error):
-            failures = _evidence_host_failures.get(host, (0, 0.0))[0] + 1
+            failures = _evidence_host_failures.get(host, (0, 0.0, 0))[0] + 1
             _evidence_host_failures[host] = (
-                failures, time.monotonic() + 600 if failures >= 3 else 0.0,
+                failures,
+                time.monotonic() + 600 if failures >= 3 else 0.0,
+                next(_evidence_host_epochs),
             )
         else:
             _evidence_host_failures.pop(host, None)
         raise
+    if _evidence_host_state_is_newer(host, sent_epoch):
+        # Sent before the current cooldown began: its outcome is stale and
+        # may neither clear nor overwrite that cooldown.
+        return response
+    if getattr(response, "status_code", None) in EVIDENCE_HOST_THROTTLE_STATUSES:
+        # The host asked us to back off: gate every lookup to it, honouring
+        # Retry-After, instead of resetting the circuit as a "response".
+        cooldown = http_client.retry_after_seconds(response)
+        if cooldown is None:
+            cooldown = EVIDENCE_HOST_THROTTLE_DEFAULT_SECONDS
+        cooldown = min(max(cooldown, 1.0), EVIDENCE_HOST_THROTTLE_MAX_SECONDS)
+        failures = _evidence_host_failures.get(host, (0, 0.0, 0))[0]
+        _evidence_host_failures[host] = (
+            failures, time.monotonic() + cooldown, next(_evidence_host_epochs),
+        )
+        logger.info(
+            f"[evidence_host] host={host} status={response.status_code} "
+            f"cooldown_seconds={cooldown:.0f}"
+        )
+        return response
     _evidence_host_failures.pop(host, None)
     return response
+
+
+def _raise_if_evidence_host_cooling(host: str) -> None:
+    _, open_until, _ = _evidence_host_failures.get(host, (0, 0.0, 0))
+    if open_until > time.monotonic():
+        raise http_client.HostCooldownError(f"Evidence host circuit is open: {host}")
+    if open_until:
+        _evidence_host_failures.pop(host, None)
+
+
+def _evidence_host_state_is_newer(host: str, sent_epoch: int) -> bool:
+    """True when an active cooldown was set after this request went out."""
+    _, open_until, epoch = _evidence_host_failures.get(host, (0, 0.0, 0))
+    return open_until > time.monotonic() and epoch > sent_epoch
+
+
+def _evidence_host_gate(host: str) -> Any:
+    """Serialize Wikimedia fetches, as its bot policy asks; others are ungated."""
+    if not http_client.is_wikimedia_host(host):
+        return contextlib.nullcontext()
+    loop = asyncio.get_running_loop()
+    entry = _evidence_host_semaphores.get("wikimedia")
+    if entry is None or entry[0] is not loop:
+        entry = (loop, asyncio.Semaphore(1))
+        _evidence_host_semaphores["wikimedia"] = entry
+    return entry[1]
 
 
 async def _search_web(query: str, max_results: int = 3) -> List[Dict[str, str]]:
@@ -5890,6 +5964,35 @@ def _reference_commonness_result(word: str, reference: Dict[str, Any]) -> Dict[s
 
 
 async def _estimate_word_commonness_web_fallback(word: str) -> Dict:
+    """One shared lookup per word, shielded from any single caller's timeout.
+
+    Candidate comparisons ask for the same new word concurrently, and the 5s
+    advisory stage budgets are shorter than this lookup; the shared task keeps
+    running and fills the cache for the next turn instead of being discarded.
+    """
+    word = word.strip()
+    cached = _cache_get(word, "commonness_web") if word else None
+    if cached is not None:
+        return cached
+    if not word:
+        return await _compute_word_commonness_web_fallback(word)
+    loop = asyncio.get_running_loop()
+    task = _commonness_web_inflight.get(word)
+    if task is None or task.done() or task.get_loop() is not loop:
+        task = loop.create_task(_compute_word_commonness_web_fallback(word))
+        _commonness_web_inflight[word] = task
+        task.add_done_callback(functools.partial(_forget_commonness_web_task, word))
+    return await asyncio.shield(task)
+
+
+def _forget_commonness_web_task(word: str, task: "asyncio.Task[Dict]") -> None:
+    if _commonness_web_inflight.get(word) is task:
+        _commonness_web_inflight.pop(word, None)
+    if not task.cancelled():
+        task.exception()  # Retrieved so an abandoned failure is not logged as unhandled.
+
+
+async def _compute_word_commonness_web_fallback(word: str) -> Dict:
     word = word.strip()
     if not word:
         return {"success": False, "word": word, "message": "词不能为空", "signals": {}, "score": 0.0}
@@ -5905,7 +6008,9 @@ async def _estimate_word_commonness_web_fallback(word: str) -> Dict:
         key: [] for key in COMMONNESS_WEB_FALLBACK_SIGNAL_WEIGHTS
     }
 
-    def build_result(entity_knowledge: Dict[str, Any]) -> Dict[str, Any]:
+    def build_result(
+        entity_knowledge: Dict[str, Any], *, degraded: bool = False,
+    ) -> Dict[str, Any]:
         signals = {
             key: _bounded_log_score(value)
             for key, value in signal_raw.items()
@@ -5934,7 +6039,7 @@ async def _estimate_word_commonness_web_fallback(word: str) -> Dict:
                 "hits": [],
                 "score": 0.0,
             },
-        })
+        }, ttl=REVIEW_DEGRADED_CACHE_TTL_SECONDS if degraded else None)
 
     entity_knowledge = await _estimate_entity_knowledge_signal(word)
     if entity_knowledge.get("accepted"):
@@ -5991,7 +6096,12 @@ async def _estimate_word_commonness_web_fallback(word: str) -> Dict:
             if hit.get("url")
         )
 
-    return build_result(entity_knowledge)
+    # Zero signals from an outage are not evidence of rarity: cache briefly.
+    degraded = evidence_data.get("lookupComplete") is False or any(
+        getattr(results, "lookup_status", "completed") != "completed"
+        for results in query_results
+    )
+    return build_result(entity_knowledge, degraded=degraded)
 
 
 async def estimate_word_commonness(word: str) -> Dict:
@@ -6696,10 +6806,8 @@ async def assess_candidate_chain_commonness(
             raise
         except Exception as error:
             logger.warning(
-                "Candidate commonness comparison failed for %s/%s: %s",
-                pair["newWord"],
-                pair["occupantWord"],
-                error,
+                "Candidate commonness comparison failed for "
+                f"{pair['newWord']}/{pair['occupantWord']}: {error}"
             )
             return error
 
@@ -6710,9 +6818,8 @@ async def assess_candidate_chain_commonness(
         )
     except asyncio.TimeoutError:
         logger.warning(
-            "Candidate commonness assessment exceeded %.2fs for %s",
-            timeout,
-            pairs[0]["newWord"],
+            f"Candidate commonness assessment exceeded {float(timeout):.2f}s "
+            f"for {pairs[0]['newWord']}"
         )
         return [
             _candidate_commonness_assessment(pair, None, degradation="timeout")
