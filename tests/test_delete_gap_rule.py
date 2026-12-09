@@ -230,25 +230,89 @@ class DeleteGapRuleTests(DeleteGapFixture):
     async def test_long_english_code_requires_fill(self):
         self.http.entries = [
             {"word": "inter", "code": "inter", "type": "English", "weight": 100},
-            {"word": "international", "code": "international", "type": "English", "weight": 100},
+            {"word": "internet", "code": "internet", "type": "English", "weight": 100},
         ]
         result = await self.delete(word="inter", code="inter", phrase_type="English")
         self.assertIs(result.get("gapFillRequired"), True, result)
-        self.assertIn("删除 international international；添加 international inter", result["message"])
+        self.assertIn("删除 internet internet；添加 internet inter", result["message"])
 
-    async def test_every_storable_code_shape_is_checked(self):
-        for phrase_type, short, longer in (
-            ("English", "communication", "communications"),
-            ("Symbol", ";g", ";gh"),
-        ):
-            with self.subTest(phrase_type):
-                self.http.entries = [
-                    {"word": short, "code": short, "type": phrase_type, "weight": 100},
-                    {"word": longer, "code": longer, "type": phrase_type, "weight": 100},
-                ]
-                result = await self.delete(word=short, code=short, phrase_type=phrase_type)
-                self.assertIs(result.get("gapFillRequired"), True, result)
-                self.assertEqual([row["code"] for row in result["gapFills"][0]["candidates"]], [longer])
+    async def assert_fill_goes_to_the_web(self, phrase_type, short, longer):
+        self.http.entries = [
+            {"word": short, "code": short, "type": phrase_type, "weight": 100},
+            {"word": longer, "code": longer, "type": phrase_type, "weight": 100},
+        ]
+        result = await self.delete(word=short, code=short, phrase_type=phrase_type)
+        self.assertIs(result.get("gapFillRequired"), True, result)
+        from keytao_bot.plugins.chat_render import _append_batch_url_if_missing
+
+        message = result["message"]
+        self.assertIn(f"删除「{short}」后 {short} 会变成空码，而更长编码 {longer} 上还有词条", message)
+        self.assertIn(f"请先到网页上给 {short} 安排词条，再删除。", message)
+        self.assertTrue(result["batchUrl"].endswith(f"/batch/{self.http.batch_id}"), result)
+        self.assertTrue(message.endswith(f"草稿地址：{result['batchUrl']}"), message)
+        # The chat reply keeps the sentence whole and the draft link exactly once.
+        rendered = _append_batch_url_if_missing(message, result)
+        self.assertIn("再删除。", rendered)
+        self.assertEqual(rendered.count(result["batchUrl"]), 1, rendered)
+        self.assertNotIn("照抄", message)
+        self.assertNotIn("；添加", message)
+        self.assertNotIn("删词", message)
+        self.assertEqual(self.posted("/pull-requests/batch-draft"), [])
+        self.assertEqual(self.http.writes, [])
+
+    async def test_long_english_code_sends_the_fill_to_the_web(self):
+        await self.assert_fill_goes_to_the_web("English", "communication", "communications")
+
+    async def test_semicolon_code_sends_the_fill_to_the_web(self):
+        await self.assert_fill_goes_to_the_web("Symbol", ";g", ";gh")
+
+    async def test_stale_prefix_total_below_the_code_itself_refuses_delete(self):
+        from tests.helpers import OfflineResponse
+
+        self.http.entries = [{"word": "和马", "code": "hems", "type": "Phrase", "weight": 100}]
+        respond = self.http._response
+        # The exact read sees 和马 on hems while a stale prefix read counts nothing under hems.
+        self.http._response = lambda method, url, kwargs: (
+            OfflineResponse({"phrases": [], "pagination": {"page": 1, "total": 0}})
+            if url.split("?")[0].endswith("/api/phrases/by-code") else respond(method, url, kwargs)
+        )
+        result = await self.delete()
+        self.assertIs(result.get("success"), False, result)
+        self.assertIn("暂时无法核验", result["message"])
+        self.assertEqual(self.posted("/pull-requests/batch-draft"), [])
+
+    async def move(self, word, old, new):
+        return await self.tools.keytao_batch_add_to_draft("qq", self.actor, [
+            {"action": "Delete", "word": word, "code": old, "type": "Phrase"},
+            {"action": "Create", "word": word, "code": new, "type": "Phrase"},
+        ])
+
+    async def test_move_that_empties_its_old_code_is_refused(self):
+        self.http.entries.append({"word": "合马", "code": "hemsuo", "type": "Phrase", "weight": 100})
+        self.search.return_value = keytao_review._LookupResults([
+            {"title": "河马_百度百科", "url": "https://baike.baidu.com/item/河马", "snippet": "河马是一种动物。"},
+        ])
+        result = await self.move("河马", "hemsu", "hems")
+        self.assertIs(result.get("gapFillRequired"), True, result)
+        self.assertEqual(self.posted("/pull-requests/batch-draft"), [])
+        self.assertEqual([gap["code"] for gap in result["gapFills"]], ["hemsu"])
+        self.assertIn("删除 合马 hemsuo；添加 合马 hemsu", result["message"])
+        # Following the refusal repeats the move, not a bare delete that would drop the add.
+        self.assertTrue(result["message"].endswith("再照抄：\n删除 河马 hemsu；添加 河马 hems"), result["message"])
+        # A moved word is not a delete the user named, so the refusal carries no meaning line.
+        self.assertNotIn("释义", result["message"])
+
+    async def test_moving_a_word_deeper_under_its_own_code_still_needs_a_fill(self):
+        self.http.entries = [{"word": "和马", "code": "hems", "type": "Phrase", "weight": 100}]
+        result = await self.move("和马", "hems", "hemsuo")
+        self.assertIs(result.get("gapFillRequired"), True, result)
+        self.assertEqual(result["gapFills"][0]["occupiedCodes"], ["hemsuo"])
+        self.assertIn("先给 hems 添加一个词", result["message"])
+
+    async def test_move_out_of_a_code_without_longer_entries_is_allowed(self):
+        result = await self.move("河马", "hemsu", "hems")
+        self.assertNotIn("gapFillRequired", result)
+        self.assertIs(result.get("requiresConfirmation"), True, result)
 
     async def test_only_the_deleted_entry_under_its_prefix_is_allowed(self):
         self.http.entries = [{"word": "和马", "code": "hems", "type": "Phrase", "weight": 100}]

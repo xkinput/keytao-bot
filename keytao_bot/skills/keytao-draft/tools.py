@@ -1652,6 +1652,8 @@ async def _lookup_codes_raw(codes: List[str]) -> Dict:
 
 
 GAP_FILL_CANDIDATE_LIMIT = 3
+# Codes the chat command grammar accepts (harness/intent_v2.py _CODE_RE, semantic_parser.py code check).
+_CHAT_COMMAND_CODE = re.compile(r"[a-z]{1,12}")
 
 
 def _gap_item_fields(item: Dict) -> Tuple[str, str, str, str, str]:
@@ -1672,16 +1674,18 @@ def _explicit_delete_rows(items: List[Dict]) -> List[Tuple[str, str, str, str, s
 
 
 def _pure_delete_gaps(items: List[Dict]) -> Dict[str, List[Dict]]:
-    """Codes a batch deletes from without re-creating the word or refilling the code."""
-    placed_codes = {
-        row[3] for row in (_gap_item_fields(item) for item in items if isinstance(item, dict))
-        if row[0] in {"Create", "Change"}
-    }
+    """Codes a batch deletes from without refilling; a word re-created elsewhere still leaves its old code."""
+    rows = [_gap_item_fields(item) for item in items if isinstance(item, dict)]
+    placed_codes = {row[3] for row in rows if row[0] in {"Create", "Change"}}
     gaps: Dict[str, List[Dict]] = {}
-    for _action, word, _old_word, code, phrase_type in _explicit_delete_rows(items):
+    for action, word, _old_word, code, phrase_type in rows:
         # keytao-next CODE_PATTERN and MAX_CODE_LENGTH_ANY_TYPE: English runs to 20, Symbol/Link start with ;.
-        if code not in placed_codes and len(code) <= 20 and re.fullmatch(r";{1,2}|;?[a-z]+", code):
-            gaps.setdefault(code, []).append({"word": word, "code": code, "type": phrase_type})
+        if action == "Delete" and word and code not in placed_codes and len(code) <= 20 \
+                and re.fullmatch(r";{1,2}|;?[a-z]+", code):
+            row = {"word": word, "code": code, "type": phrase_type}
+            # The draft and the request may both carry the same delete.
+            if row not in gaps.setdefault(code, []):
+                gaps[code].append(row)
     return gaps
 
 
@@ -1887,17 +1891,18 @@ async def _empty_code_gaps(items: List[Dict], only_codes: Optional[set] = None) 
         untouched = total - sum(len(live[value]) for value in (code, *below))
         if untouched < len(page_below):
             return {"success": False, "message": "暂时无法核验删除编码后续长码的占用情况"}
-        # The deleted word sitting at its own longer code is not a different entry to fill with.
+        # The deleted word already living at a longer code is not a different entry to fill with;
+        # the same word moved there by this draft is.
         deleted_words = {row["word"] for row in deleted}
         others = untouched - sum(row["word"] in deleted_words for row in page_below)
         occupants = [
             row for row in [*(row for value in below for row in projected[value].values()), *page_below]
-            if row["word"] not in deleted_words
+            if row.get("draft") or row["word"] not in deleted_words
         ]
         if others <= 0 and not occupants:
             continue
-        # Only live rows can be moved by the copied command; draft-only rows still occupy.
-        movable = [row for row in occupants if not row.get("draft")]
+        # Only live rows the chat grammar can name can be moved by a copied command.
+        movable = [row for row in occupants if not row.get("draft") and _CHAT_COMMAND_CODE.fullmatch(row["code"])]
         found.append({
             "code": code, "deleted": deleted,
             "occupiedCodes": list(dict.fromkeys(row["code"] for row in occupants)),
@@ -1907,9 +1912,15 @@ async def _empty_code_gaps(items: List[Dict], only_codes: Optional[set] = None) 
 
 
 def _gap_fill_message(
-    gaps: List[Dict], *, submit: bool = False, meanings: Optional[Dict[str, str]] = None,
+    gaps: List[Dict],
+    *,
+    link: str,
+    submit: bool = False,
+    meanings: Optional[Dict[str, str]] = None,
+    moves: Optional[Dict[Tuple[str, str], str]] = None,
 ) -> str:
     lines: List[str] = []
+    web_only = False
     for gap in gaps:
         code = gap["code"]
         deleted = "、".join(f"「{row['word']}」" for row in gap["deleted"])
@@ -1921,6 +1932,11 @@ def _gap_fill_message(
         lines.extend(
             (meanings or {})[row["word"]] for row in gap["deleted"] if row["word"] in (meanings or {})
         )
+        if not _CHAT_COMMAND_CODE.fullmatch(code):
+            # Chat commands cannot name this code, so a copied line would only fail.
+            lines.append(f"{code} 无法用聊天指令补位，请先到网页上给 {code} 安排词条，再{'提交' if submit else '删除'}。")
+            web_only = True
+            continue
         # Plain lines: fresh closed-grammar commands, not answers to a live ticket.
         if gap["candidates"]:
             lines.append(f"先把一个长码词前移到 {code}（任选一行照抄，出现重码提示时回复确认）：")
@@ -1934,7 +1950,15 @@ def _gap_fill_message(
             lines.append("再提交。")
         else:
             lines.append("再照抄：")
-            lines.extend(f"删词 {row['word']} {code}" for row in gap["deleted"])
+            for row in gap["deleted"]:
+                moved_to = (moves or {}).get((row["type"], row["word"]))
+                lines.append(
+                    f"删除 {row['word']} {code}；添加 {row['word']} {moved_to}" if moved_to
+                    else f"删词 {row['word']} {code}"
+                )
+    if web_only:
+        # Its own labelled line, so the chat renderer keeps exactly one copy of the link.
+        lines.append(link)
     return "\n".join(lines)
 
 
@@ -1962,16 +1986,27 @@ async def _gap_fill_guard(
         return _inject_known_batch_url({"success": False, "message": f"{checked['message']}；本次未写入。"}, batch_id)
     if not checked["gaps"]:
         return None
-    deleted = [row for gap in checked["gaps"] for row in gap["deleted"]]
-    meanings = await _delete_meaning_notes(
-        [("Delete", row["word"], "", row["code"], row["type"]) for row in deleted]
-    )
+    # A moved word is not a delete the user named, so only named deletes get a meaning line.
+    explicit = {(row[1], row[3]) for row in _explicit_delete_rows(items)}
+    meanings = await _delete_meaning_notes([
+        ("Delete", row["word"], "", row["code"], row["type"])
+        for gap in checked["gaps"] for row in gap["deleted"] if (row["word"], row["code"]) in explicit
+    ])
+    moves = {
+        (row[4], row[1]): row[3]
+        for row in (_gap_item_fields(item) for item in items if isinstance(item, dict))
+        if row[0] in {"Create", "Change"}
+    }
     # The refusal explains the meaning but is not the confirmation; the copied delete gets its own card.
     return _inject_known_batch_url({
         "success": False,
         "gapFillRequired": True,
         "gapFills": checked["gaps"],
-        "message": _gap_fill_message(checked["gaps"], meanings=meanings),
+        "message": _gap_fill_message(
+            checked["gaps"],
+            link=f"草稿地址：{make_batch_url(batch_id)}" if batch_id else f"网页地址：{get_keytao_url()}",
+            meanings=meanings, moves=moves,
+        ),
     }, batch_id)
 
 
@@ -3035,7 +3070,9 @@ async def keytao_submit_batch(
                     {
                         "gapFillRequired": True,
                         "gapFills": gap_check["gaps"],
-                        "message": _gap_fill_message(gap_check["gaps"], submit=True),
+                        "message": _gap_fill_message(
+                            gap_check["gaps"], link=f"草稿地址：{make_batch_url(batch_id)}", submit=True,
+                        ),
                     }
                     if gap_check.get("success") is True
                     else {"message": f"{gap_check['message']}；本次未提交。"}
