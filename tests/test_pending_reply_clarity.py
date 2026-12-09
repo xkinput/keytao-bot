@@ -272,7 +272,7 @@ class PendingReplyClarityTests(unittest.IsolatedAsyncioTestCase):
             await self.chat._try_reviewed_operand_reply(ctx)
         self.assertEqual(ctx.response, "DISPLACED")
 
-    async def new_write(self, message, *, released_for_new_command=True, record=None):
+    async def new_write(self, message, *, released_for_new_command=True, record=None, nonwrite_route=""):
         """A turn the semantic route released to the model, which then tries a write."""
         client = harness._FakeClient([
             harness._FakeAIResponse("tool_calls", "", [call("keytao_create_phrase", {"word": "盖亚", "code": "ghys"})]),
@@ -287,6 +287,7 @@ class PendingReplyClarityTests(unittest.IsolatedAsyncioTestCase):
         ctx.command_intent_cache, ctx.command_intent_for = self.routing.command_intent_memoizer(message, message)
         ctx.released_pending_turn = ctx.semantic_pending_released = True
         ctx.released_for_new_command = released_for_new_command
+        ctx.semantic_nonwrite_route = nonwrite_route
         ctx.current_pending_record = record or self.store.get_record(self.author)
         tool = AsyncMock(return_value={"success": False, "message": "offline"})
         claims = self.chat.current_draft_delivery_claims.set([])
@@ -377,6 +378,55 @@ class PendingReplyClarityTests(unittest.IsolatedAsyncioTestCase):
                 self.assertTrue(delivered.startswith("之前那张顺延调码确认（将执行：「基督徒」jdtv → jdt…）已作废。\n"), delivered)
                 self.assertEqual([(name, args.get("word")) for name, args in replay.writes], writes)
                 print(f"\n[qq] fast path {message}:\n{delivered}")
+
+    async def test_chat_never_voids_the_card_even_when_it_reads_like_a_write(self):
+        message = "喵喵 删了吧哈哈"  # keyword-only (not @), reads like a write, the model reads chat
+        self.assertTrue(self.chat.message_authorizes_mutation(message))
+        _kind, make_state, card = CARDS[1]
+        # Whole route: the tool-free conversation route answers it and the card stays.
+        replay = Replay({
+            "sender": "owner",
+            "live_ticket": {"type": "tool", "function_name": "keytao_shift_phrase_code", "args": make_state().args, "prompt": card},
+        }, harness, FakeClient)
+
+        class Model(harness._FakeClient):
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *exc):
+                return False
+
+        model = Model([harness._FakeAIResponse("stop", "哈哈，那就先放着。")])
+        core = self.chat.get_ai_response_core  # the real one, under Replay's stub
+        with ExitStack() as stack:
+            for context in replay.patches():
+                stack.enter_context(context)
+            stack.enter_context(patch.object(socket.socket, "connect", side_effect=AssertionError("Offline only")))
+            stack.enter_context(patch.object(self.chat, "get_ai_response_core", core))
+            stack.enter_context(patch.object(self.chat, "AsyncOpenAI", return_value=model))
+            logger = stack.enter_context(patch.object(gate, "_logger"))
+            await replay.seed()
+            claims = self.chat.current_draft_delivery_claims.set([])
+            try:
+                await replay.turn({"message": message, "to_me": False}, raw_operation(op="chat", operands=[], codes=[], frame="none"))
+                delivered = self.chat._prepare_user_facing_reply(replay.last_response, replay.memory)
+            finally:
+                self.chat.current_draft_delivery_claims.reset(claims)
+        self.assertEqual(delivered, "哈哈，那就先放着。")
+        self.assertEqual([call.get("tools") for call in model.completions.calls], [None])
+        self.assertIs(replay.store.get_record(replay.author), replay.prior_record)
+        self.assertNotIn("[rule_usage] rule=G8.new_write_replaces_ticket outcome=rewrite",
+                         [entry.args[0] for entry in logger.info.call_args_list])
+        # The G8 entry itself: a conversation-only turn never voids, even when released as new.
+        self.seed(make_state(), card)
+        record = self.store.get_record(self.author)
+        with patch.object(gate, "_logger") as logger:
+            delivered, tool = await self.new_write(message, nonwrite_route="chat")
+        self.assertIs(self.store.get_record(self.author), record)
+        self.assertNotIn("已作废", delivered)
+        self.assertNotIn("[rule_usage] rule=G8.new_write_replaces_ticket outcome=rewrite",
+                         [entry.args[0] for entry in logger.info.call_args_list])
+        tool.assert_not_awaited()
 
     async def test_new_write_never_voids_an_executing_card(self):
         _kind, make_state, card = CARDS[1]

@@ -1765,8 +1765,11 @@ async def get_ai_response_core(
             )
 
         # G8 entry, before the orchestrator picks the sandbox or the real store: a new
-        # write command voids the author's unanswered card, then writes go on.
-        if preserve_pending and released_for_new_command and _void_ticket_for_new_write(
+        # write command voids the author's unanswered card, then writes go on. A tool-free
+        # conversation turn is chat and never voids one.
+        if preserve_pending and released_for_new_command and not (
+            conversation_only or _current_conversational_turn.get() is not None
+        ) and _void_ticket_for_new_write(
             message, conversation_state_store.get_record(
                 memory_context.conversation_address if memory_context is not None
                 else ConversationAddress.private(platform, user_id)
