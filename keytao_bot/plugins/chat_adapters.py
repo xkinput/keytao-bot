@@ -294,6 +294,28 @@ def _display_name_from_qq_sender(sender: object, fallback: str) -> str:
     return str(fallback or "").strip()
 
 
+def telegram_message_addresses_bot(bot: object, event: object) -> bool:
+    """Reply-to-bot or @mention, checked against the identity the Telegram
+    adapter cached at startup (bot.self_id / bot.username) instead of calling
+    getMe, so a transient network error cannot drop an addressed message.
+    Without a cached identity, defer to the adapter's own to_me flag."""
+    bot_id = str(getattr(bot, 'self_id', '') or '')
+    username = getattr(bot, 'username', None)
+    if not bot_id or not username:
+        is_tome = getattr(event, 'is_tome', None)
+        return bool(is_tome()) if callable(is_tome) else False
+    reply_from = getattr(getattr(event, 'reply_to_message', None), 'from_', None)
+    if reply_from is not None and str(getattr(reply_from, 'id', '')) == bot_id:
+        return True
+    try:
+        return any(
+            segment.type == 'mention' and segment.data.get('text', '') == f"@{username}"
+            for segment in getattr(event, 'original_message', event.message)
+        )
+    except Exception:
+        return False
+
+
 def _telegram_conversation_space_id(chat: object, event: object) -> str:
     """Keep Telegram forum topics isolated inside the same supergroup."""
     chat_id = str(getattr(chat, "id", "") or "").strip()
@@ -518,11 +540,7 @@ async def extract_reply_reference_info(bot: Bot, event: Event) -> ReplyReference
             "telegram",
             source="reply",
         )
-        try:
-            bot_info = await bot.get_me()
-            bot_id = str(getattr(bot_info, 'id', '') or '')
-        except Exception:
-            bot_id = ""
+        bot_id = str(getattr(bot, 'self_id', '') or '')
 
         reply_from = getattr(reply_to_message, 'from_', None)
         reply_text = (
