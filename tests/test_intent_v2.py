@@ -357,6 +357,7 @@ class GroundingFixTests(unittest.TestCase):
         cases = (
             ("翔安，帮我处理一下", 1, "一"), ("翔安，帮我处理一下", 1, None), ("翔安，帮我处理一下", 1, "一下"),
             ("翔安有二手的吗", 2, "二"), ("翔安有二手的吗", 2, "二手"), ("我第一次用，翔安", 1, "第一"),
+            ("翔安选2个", 2, "选2"), ("翔安选2个", 2, "选2个"), ("挑选2个翔安", 2, "选2"),
         )
         for message, index, evidence in cases:
             with self.subTest(message=message, evidence=evidence):
@@ -368,6 +369,7 @@ class GroundingFixTests(unittest.TestCase):
         for message, index, evidence, code in (
             ("加入1", 1, "加入1", "xxxf"), ("1", 1, "1", "xxxf"), ("先用第一个编码", 1, "第一个", "xxxf"),
             ("选2", 2, "选2", "xxxfo"), ("2号", 2, "2号", "xxxfo"), ("换3", 3, "换3", "xxxfoo"),
+            ("用第2个", 2, "第2个", "xxxfo"), ("选2号", 2, "选2号", "xxxfo"),
         ):
             with self.subTest(message=message):
                 decision = decide([bare("select_candidate", word="翔安", candidate_index=index,

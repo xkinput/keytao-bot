@@ -52,7 +52,7 @@ REQUIRED_OPERANDS = {
 _CARD_NUMBER = r"[1-9][0-9]?|[一二两三四五六七八九十]"
 _ORDINAL_EVIDENCE_RE = re.compile(
     rf"(?:选|换|加入)?\s*第\s*(?P<nth>{_CARD_NUMBER})\s*(?P<nth_unit>个|号|项|条|位)?"
-    rf"|(?:选|换|加入)\s*(?P<verb>[1-9][0-9]?)\s*(?:个|号)?"
+    rf"|(?:选|换|加入)\s*(?P<verb>[1-9][0-9]?)\s*号?"
     rf"|(?P<numbered>{_CARD_NUMBER})\s*号"
 )
 _QUOTE_CHARS = "「」“”\"'『』‘’【】《》 \t"
@@ -332,6 +332,8 @@ def _cited_card_number(evidence: Optional[str], message: str) -> Optional[int]:
             continue
         if text[-1] in "一二两三四五六七八九十" and re.match(r"[\u3400-\u9fff]", after):
             continue  # 第一次, 第一时间: the numeral belongs to the following word
+        if match.group("verb") and text[-1].isdigit() and after in {"个", "条", "项", "位"}:
+            continue  # 选2个 is a count, not card 2
         return _parse_small_card_number(match.group("nth") or match.group("verb") or match.group("numbered"))
     return None
 
