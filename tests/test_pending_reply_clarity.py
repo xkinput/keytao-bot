@@ -2,11 +2,15 @@
 
 import json
 import os
+import socket
 import unittest
+from contextlib import ExitStack
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
 from tests import test_state_machine as harness
+from tests.test_semantic_parser import FakeClient, raw_operation
+from eval.routing.replay_prod_cases import Replay
 
 from keytao_bot.utils import intent_gate as gate
 
@@ -341,6 +345,38 @@ class PendingReplyClarityTests(unittest.IsolatedAsyncioTestCase):
         self.assertIs(self.store.get_record(other), theirs)
         self.assertIsNone(theirs.execution_id or None)
         self.assertNotIn("已作废", delivered)
+
+    async def test_fast_path_command_voids_the_card_and_says_so_even_when_it_fails(self):
+        _kind, make_state, card = CARDS[1]
+        for message, raw, writes in (
+            ("加词 午时 wj", raw_operation(op="add", operands=["午时"], codes=["wj"]), [("keytao_create_phrase", "午时")]),
+            ("清空草稿", raw_operation(op="draft_clear", operands=[], codes=[]), []),  # the clear itself fails
+        ):
+            with self.subTest(message=message):
+                replay = Replay({
+                    "sender": "owner", "candidate_facts": {"午时": {"recommended": "wj", "codes": ["wj", "wja"], "pinyin": "wu shi"}},
+                    "draft": [{"action": "Create", "word": "发薪日", "code": "fxra", "type": "Phrase"}],
+                    "live_ticket": {"type": "tool", "function_name": "keytao_shift_phrase_code", "args": make_state().args, "prompt": card},
+                }, harness, FakeClient)
+                with ExitStack() as stack:
+                    for context in replay.patches():
+                        stack.enter_context(context)
+                    stack.enter_context(patch.object(socket.socket, "connect", side_effect=AssertionError("Offline only")))
+                    logger = stack.enter_context(patch.object(gate, "_logger"))
+                    stack.enter_context(patch.dict(gate._SEEN_BY_TURN, clear=True))
+                    await replay.seed()
+                    claims = self.chat.current_draft_delivery_claims.set([])
+                    try:
+                        await replay.turn({"message": message, "to_me": True}, raw)
+                        delivered = self.chat._prepare_user_facing_reply(replay.last_response, replay.memory)
+                    finally:
+                        self.chat.current_draft_delivery_claims.reset(claims)
+                self.assertIsNone(replay.store.get_record(replay.author))
+                self.assertIn("[rule_usage] rule=G8.new_write_replaces_ticket outcome=rewrite",
+                              [entry.args[0] for entry in logger.info.call_args_list])
+                self.assertTrue(delivered.startswith("之前那张顺延调码确认（将执行：「基督徒」jdtv → jdt…）已作废。\n"), delivered)
+                self.assertEqual([(name, args.get("word")) for name, args in replay.writes], writes)
+                print(f"\n[qq] fast path {message}:\n{delivered}")
 
     async def test_new_write_never_voids_an_executing_card(self):
         _kind, make_state, card = CARDS[1]

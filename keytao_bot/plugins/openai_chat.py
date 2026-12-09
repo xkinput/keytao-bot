@@ -1770,7 +1770,7 @@ async def get_ai_response_core(
             message, conversation_state_store.get_record(
                 memory_context.conversation_address if memory_context is not None
                 else ConversationAddress.private(platform, user_id)
-            ), history, platform, user_id,
+            ), history,
         ):
             preserve_pending, preserved_record = False, None
         orchestrator = AgentOrchestrator(
@@ -2503,8 +2503,6 @@ def _void_ticket_for_new_write(
     message: str,
     record: Optional[PendingStateRecord],
     history: Optional[List[Dict[str, Any]]],
-    platform: str,
-    user_id: str,
 ) -> bool:
     """Void the author's live card for a new write command through the 取消 path."""
     from ..harness.operation_request import understand_message
@@ -2519,12 +2517,23 @@ def _void_ticket_for_new_write(
         or _pending_tool_assent_intent(record.state, message) is not None
     ):
         return False
-    card = _pending_card_text(record, history)
-    if not (
-        conversation_state_store.complete_execution(record)
-        and _intent_gate.intent_gate(message, record, None, rule="G8.new_write_replaces_ticket", outcome="rewrite").rewritten
-    ):
+    return _void_replaced_ticket(message, record, history)
+
+
+def _void_replaced_ticket(
+    message: str,
+    record: PendingStateRecord,
+    history: Optional[List[Dict[str, Any]]],
+) -> bool:
+    """Consume the record through the 取消 path; a real card is also named in this turn's reply."""
+    is_card = isinstance(record.state, (PendingAddWord, PendingToolConfirm)) and not _is_recent_write_pointer(record)
+    card = _pending_card_text(record, history) if is_card else ""
+    if not conversation_state_store.complete_execution(record):
         return False
+    if not (is_card and _intent_gate.intent_gate(
+        message, record, None, rule="G8.new_write_replaces_ticket", outcome="rewrite",
+    ).rewritten):
+        return True
     lines = [line.strip().removeprefix("- ") for line in card.splitlines() if line.strip()]
     summary = (lines[0] + (lines[1] if lines[0].endswith("：") and len(lines) > 1 else "")).rstrip("。：")
     head, sep, _rest = summary.partition("、")
@@ -2533,7 +2542,8 @@ def _void_ticket_for_new_write(
     deliveries = current_draft_delivery_claims.get()
     if deliveries is not None:
         deliveries.append({
-            "platform": str(platform), "platformId": str(user_id), "operationKind": "ticket_replacement",
+            "platform": record.owner_key.platform, "platformId": record.owner_key.actor_id,
+            "operationKind": "ticket_replacement",
             "previousNonce": record.nonce, "notice": f"之前那张{_pending_card_kind(record)}（{summary}）已作废。",
         })
     return True
@@ -6596,7 +6606,7 @@ async def _stage_understand_operation(ctx: TurnContext) -> bool:
                 return False
             if options:
                 response = await _chat_commands.try_handle_model_command_options(
-                    options, explanation, ctx.conv_key, ctx.space_key, ctx.owner_label,
+                    options, explanation, ctx.conv_key, ctx.space_key, ctx.owner_label, new_command=True,
                 )
             elif resolved is None:
                 response = explanation
