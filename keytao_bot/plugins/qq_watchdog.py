@@ -5,15 +5,17 @@ Normal restarts that reconnect within 90s are silently ignored — unless the
 QQ account fails login verification after reconnect (e.g. kicked offline).
 
 Also runs a periodic heartbeat check to catch cases where NapCat keeps the
-WebSocket alive but the QQ account is actually kicked/invalid.
+WebSocket alive but the QQ account is actually kicked/invalid, and alerts at
+once when NapCat pushes a bot_offline notice.
 """
 import asyncio
 import os
 import httpx
 from datetime import datetime
 
-from nonebot import get_driver, get_bots
+from nonebot import get_driver, get_bots, on_notice
 from nonebot.adapters.onebot.v11 import Bot as QQBot
+from nonebot.adapters.onebot.v11 import NoticeEvent
 from nonebot.log import logger
 
 driver = get_driver()
@@ -25,6 +27,11 @@ RECONNECT_GRACE = 90   # seconds to wait before treating no-reconnect as real of
 LOGIN_VERIFY_DELAY = 5  # seconds after connect before checking status
 HEARTBEAT_INTERVAL = 60  # seconds between status checks and failed alert retries
 STATUS_TIMEOUT = 10
+# A plain container restart re-runs NapCat's quick login (what fixed the 2026-12-02 outage).
+RECOVERY_STEPS = (
+    "恢复：在 aliyun 上执行 docker restart napcat，约 20 秒后会自动重新登录；"
+    "仍未恢复再到 NapCat WebUI 扫码登录。"
+)
 
 _tg_bots = getattr(config, "telegram_bots", None)
 if _tg_bots:
@@ -125,7 +132,7 @@ async def _check_qq_status(bot: QQBot, bot_id: str):
         if online is False:
             await _notify_once(
                 bot_id, "account_offline", "QQ 账号已掉线",
-                "NapCat 已确认账号离线，请在 NapCat WebUI 重新登录。", ts,
+                f"NapCat 已确认账号离线。\n{RECOVERY_STEPS}", ts,
             )
         else:
             await _notify_once(
@@ -147,6 +154,28 @@ async def _heartbeat_loop():
         for bot_id, bot in list(bots.items()):
             if isinstance(bot, QQBot):
                 await _check_qq_status(bot, bot_id)
+
+
+def _is_bot_offline(event: NoticeEvent) -> bool:
+    return event.notice_type == "bot_offline"
+
+
+bot_offline_notice = on_notice(rule=_is_bot_offline, priority=1, block=False)
+
+
+@bot_offline_notice.handle()
+async def on_bot_offline(bot: QQBot, event: NoticeEvent):
+    """NapCat pushes bot_offline when QQ drops the login; alert without waiting for the heartbeat."""
+    reason = next(
+        (text.strip() for text in (getattr(event, "message", None), getattr(event, "tag", None))
+         if isinstance(text, str) and text.strip()),
+        "登录已失效",
+    )
+    logger.warning(f"[watchdog] QQ bot {bot.self_id} bot_offline notice: {reason}")
+    await _notify_once(
+        bot.self_id, "account_offline", "QQ 账号已掉线",
+        f"原因：{reason}\n{RECOVERY_STEPS}", datetime.now().strftime("%H:%M:%S"),
+    )
 
 
 @driver.on_startup

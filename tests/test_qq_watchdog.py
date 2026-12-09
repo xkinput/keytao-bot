@@ -1,15 +1,51 @@
 import asyncio
+import sys
 import unittest
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
-import httpx
-import nonebot
 
-with patch("nonebot.config.dotenv_values", return_value={}):
-    nonebot.init()
+# Legacy suites leave spec-less nonebot/httpx stubs in sys.modules for their own tests.
+# Import real copies for this suite, then restore sys.modules exactly for the others.
+_saved_families = {}
+for _top in ("nonebot", "httpx"):
+    _family = [name for name in sys.modules if name.split(".")[0] == _top]
+    if any(getattr(sys.modules[name], "__spec__", None) is None for name in _family):
+        _saved_families[_top] = {name: sys.modules.pop(name) for name in _family}
+try:
+    import httpx
+    import nonebot
 
-from keytao_bot.plugins import qq_watchdog as watchdog
+    with patch("nonebot.config.dotenv_values", return_value={}):
+        nonebot.init()
+
+    from keytao_bot.plugins import qq_watchdog as watchdog
+    from nonebot.adapters.onebot.v11 import Adapter as OneBotAdapter
+    from nonebot.adapters.onebot.v11 import Bot as OneBotBot
+    from nonebot.matcher import matchers
+finally:
+    for _top, _family in _saved_families.items():
+        for name in [name for name in sys.modules if name.split(".")[0] == _top]:
+            del sys.modules[name]
+        sys.modules.update(_family)
+
+# NapCat 4.17.25 pushed exactly this notice in prod at 2026-12-01 19:06:12 UTC.
+BOT_OFFLINE_NOTICE = {
+    "time": 1796151972, "self_id": 3785773770, "post_type": "notice",
+    "notice_type": "bot_offline", "user_id": 3785773770,
+    "tag": "下线通知", "message": "你的账号当前登录已失效，请重新登录。",
+}
+
+
+async def _dispatch_to_watchdog(bot, event) -> None:
+    """Run the watchdog's own matchers the way nonebot's dispatcher would."""
+    for matcher in [m for group in matchers.values() for m in group]:
+        if matcher.module_name != watchdog.__name__:
+            continue
+        if matcher.type and matcher.type != event.get_type():
+            continue
+        if await matcher.check_perm(bot, event) and await matcher.check_rule(bot, event, {}):
+            await matcher().simple_run(bot, event, {})
 
 
 class QQWatchdogTests(unittest.IsolatedAsyncioTestCase):
@@ -121,3 +157,23 @@ class QQWatchdogTests(unittest.IsolatedAsyncioTestCase):
 
         bot.get_status.assert_awaited_once()
         send.assert_not_awaited()
+
+    async def test_bot_offline_notice_alerts_at_once_with_recovery_steps(self):
+        event = OneBotAdapter.json_to_event(BOT_OFFLINE_NOTICE)
+        bot = OneBotBot(OneBotAdapter(nonebot.get_driver()), "3785773770")
+        status_bot = SimpleNamespace(get_status=AsyncMock(return_value={"online": False}))
+        with (
+            patch.object(watchdog, "get_bots", return_value={"3785773770": status_bot}),
+            patch.object(watchdog, "_send_tg", new_callable=AsyncMock, return_value=True) as send,
+        ):
+            await _dispatch_to_watchdog(bot, event)
+            send.assert_awaited_once()
+            # The next heartbeat sees the same outage and must not alert twice.
+            await watchdog._check_qq_status(status_bot, "3785773770")
+
+        send.assert_awaited_once()
+        text = send.await_args.args[0]
+        self.assertIn("登录已失效", text)
+        self.assertIn("aliyun", text)
+        self.assertIn("docker restart napcat", text)
+        self.assertNotIn("WebUI 重新登录", text)
