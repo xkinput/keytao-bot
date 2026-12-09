@@ -1,7 +1,9 @@
 """Owner rule: explain what a user-deleted word means and confirm once before deleting it."""
 
 import json
+import re
 import unittest
+from unittest.mock import AsyncMock, patch
 
 from keytao_bot.utils import keytao_review
 from tests.test_delete_gap_rule import DeleteGapFixture
@@ -136,6 +138,76 @@ class DeleteMeaningConfirmTests(DeleteGapFixture):
             self.replay.last_response,
         )
         self.assertEqual(self.queries(), ['"和马" 百度百科 OR 维基百科'])
+
+
+def found_for_any(query, max_results=5):
+    word = re.match(r'"([^"]+)"', query).group(1)
+    return keytao_review._LookupResults([
+        {"title": f"{word}_百度百科", "url": f"https://baike.baidu.com/item/{word}", "snippet": f"{word}是一个词。"},
+    ])
+
+
+class BotResolvedDeleteMeaningTests(unittest.IsolatedAsyncioTestCase):
+    """Only words the user named are asked about; occupants the bot resolved by code are not."""
+
+    from tests.helpers import (
+        B19PartialReplyBindingTests_matcher_send as matcher_send,
+        B19PartialReplyBindingTests_matcher_finish as matcher_finish,
+        B19PartialReplyBindingTests_turn as turn,
+        B19PartialReplyBindingTests_created as created,
+        B24DisplaceTests_seed as seed,
+        B24DisplaceTests_finish_shift as finish_shift,
+        B24DisplaceTests_tearDown as tearDown,
+    )
+
+    def setUp(self):
+        from tests.helpers import B24DisplaceTests_setUp, TOOLS
+
+        from tests.helpers import OfflineResponse, urlsplit
+
+        B24DisplaceTests_setUp(self)
+        respond = self.http._response
+        self.http._response = lambda method, url, kwargs: (
+            OfflineResponse({"success": False}, 404) if urlsplit(url).path == "/api/bot/evidence/fetch"
+            else respond(method, url, kwargs)
+        )
+        # Every word has an encyclopedia entry, so only the origin rule can skip the confirmation.
+        self.enterContext(patch.object(keytao_review, "_search_web", AsyncMock(side_effect=found_for_any)))
+        getattr(TOOLS, "_shown_delete_meanings", {}).clear()
+
+    async def test_code_target_replacement_does_not_ask_about_the_resolved_occupant(self):
+        from tests.helpers import b24_displace_CODES, b24_displace_WORD, raw_operation
+
+        await self.seed()
+        self.replay.store.delete(self.replay.author)
+        await self.turn("顶替 hzhr为豪横", self.original_id, raw=raw_operation(
+            op="move", operands=[b24_displace_WORD], codes=[b24_displace_CODES[0]],
+            relation="replace", refers_to_pending=False,
+        ))
+        self.assertEqual(len(self.http.writes), 1, self.replay.last_response)
+        self.assertNotIn("释义", self.replay.last_response)
+
+    async def test_named_delete_of_the_same_word_still_asks_first(self):
+        from tests.helpers import b24_displace_CODES, b24_displace_OCCUPANT, raw_operation
+
+        await self.seed()
+        self.replay.store.delete(self.replay.author)
+        await self.turn("删词 毫亨", self.bot.last_id, raw=raw_operation(
+            op="delete", operands=[b24_displace_OCCUPANT], codes=[],
+        ))
+        self.assertEqual(self.http.writes, [], self.replay.last_response)
+        self.assertIn("「毫亨」释义：毫亨是一个词。", self.replay.last_response)
+        await self.turn("确认", self.bot.last_id)
+        self.assertEqual(
+            [(row["action"], row["word"], row["code"]) for row in self.http.rows],
+            [("Delete", b24_displace_OCCUPANT, b24_displace_CODES[0])],
+            self.replay.last_response,
+        )
+
+    async def test_shift_does_not_ask_about_the_moved_occupant(self):
+        await self.seed()
+        await self.finish_shift("1 顺延")
+        self.assertNotIn("释义", self.replay.last_response)
 
 
 if __name__ == "__main__":

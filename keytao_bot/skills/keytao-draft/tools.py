@@ -25,6 +25,7 @@ from keytao_bot.utils.keytao_encoding import (
     build_phrase_pronunciation_codes,
     normalize_contextual_phrase_encoding,
 )
+from keytao_bot.utils.delete_origin import bot_resolved_deletes
 from keytao_bot.utils.draft_mutation_store import (
     get_default_draft_mutation_claim_store,
 )
@@ -1746,9 +1747,11 @@ async def _attach_delete_meaning_warnings(
     if data.get("requiresConfirmation") is not True:
         return
     now = time.monotonic()
+    resolved = bot_resolved_deletes.get()
     rows = [
         row for row in _explicit_delete_rows(items)
-        if _shown_delete_meanings.get((platform, platform_id, row[4], row[3], row[1]), 0.0) <= now
+        if (row[1], row[3]) not in resolved
+        and _shown_delete_meanings.get((platform, platform_id, row[4], row[3], row[1]), 0.0) <= now
     ]
     notes = await _delete_meaning_notes(rows) if rows else {}
     warnings = [

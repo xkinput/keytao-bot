@@ -1402,6 +1402,7 @@ def B18RealToolTests_setUp(self):
     stack.enter_context(patch.object(TOOLS.http_client, "_keytao_client", self.http))
     stack.enter_context(patch.object(socket.socket, "connect", side_effect=AssertionError("Offline only")))
     stack.enter_context(patch.object(socket.socket, "connect_ex", side_effect=AssertionError("Offline only")))
+    stack.enter_context(patch.object(review, "_search_web", AsyncMock(return_value=review._LookupResults([]))))
 
 def B18RealToolTests_tearDown(self):
     self.assertEqual(self.http.errors, [], "Incomplete offline HTTP contract")

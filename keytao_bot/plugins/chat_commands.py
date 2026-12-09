@@ -92,6 +92,7 @@ from ..utils.explicit_code import (
     validate_explicit_code,
 )
 from ..utils import keytao_review, review_flags, user_resolver
+from ..utils.delete_origin import bot_resolved_deletes
 from ..utils.observability import set_turn_flow
 from ..utils.reply_copy import (
     CANDIDATE_CODE_LINE_RE,
@@ -14193,6 +14194,7 @@ async def execute_model_command_direct(request, named_words, platform, user_id, 
         and tuple(named_words) == (request.operands[1],) else None
     )
     replacement_token = _semantic_direct_replace_entry.set(replacement)
+    resolved_token = bot_resolved_deletes.set(frozenset({replacement}) if replacement else frozenset())
     try:
         if request.op == "swap":
             if len(request.operands) != 2 or len(set(request.operands)) != 2 or request.codes or request.submit_after:
@@ -14208,6 +14210,7 @@ async def execute_model_command_direct(request, named_words, platform, user_id, 
             conversation_state_store.complete_execution(reviewed)
         return _announce_replaced_submit(record, conv_key, response)
     finally:
+        bot_resolved_deletes.reset(resolved_token)
         _semantic_direct_replace_entry.reset(replacement_token)
         _semantic_direct_words.reset(token)
 
