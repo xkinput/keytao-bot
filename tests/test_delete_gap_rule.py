@@ -302,12 +302,12 @@ class DeleteGapRuleTests(DeleteGapFixture):
         # A moved word is not a delete the user named, so the refusal carries no meaning line.
         self.assertNotIn("释义", result["message"])
 
-    async def test_moving_a_word_deeper_under_its_own_code_still_needs_a_fill(self):
+    async def test_lengthening_a_words_own_code_is_allowed_when_nothing_else_sits_below(self):
+        # Moving the only word deeper under its own code is a recode, not a stranded code.
         self.http.entries = [{"word": "和马", "code": "hems", "type": "Phrase", "weight": 100}]
         result = await self.move("和马", "hems", "hemsuo")
-        self.assertIs(result.get("gapFillRequired"), True, result)
-        self.assertEqual(result["gapFills"][0]["occupiedCodes"], ["hemsuo"])
-        self.assertIn("先给 hems 添加一个词", result["message"])
+        self.assertNotIn("gapFillRequired", result)
+        self.assertIs(result.get("requiresConfirmation"), True, result)
 
     async def test_move_out_of_a_code_without_longer_entries_is_allowed(self):
         result = await self.move("河马", "hemsu", "hems")
