@@ -254,7 +254,7 @@ class _UsageClient:
         return response
 
 
-async def collect_live(rows, configuration, concurrency, completed):
+async def collect_live(rows, configuration, concurrency, completed, v2=False):
     from openai import AsyncOpenAI
 
     api_key, base_url, model = configuration
@@ -264,9 +264,13 @@ async def collect_live(rows, configuration, concurrency, completed):
     async def record_one(index, row, is_gold):
         async with semaphore:
             tracked = _UsageClient(client)
-            raw = await parse_operation(row["message"], pending_context(row, is_gold), client=tracked, model=model)
+            parsed = await parse_operation(row["message"], pending_context(row, is_gold), client=tracked,
+                                           model=model, **({"v2": True} if v2 else {}))
+            # With --v2 the v1 projection is scored exactly like a v1 recording.
             completed[index] = {
-                "id": row["id"], "raw": raw, "model": model, "usage": dict(tracked.usage),
+                "id": row["id"], "raw": parsed.raw, "model": model, "usage": dict(tracked.usage),
+                **({"failure": parsed.failure} if parsed.failure else {}),
+                **({"plan_error": parsed.plan_error or ("" if parsed.plan else "no_plan")} if v2 else {}),
             }
 
     tasks = [asyncio.create_task(record_one(index, row, is_gold)) for index, (row, is_gold) in enumerate(rows)]
@@ -325,6 +329,7 @@ def main():
     parser.add_argument("--limit", type=int)
     parser.add_argument("--concurrency", type=int, default=1)
     parser.add_argument("--out", type=Path, required=True)
+    parser.add_argument("--v2", action="store_true", help="live only: ask for the schema v2 superset")
     args = parser.parse_args()
     if not 1 <= args.concurrency <= 4:
         parser.error("--concurrency must be between 1 and 4")
@@ -346,7 +351,7 @@ def main():
             active_rows = active_rows[:args.limit]
         completed = {}
         try:
-            asyncio.run(collect_live(active_rows, configuration, args.concurrency, completed))
+            asyncio.run(collect_live(active_rows, configuration, args.concurrency, completed, v2=args.v2))
         except (KeyboardInterrupt, asyncio.CancelledError):
             print("Live evaluation interrupted; saving completed recordings", file=sys.stderr)
             exit_code = 130

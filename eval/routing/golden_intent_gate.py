@@ -122,7 +122,8 @@ class GoldenReplay(Replay):
             self.client.create.side_effect = RateLimitError("429")
             parse = nullcontext()
         else:
-            parse = patch.object(semantic_parser, "parse_operation", AsyncMock(return_value=raw))
+            parse = patch.object(semantic_parser, "parse_operation",
+                                 AsyncMock(return_value=semantic_parser.SemanticParse.from_raw(raw)))
         message_token = self.chat._current_turn_message.set(message)
         turn_token = self.chat._current_conversational_turn.set(None)
         handled = False

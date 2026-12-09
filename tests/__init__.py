@@ -137,6 +137,7 @@ _DISCOVERY = (
     ('tests.test_sep20_phrase_routing', ()),
     ('tests.test_skill_hardening', ()),
     ('tests.test_skills', ()),
+    ('tests.test_keyword_chat_not_add', ()),
     ('tests.test_state_machine', ()),
     ('tests.test_word_discovery', ()),
     ('tests.test_telegram_cached_identity', ()),
@@ -150,6 +151,7 @@ _DISCOVERY = (
     ('tests.test_delete_meaning_confirm', ()),
     ('tests.test_qq_watchdog', ()),
     ('tests.test_napcat_autorestart', ()),
+    ('tests.test_intent_v2', ()),
 )
 
 

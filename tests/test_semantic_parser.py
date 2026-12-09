@@ -10,6 +10,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
 from keytao_bot.harness.semantic_parser import (
+    SemanticParse,
     SYSTEM_PROMPT,
     parse_operation,
     validate_operation,
@@ -643,7 +644,7 @@ class SemanticParseTests(unittest.IsolatedAsyncioTestCase):
         client = FakeClient()
         pending = '{"type":"pending_add_word","word":"奈飞"}'
         with patch("keytao_bot.harness.semantic_parser.log_chat_usage") as usage:
-            raw = await parse_operation("独有请求文本", pending, client=client, model="deepseek-offline")
+            raw = (await parse_operation("独有请求文本", pending, client=client, model="deepseek-offline")).raw
             await parse_operation("另一个请求", "none", client=client, model="offline-model")
         self.assertEqual(client.create.await_count, 2)
         body = client.create.await_args_list[0].kwargs
@@ -667,17 +668,20 @@ class SemanticParseTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(raw["_model"], "deepseek-offline")
         self.assertEqual(usage.call_args.kwargs["operation"], "semantic_parse")
 
-    async def test_parse_exceptions_and_invalid_json_return_none(self):
-        for error in (RuntimeError("offline failure"), asyncio.TimeoutError()):
+    async def test_parse_exceptions_and_invalid_json_return_typed_failures(self):
+        for error, kind in ((RuntimeError("offline failure"), "error"), (asyncio.TimeoutError(), "timeout")):
             with self.subTest(error=type(error).__name__):
                 client = FakeClient(error=error)
-                self.assertIsNone(await parse_operation("好的", "none", client=client, model="offline-model"))
+                parsed = await parse_operation("好的", "none", client=client, model="offline-model")
+                self.assertIsNone(parsed.raw)
+                self.assertEqual((parsed.failure, parsed.unavailable), (kind, True))
                 self.assertEqual(client.create.await_count, 1)
         for content in ("not JSON", "[]", "null", "{}"):
             with self.subTest(content=content):
-                raw = await parse_operation("好的", "none", client=FakeClient(content), model="offline-model")
-                self.assertIsNone(raw)
-                self.assertEqual(validate_operation(raw, "好的", None)[0].op, "none")
+                parsed = await parse_operation("好的", "none", client=FakeClient(content), model="offline-model")
+                self.assertIsNone(parsed.raw)
+                self.assertEqual((parsed.failure, parsed.unavailable), ("invalid_output", False))
+                self.assertEqual(validate_operation(parsed.raw, "好的", None)[0].op, "none")
 
     async def test_parse_propagates_cancellation(self):
         client = FakeClient(error=asyncio.CancelledError())
@@ -739,7 +743,7 @@ class SemanticCollectionTests(unittest.IsolatedAsyncioTestCase):
         with (
             patch("openai.AsyncOpenAI", return_value=client),
             patch("eval.routing.run_semantic.parse_operation", side_effect=[
-                raw_operation(op="chat", frame="none", operands=[], codes=[]),
+                SemanticParse.from_raw(raw_operation(op="chat", frame="none", operands=[], codes=[])),
                 asyncio.CancelledError(),
             ]),
         ):
@@ -795,7 +799,7 @@ class SemanticShadowTests(unittest.IsolatedAsyncioTestCase):
         async def blocked_parse(*args, **kwargs):
             started.set()
             await release.wait()
-            return raw_operation(op="swap", operands=["午时", "务实"], codes=[])
+            return SemanticParse.from_raw(raw_operation(op="swap", operands=["午时", "务实"], codes=[]))
 
         with (
             patch.dict(os.environ, {"KEYTAO_SEMANTIC_SHADOW": "1"}),
@@ -840,7 +844,7 @@ class SemanticShadowTests(unittest.IsolatedAsyncioTestCase):
 
         async def blocked_parse(*args, **kwargs):
             await release.wait()
-            return raw_operation(op="chat", frame="none", operands=[], codes=[])
+            return SemanticParse.from_raw(raw_operation(op="chat", frame="none", operands=[], codes=[]))
 
         with (
             patch.dict(os.environ, {"KEYTAO_SEMANTIC_SHADOW": "1"}),
@@ -899,7 +903,7 @@ class SemanticShadowTests(unittest.IsolatedAsyncioTestCase):
             patch.dict(os.environ, {"KEYTAO_SEMANTIC_SHADOW": "1"}),
             patch.object(self.chat, "AsyncOpenAI", return_value=FakeClient()),
             patch("keytao_bot.harness.semantic_parser.parse_operation", new_callable=AsyncMock,
-                  return_value=raw_operation(op="confirm", refers_to_pending=True)) as parse,
+                  return_value=SemanticParse.from_raw(raw_operation(op="confirm", refers_to_pending=True))) as parse,
             patch.object(self.chat.logger, "info") as info,
         ):
             self.assertFalse(await self.chat._stage_understand_operation(self.ctx))
