@@ -154,6 +154,8 @@ class DeleteMeaningConfirmTests(DeleteGapFixture):
             op="move", operands=["和马", "和吗"], codes=["hems"], relation="replace", refers_to_pending=False,
         ))
         self.assertIn(f"「和马」释义：{MEANING}", self.replay.last_response)
+        self.assertNotIn("会变成空码", self.replay.last_response)
+        self.assertIn("回复「确认」", self.replay.last_response)
         self.assertEqual(self.http.writes, [], self.replay.last_response)
 
     async def test_snippet_the_reply_guard_rejects_falls_back_to_a_plain_note(self):
