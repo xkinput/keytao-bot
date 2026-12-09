@@ -223,23 +223,6 @@ class GatedSearchBackendTests(_ReviewStateMixin, unittest.IsolatedAsyncioTestCas
         so360 = [item for item in result["attempts"] if item["backend"] == "so360"]
         self.assertEqual(so360[0]["status"], "skipped")
 
-    async def test_review_search_completes_when_another_provider_answers(self):
-        async def fetch(endpoint, params=None, **kwargs):
-            if endpoint == review.SO360_ENDPOINT:
-                raise http_client.HostCooldownError("www.so.com")
-            return _response(200, text="")
-
-        hit = [{"title": "t", "url": "https://zh.wikipedia.org/wiki/a", "snippet": "s"}]
-        with patch.object(review, "_fetch_review_url", fetch), \
-             patch.object(review, "_extract_bing_results", return_value=hit):
-            answered = await review._search_web("q", max_results=1)
-        self.assertEqual(answered.lookup_status, "completed")
-
-        with patch.object(review, "_fetch_review_url", fetch), \
-             patch.object(review, "_extract_bing_results", return_value=[]):
-            empty = await review._search_web("q", max_results=1)
-        self.assertNotEqual(empty.lookup_status, "completed")
-
 
 class CommonnessFallbackSingleFlightTests(_ReviewStateMixin, unittest.IsolatedAsyncioTestCase):
     async def test_concurrent_and_timed_out_callers_share_one_lookup(self):

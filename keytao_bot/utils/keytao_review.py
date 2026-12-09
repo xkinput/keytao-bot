@@ -1153,11 +1153,7 @@ async def _search_web(query: str, max_results: int = 3) -> List[Dict[str, str]]:
             logger.debug(f"Review search returned no results for {query}; provider failures: {'; '.join(failures)}")
         return _LookupResults(
             merged,
-            # Results from any provider answer the query; a failed or gated
-            # sibling only makes an EMPTY answer inconclusive.
-            lookup_status=(
-                "completed" if merged else _merge_lookup_status(failure_statuses)
-            ),
+            lookup_status=_merge_lookup_status(failure_statuses),
         )
     except Exception as error:
         logger.warning(f"Review search failed for {query}: {error}")
