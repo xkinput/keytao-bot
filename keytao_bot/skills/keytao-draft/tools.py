@@ -1891,12 +1891,13 @@ async def _empty_code_gaps(items: List[Dict], only_codes: Optional[set] = None) 
         untouched = total - sum(len(live[value]) for value in (code, *below))
         if untouched < len(page_below):
             return {"success": False, "message": "暂时无法核验删除编码后续长码的占用情况"}
-        # The deleted word at a longer code, live or moved there by this draft, is not a different entry.
+        # A live copy of the deleted word at a longer code is not another entry, but the same word
+        # recoded there by this draft is: lengthening a code still leaves the old one to fill.
         deleted_words = {row["word"] for row in deleted}
         others = untouched - sum(row["word"] in deleted_words for row in page_below)
         occupants = [
             row for row in [*(row for value in below for row in projected[value].values()), *page_below]
-            if row["word"] not in deleted_words
+            if row.get("draft") or row["word"] not in deleted_words
         ]
         if others <= 0 and not occupants:
             continue
@@ -1944,7 +1945,9 @@ def _gap_fill_message(
                 for row in gap["candidates"]
             )
         else:
-            lines.append(f"先给 {code} 添加一个词。")
+            # Filling the code in the same draft first is what lets the delete or recode through. No
+            # placeholder command here: chat treats an unbound suggestion as an unbacked option list.
+            lines.append(f"先给 {code} 添加一个词（加到同一份草稿里），")
         if submit:
             lines.append("再提交。")
         else:

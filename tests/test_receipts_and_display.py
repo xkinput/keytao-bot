@@ -3077,7 +3077,13 @@ class ReceiptDeltaTests(unittest.IsolatedAsyncioTestCase):
                 "qq", "f3-receipt-owner", move_items, batch_id=http.batch_id,
                 confirmed=True, expected_content_version=0, expected_warning_digest="a" * 64,
             )
-            self.assertTrue(moved.get("success"), moved)
+            # Owner decision: lengthening 义举 alone empties ykjlo under its own new code, so chat
+            # refuses it; the moved draft below stands for one arranged elsewhere (e.g. on the web).
+            self.assertIs(moved.get("gapFillRequired"), True, moved)
+            self.assertEqual(http.writes, [])
+            http.rows = [{**item, "id": index, "status": "Pending", "needsManualReview": True, "weight": 100}
+                         for index, item in enumerate(move_items, 1)]
+            http.version = 1
             before = completed_draft_undo._snapshot(await tools.keytao_list_draft_items(
                 "qq", "f3-receipt-owner", batch_id=http.batch_id,
             ))
@@ -3092,7 +3098,7 @@ class ReceiptDeltaTests(unittest.IsolatedAsyncioTestCase):
                 "qq", "f3-receipt-owner", batch_id=http.batch_id,
             ))
         self.assertEqual(http.errors, [])
-        self.assertEqual(len(http.writes), 2)
+        self.assertEqual(len(http.writes), 1)
         receipt = completed_draft_undo._attach_receipt_delta(
             "keytao_batch_add_to_draft", args, added, before, after,
         )
