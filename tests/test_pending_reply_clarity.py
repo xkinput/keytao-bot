@@ -272,7 +272,7 @@ class PendingReplyClarityTests(unittest.IsolatedAsyncioTestCase):
             await self.chat._try_reviewed_operand_reply(ctx)
         self.assertEqual(ctx.response, "DISPLACED")
 
-    async def new_write(self, message, *, released_for_new_command=True, record=None, nonwrite_route=""):
+    async def new_write(self, message, *, released_for_new_command=True, record=None, nonwrite_route="", history=None):
         """A turn the semantic route released to the model, which then tries a write."""
         client = harness._FakeClient([
             harness._FakeAIResponse("tool_calls", "", [call("keytao_create_phrase", {"word": "盖亚", "code": "ghys"})]),
@@ -282,7 +282,7 @@ class PendingReplyClarityTests(unittest.IsolatedAsyncioTestCase):
             bot=None, event=None, platform="qq", user_id=self.author.actor_id,
             message_text=message, normalized_message_text=message,
             conv_key=self.author, space_key=self.author.space_key,
-            memory_context=self.memory, owner_label="测试用户", history=[{"role": "assistant", "content": CARDS[1][2]}],
+            memory_context=self.memory, owner_label="测试用户", history=history or [{"role": "assistant", "content": CARDS[1][2]}],
         )
         ctx.command_intent_cache, ctx.command_intent_for = self.routing.command_intent_memoizer(message, message)
         ctx.released_pending_turn = ctx.semantic_pending_released = True
@@ -476,6 +476,49 @@ class PendingReplyClarityTests(unittest.IsolatedAsyncioTestCase):
         self.assertIs(self.store.get_record(self.author), record)
         self.assertIn("正在执行（测试用户 的顺延调码确认）", delivered)
         self.assertNotIn("已作废", delivered)
+        tool.assert_not_awaited()
+
+    async def test_new_write_keeps_a_live_submit_card_and_refuses_the_write(self):
+        """Submit cards keep their own path, as chat_commands._void_card_for_new_command does."""
+        kind, make_state, card = CARDS[4]
+        record_history = self.seed(make_state(), card)
+        record = self.store.get_record(self.author)
+        with patch.object(gate, "_logger") as logger:
+            delivered, tool = await self.new_write("加词 盖亚 ghys", history=record_history)
+        self.assertIs(self.store.get_record(self.author), record)
+        self.assertFalse(record.execution_id)
+        self.assertNotIn("已作废", delivered)
+        self.assertNotIn("[rule_usage] rule=G8.new_write_replaces_ticket outcome=rewrite",
+                         [entry.args[0] for entry in logger.info.call_args_list])
+        tool.assert_not_awaited()
+        self.assertIn(f"测试用户 的{kind}", delivered)
+        self.assertIn(card.split("\n草稿地址")[0], delivered)  # delivery rewrites the link host
+        self.assertIn("本次未写入", delivered)
+
+    async def test_turn_that_cannot_write_never_voids_the_card(self):
+        """W6: an image turn cannot write, so voiding there would lose the card and write nothing."""
+        _kind, make_state, card = CARDS[1]
+        history = self.seed(make_state(), card)
+        record = self.store.get_record(self.author)
+        client = harness._FakeClient([
+            harness._FakeAIResponse("tool_calls", "", [call("keytao_create_phrase", {"word": "盖亚", "code": "ghys"})]),
+            harness._FakeAIResponse("stop", "已处理。"),
+        ])
+        tool = AsyncMock(return_value={"success": False, "message": "offline"})
+        with (
+            patch.object(self.chat, "AsyncOpenAI", return_value=client),
+            patch.object(self.commands.tool_executor, "_invoke_effective_tool", tool),
+            patch.object(gate, "_logger") as logger,
+        ):
+            await self.chat.get_ai_response_core(
+                "加词 盖亚 ghys", "qq", self.author.actor_id, history, "", self.memory,
+                visual_context="图片文字：加词 盖亚 ghys", visual_image_count=1,
+                preserve_pending=True, preserved_record=record, released_for_new_command=True,
+            )
+        self.assertIs(self.store.get_record(self.author), record)
+        self.assertFalse(record.execution_id)
+        self.assertNotIn("[rule_usage] rule=G8.new_write_replaces_ticket outcome=rewrite",
+                         [entry.args[0] for entry in logger.info.call_args_list])
         tool.assert_not_awaited()
 
     async def test_executing_record_says_it_is_running_not_how_to_confirm(self):

@@ -1766,9 +1766,10 @@ async def get_ai_response_core(
 
         # G8 entry, before the orchestrator picks the sandbox or the real store: a new
         # write command voids the author's unanswered card, then writes go on. A tool-free
-        # conversation turn is chat and never voids one.
+        # conversation turn is chat and never voids one, nor does a turn that cannot write:
+        # once voided, mutations_allowed below is exactly W6 plus the grammar check in here.
         if preserve_pending and released_for_new_command and not (
-            conversation_only or _current_conversational_turn.get() is not None
+            conversation_only or visual_context or _current_conversational_turn.get() is not None
         ) and _void_ticket_for_new_write(
             message, conversation_state_store.get_record(
                 memory_context.conversation_address if memory_context is not None
@@ -2513,7 +2514,9 @@ def _void_ticket_for_new_write(
     if (
         record is None or record.execution_id
         or not isinstance(record.state, (PendingAddWord, PendingToolConfirm))
-        or _is_recent_write_pointer(record)
+        # Submit tickets, the silent pointer included, keep their own path as in
+        # chat_commands._void_card_for_new_command: a live submit card stays and blocks the write.
+        or getattr(record.state, "function_name", "") == "keytao_submit_batch"
         or not message_authorizes_mutation(message)
         # Answer forms of this card stay answers, never a replacing command.
         or understand_message(message, record.state).refers_to_pending is True
