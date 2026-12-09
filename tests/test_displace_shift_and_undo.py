@@ -1674,10 +1674,15 @@ class B25SessionTests(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(self.http.writes, [])
 
     async def test_g3_non_displacement_turns_keep_language_route_without_http(self):
-        for message in ("加入 替代品", "能用拼音替代编码吗"):
+        # The semantic parser times out in this fixture: a write-shaped turn now
+        # fails closed with the busy reply instead of a free-form explanation.
+        for message, expected in (
+            ("加入 替代品", "语义服务暂时繁忙，这条指令我没能理解，本次未写入，请稍后再发一次。"),
+            ("能用拼音替代编码吗", "这是离线解释。"),
+        ):
             with self.subTest(message=message):
                 await self.turn(message, await self.greeting())
-                self.assertEqual(self.replay.last_response, "这是离线解释。")
+                self.assertEqual(self.replay.last_response, expected)
                 self.assertEqual(self.http.requests, [])
                 self.assertIsNone(self.replay.store.get_record(self.replay.author))
 

@@ -47,6 +47,7 @@ from ..utils.pending_confirmation import (
     recall_batch_copy,
     shift_plan_warnings,
     front_insert_recommendation_copy,
+    occupant_shift_hint,
     render_executable_suggestion,
     render_remediation_reply,
     single_word_candidate_footer,
@@ -1611,6 +1612,10 @@ def _format_reviewed_add_prompt(review: Dict) -> Optional[str]:
             candidate_index - 1, candidate_indexes.get(recommended_code, 0),
             tuple(candidate_indexes[code] for code, occupied in snapshot_candidates if not occupied),
         ))
+        if reorder_recommendation is None and len(pronunciations) == 1 and (
+            hint := occupant_shift_hint(word, snapshot_candidates, snapshot_occupied_words)
+        ):
+            lines.append(hint)
     occupied_choice = next(
         (
             (
