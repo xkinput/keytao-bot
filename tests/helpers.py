@@ -1324,6 +1324,12 @@ class b18_rest_real_tools_DraftHTTP:
             return OfflineResponse({"success": True, "count": len(values), "results": [
                 {field: value, "phrases": [row for row in self.entries if row[field] == value]} for value in values
             ]})
+        if path == "/api/phrases/by-code":
+            # Public prefix route: startsWith, so the code itself counts toward the total.
+            rows = sorted((row for row in self.entries if row["code"].startswith(params["code"])),
+                          key=lambda row: row.get("weight", 0))
+            return OfflineResponse({"phrases": rows[:6], "pagination": {
+                "page": 1, "pageSize": 6, "total": len(rows), "totalPages": -(-len(rows) // 6)}})
         if path == "/api/phrases/encode":
             word = params["word"]
             codes = ["ykjl", "ykjlo", "ykjloa"] if word == "义举" else b18_rest_real_tools_FACTS[word][1]
@@ -1402,6 +1408,7 @@ def B18RealToolTests_setUp(self):
     stack.enter_context(patch.object(TOOLS.http_client, "_keytao_client", self.http))
     stack.enter_context(patch.object(socket.socket, "connect", side_effect=AssertionError("Offline only")))
     stack.enter_context(patch.object(socket.socket, "connect_ex", side_effect=AssertionError("Offline only")))
+    stack.enter_context(patch.object(review, "_search_web", AsyncMock(return_value=review._LookupResults([]))))
 
 def B18RealToolTests_tearDown(self):
     self.assertEqual(self.http.errors, [], "Incomplete offline HTTP contract")

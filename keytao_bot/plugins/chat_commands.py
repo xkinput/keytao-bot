@@ -92,6 +92,7 @@ from ..utils.explicit_code import (
     validate_explicit_code,
 )
 from ..utils import keytao_review, review_flags, user_resolver
+from ..utils.delete_origin import bot_resolved_deletes
 from ..utils.observability import set_turn_flow
 from ..utils.reply_copy import (
     CANDIDATE_CODE_LINE_RE,
@@ -13487,6 +13488,7 @@ _semantic_direct_words: ContextVar[Optional[Tuple[str, ...]]] = ContextVar(
 _semantic_direct_replace_entry: ContextVar[Optional[Tuple[str, str]]] = ContextVar(
     "semantic_direct_replace_entry", default=None,
 )
+_semantic_unnamed_occupant: ContextVar[Optional[Tuple[str, str]]] = ContextVar("semantic_unnamed_occupant", default=None)
 
 
 def _semantic_warnings_are_named(data: Dict, args: Dict) -> bool:
@@ -13818,6 +13820,8 @@ async def resolve_model_replace(request, platform, user_id, *, message="", origi
     resolved = replace(request, op="move", operands=(target["word"], new), codes=(code,), relation="replace")
     if not render_understood_command(resolved):
         return None, (), "替换方案无法通过现有指令校验；本次未写入。"
+    # Only an occupant found by code and absent from the user's text is the bot's own pick.
+    _semantic_unnamed_occupant.set((target["word"], code) if old is None and target["word"] not in re.sub(r"\s+", "", message) else None)
     return resolved, (), ""
 
 
@@ -14193,6 +14197,9 @@ async def execute_model_command_direct(request, named_words, platform, user_id, 
         and tuple(named_words) == (request.operands[1],) else None
     )
     replacement_token = _semantic_direct_replace_entry.set(replacement)
+    unnamed = _semantic_unnamed_occupant.get()
+    _semantic_unnamed_occupant.set(None)
+    resolved_token = bot_resolved_deletes.set(frozenset({replacement}) if replacement and replacement == unnamed else frozenset())
     try:
         if request.op == "swap":
             if len(request.operands) != 2 or len(set(request.operands)) != 2 or request.codes or request.submit_after:
@@ -14208,6 +14215,7 @@ async def execute_model_command_direct(request, named_words, platform, user_id, 
             conversation_state_store.complete_execution(reviewed)
         return _announce_replaced_submit(record, conv_key, response)
     finally:
+        bot_resolved_deletes.reset(resolved_token)
         _semantic_direct_replace_entry.reset(replacement_token)
         _semantic_direct_words.reset(token)
 
