@@ -151,6 +151,9 @@ class SemanticParse:
     raw: Optional[dict] = None
     failure: Optional[str] = None
     error: str = ""
+    # Schema v2 plan (shadow only); ``plan_error`` says why a requested v2 plan is absent.
+    plan: Optional[object] = None
+    plan_error: str = ""
 
     def __post_init__(self) -> None:
         if (self.raw is None) == (self.failure is None) or (
@@ -159,9 +162,20 @@ class SemanticParse:
             raise ValueError(f"invalid semantic parse outcome: failure={self.failure!r}")
 
     @classmethod
-    def from_raw(cls, raw) -> "SemanticParse":
-        """Wrap a recorded or fake model object; anything but a dict is unusable output."""
-        return cls(raw=raw) if isinstance(raw, dict) else cls(failure="invalid_output", error="invalid_raw")
+    def from_raw(cls, raw, *, v2: bool = False) -> "SemanticParse":
+        """Wrap a recorded or fake model object; anything but a dict is unusable output.
+
+        With ``v2`` the object is the full v2 interpretation: routing keeps only the
+        v1 fields and the plan is carried beside them.
+        """
+        if not isinstance(raw, dict):
+            return cls(failure="invalid_output", error="invalid_raw")
+        if not v2:
+            return cls(raw=raw)
+        from .intent_v2 import split_v2_object
+
+        v1, plan, plan_error = split_v2_object(raw)
+        return cls(raw=v1, plan=plan, plan_error=plan_error)
 
     @property
     def unavailable(self) -> bool:
@@ -195,37 +209,82 @@ def classify_failure(error: BaseException) -> str:
     return "error"
 
 
+V2_TOOL_NAME = "report_interpretation"
+
+
+def _v2_request_options() -> dict:
+    """Function-calling options that constrain the one call to the v2 schema."""
+    from .intent_v2 import interpretation_schema
+
+    return {
+        "max_tokens": 900,
+        "tools": [{"type": "function", "function": {
+            "name": V2_TOOL_NAME,
+            "description": "Report the interpretation of the message as one object.",
+            "parameters": interpretation_schema(OP_ENUM, FRAME_ENUM),
+        }}],
+        "tool_choice": "auto",
+    }
+
+
+def _v2_object_from_message(message) -> Optional[dict]:
+    """Read the tool-call arguments, falling back to a JSON object in the content."""
+    for call in getattr(message, "tool_calls", None) or ():
+        function = getattr(call, "function", None)
+        if getattr(function, "name", None) == V2_TOOL_NAME:
+            try:
+                value = json.loads(getattr(function, "arguments", None) or "")
+            except (TypeError, ValueError):
+                return None
+            return value if isinstance(value, dict) else None
+    return _load_json_object_from_model_text(getattr(message, "content", None) or "") or None
+
+
 async def parse_operation(
     message: str, pending_context: str, *, client, model: str,
-    timeout: float = 15.0,
+    timeout: float = 15.0, v2: bool = False,
 ) -> SemanticParse:
-    """Make one bounded JSON request; cancellation propagates, other failures are typed."""
+    """Make one bounded JSON request; cancellation propagates, other failures are typed.
+
+    ``v2`` (shadow mode) asks the same single call for the schema v2 superset; the
+    v1 fields routing reads are projected out of it, so no second call is made.
+    """
     try:
         if callable(getattr(client, "with_options", None)):
             client = client.with_options(timeout=timeout, max_retries=1)
-        body = with_deepseek_chat_policy({
+        system_prompt = SYSTEM_PROMPT
+        request = {
             "model": model,
             "messages": [
-                {"role": "system", "content": SYSTEM_PROMPT},
+                {"role": "system", "content": system_prompt},
                 {"role": "user", "content": f"message: {message}\npending_context: {pending_context or 'none'}"},
             ],
             "temperature": 0,
             "max_tokens": 400,
             "response_format": {"type": "json_object"},
-        }, thinking=False, json_output=True)
+        }
+        if v2:
+            from .intent_v2 import PROMPT_ADDENDUM
+
+            system_prompt = SYSTEM_PROMPT + PROMPT_ADDENDUM
+            request["messages"][0]["content"] = system_prompt
+            del request["response_format"]
+            request.update(_v2_request_options())
+        body = with_deepseek_chat_policy(request, thinking=False, json_output=not v2)
         response = await asyncio.wait_for(observe_model_call(
             client.chat.completions.create(**body),
-            system_prompt_chars=len(SYSTEM_PROMPT),
+            system_prompt_chars=len(system_prompt),
         ), timeout=timeout)
         log_chat_usage(logger, response, operation="semantic_parse", model=model)
         if not response.choices:
             return SemanticParse(failure="invalid_output", error="empty_choices")
-        raw = _load_json_object_from_model_text(response.choices[0].message.content or "")
+        reply = response.choices[0].message
+        raw = _v2_object_from_message(reply) if v2 else _load_json_object_from_model_text(reply.content or "")
         if not raw:
             return SemanticParse(failure="invalid_output", error="invalid_json")
         # Transport metadata supplies provenance, never the model's own claim.
         raw["_model"] = model
-        return SemanticParse(raw=raw)
+        return SemanticParse.from_raw(raw, v2=v2)
     except asyncio.CancelledError:
         raise
     except Exception as error:

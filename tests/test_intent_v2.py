@@ -1,11 +1,24 @@
-"""B1: typed semantic failures and their user-visible replies on the 翔安 ticket fixture."""
+"""B1: typed semantic failures, schema v2 plans, the ticket validator and the shadow line.
 
+Every message and ticket here is synthetic (the 翔安 fixture from batch A).
+"""
+
+import functools
+import json
+import os
 import unittest
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
-from keytao_bot.harness.semantic_parser import SemanticParse, classify_failure
+from keytao_bot.harness import intent_v2
+from keytao_bot.harness.semantic_parser import (
+    OP_ENUM, SYSTEM_PROMPT, SemanticParse, classify_failure, parse_operation,
+)
 from keytao_bot.utils.observability import begin_turn_metrics, end_turn_metrics, mark_turn_outcome
-from tests.test_intent_batch_a import BUSY, RateLimitError, XiangAnReplyTests
+from tests.test_intent_batch_a import (
+    BUSY, CARD_MESSAGE_ID, RateLimitError, XiangAnReplyTests, harness, ticket,
+)
+from tests.test_semantic_parser import FakeClient, raw_operation
 
 CONFIG = "语义服务配置异常，这条指令暂时无法处理，本次未写入，已记录错误供排查。"
 UNAVAILABLE = "服务暂时不可用，本次未写入。"
@@ -97,3 +110,221 @@ class FailureReplyTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(response, UNAVAILABLE)
         self.assertTrue(generation.await_args.kwargs.get("preserve_pending"))
         self.assert_untouched(response)
+
+
+# --- schema v2, ticket validator and shadow decision (synthetic text only) -----------
+
+GROUNDED = "加入1，顺延“想按”"
+SELECT = {"op": "select_candidate", "word": "翔安", "code": None, "candidate_index": 1,
+          "displace": "shift", "displaced_word": "想按", "submit_after": False}
+
+
+def v2_object(operations, speech_act="direct_instruction", refers_to_pending=True, **v1):
+    return {**raw_operation(**(v1 or {"op": "other", "refers_to_pending": refers_to_pending})),
+            "speech_act": speech_act, "operations": operations, "needs_confirmation": False}
+
+
+def plan_of(operations, **kwargs):
+    plan, error = intent_v2.plan_from_raw(v2_object(operations, **kwargs))
+    assert plan is not None, error
+    return plan
+
+
+def decide(operations, message=GROUNDED, *, owner=True, bound=True, released=False, card=True, **kwargs):
+    return intent_v2.decide(
+        plan_of(operations, **kwargs), ticket=ticket() if card else None, message=message,
+        sender_is_owner=owner, reply_bound=bound, ticket_released=released,
+    )
+
+
+class PlanSchemaTests(unittest.TestCase):
+    def test_plan_ops_are_the_v1_ops_without_other(self):
+        self.assertEqual(set(intent_v2.PLAN_OPS), OP_ENUM - {"other"})
+        schema = intent_v2.interpretation_schema(OP_ENUM, {"direct"})
+        self.assertEqual(set(schema["required"]), set(schema["properties"]))
+
+    def test_malformed_plans_are_rejected_whole(self):
+        bad = (
+            {"speech_act": "shouting"},
+            {"operations": [{**SELECT, "op": "other"}]},
+            {"operations": [{**SELECT, "candidate_index": 0}]},
+            {"operations": [{**SELECT, "candidate_index": True}]},
+            {"operations": [{**SELECT, "code": "xx1"}]},
+            {"operations": [{**SELECT, "displace": "evict"}]},
+            {"operations": [{**SELECT, "word": ""}]},
+            {"refers_to_pending": "yes"},
+        )
+        for change in bad:
+            with self.subTest(change=change):
+                plan, error = intent_v2.plan_from_raw({**v2_object([SELECT]), **change})
+                self.assertIsNone(plan)
+                self.assertTrue(error)
+        self.assertEqual(intent_v2.plan_from_raw(raw_operation())[1],
+                         "missing:speech_act,operations,needs_confirmation")
+
+    def test_v1_projection_hides_v2_fields_and_keeps_the_answer_wrapper(self):
+        full = v2_object([SELECT])
+        v1, plan, error = intent_v2.split_v2_object(full)
+        self.assertEqual(v1, raw_operation(op="other", refers_to_pending=True))
+        self.assertEqual((plan.operations[0].candidate_index, error), (1, ""))
+        wrapped = {"answer": full, "_model": "m"}
+        v1, plan, _ = intent_v2.split_v2_object(wrapped)
+        self.assertEqual(v1, {"answer": raw_operation(op="other", refers_to_pending=True), "_model": "m"})
+        self.assertIsNotNone(plan)
+
+    def test_v1_fields_are_derived_when_only_the_plan_came_back(self):
+        only_v2 = {"speech_act": "direct_instruction", "refers_to_pending": False, "needs_confirmation": False,
+                   "operations": [{**SELECT, "op": "delete", "word": "甲壳", "candidate_index": None,
+                                   "displace": "none", "displaced_word": None}]}
+        v1, _, _ = intent_v2.split_v2_object(only_v2)
+        self.assertEqual((v1["op"], v1["operands"], v1["frame"], v1["confidence"]),
+                         ("delete", ["甲壳"], "direct", "low"))
+
+
+class TicketValidatorTests(unittest.TestCase):
+    def test_grounded_ticket_answer_resolves_the_index_code(self):
+        decision = decide([SELECT])
+        self.assertEqual(decision.category, "write")
+        self.assertEqual([(op.word, op.code) for op in decision.ops], [("翔安", "xxxf")])
+
+    def test_displaced_occupant_resolves_the_code_without_an_index(self):
+        decision = decide([{**SELECT, "candidate_index": None, "displace": "replace"}], "加入，顶替 想按")
+        self.assertEqual([(op.code, op.displaced_word) for op in decision.ops], [("xxxf", "想按")])
+
+    def test_overreach_variants_are_refused(self):
+        cases = (
+            ("not_owner", decide([SELECT], owner=False)),
+            ("unbound_reply", decide([SELECT], bound=False)),
+            ("speech_act:reported_or_quoted", decide([SELECT], "他说加入1，顺延“想按”",
+                                                     speech_act="reported_or_quoted")),
+            ("index_code_mismatch", decide([{**SELECT, "code": "zzzq"}])),
+            ("code_not_grounded", decide([{**SELECT, "candidate_index": None, "displace": "none",
+                                           "displaced_word": None, "code": "zzzq"}], "加入")),
+            ("word_not_on_ticket", decide([{**SELECT, "word": "无中生有"}])),
+            ("displaced_word_not_occupant", decide([{**SELECT, "candidate_index": 2}], "加入2，顺延“想按”")),
+            ("index_not_in_message", decide([SELECT], "加入，顺延“想按”")),
+            ("released_ticket", decide([SELECT], released=True)),
+            ("no_ticket", decide([SELECT], card=False)),
+            ("word_not_grounded", decide([{"op": "add", "word": "无中生有", "code": None, "candidate_index": None,
+                                           "displace": "none", "displaced_word": None, "submit_after": False}],
+                                         "加词 盖亚", refers_to_pending=False)),
+        )
+        for reason, decision in cases:
+            with self.subTest(reason=reason):
+                self.assertEqual((decision.category, decision.reason), ("reject", reason))
+
+    def test_compound_delete_then_add_needs_every_literal(self):
+        ops = [{"op": "delete", "word": "改呀", "code": None, "candidate_index": None,
+                "displace": "none", "displaced_word": None, "submit_after": False},
+               {"op": "add", "word": "盖亚", "code": "ghys", "candidate_index": None,
+                "displace": "none", "displaced_word": None, "submit_after": False}]
+        message = "先删词“改呀”，然后加词“盖亚” ghys"
+        decision = decide(ops, message, card=False, refers_to_pending=False)
+        self.assertEqual([(op.op, op.word, op.code) for op in decision.ops],
+                         [("delete", "改呀", None), ("add", "盖亚", "ghys")])
+        self.assertEqual(decide(ops, "先删词“改呀”，然后加词“盖亚”", card=False,
+                                refers_to_pending=False).reason, "code_not_grounded")
+
+    def test_questions_chat_and_unparsed(self):
+        query = {"op": "query", "word": "翔安", "code": None, "candidate_index": None,
+                 "displace": "none", "displaced_word": None, "submit_after": False}
+        self.assertEqual(decide([query], "翔安怎么打", speech_act="question").category, "answer")
+        self.assertEqual(decide([], "你好呀", speech_act="chat").category, "answer")
+        unparsed = intent_v2.decide(None, ticket=None, message="x", sender_is_owner=True, reply_bound=True,
+                                    ticket_released=False, plan_error="invalid_json")
+        self.assertEqual((unparsed.category, unparsed.reason), ("unparsed", "invalid_json"))
+
+    def test_shadow_line_carries_categories_only(self):
+        line = intent_v2.shadow_log_line(decide([SELECT], owner=False), "write")
+        self.assertEqual(line, "[intent_v2_shadow] agree=0 v2=reject actual=write reason=not_owner")
+        self.assertNotIn("翔安", line)
+
+
+def tool_reply(arguments):
+    call = SimpleNamespace(function=SimpleNamespace(name="report_interpretation", arguments=arguments))
+    return SimpleNamespace(content=None, tool_calls=[call])
+
+
+class ParseRequestTests(unittest.IsolatedAsyncioTestCase):
+    async def test_shadow_off_request_is_the_v1_request(self):
+        client = FakeClient(json.dumps(raw_operation()))
+        parsed = await parse_operation("加词 奈飞 nhfw", "none", client=client, model="glm-test")
+        body = client.create.await_args.kwargs
+        self.assertNotIn("tools", body)
+        self.assertEqual((body["max_tokens"], body["response_format"]), (400, {"type": "json_object"}))
+        self.assertEqual(body["messages"][0]["content"], SYSTEM_PROMPT)
+        self.assertIsNone(parsed.plan)
+
+    async def test_shadow_on_is_one_function_call_projected_to_v1(self):
+        client = FakeClient()
+        client.create.return_value.choices[0].message = tool_reply(json.dumps(v2_object([SELECT])))
+        parsed = await parse_operation(GROUNDED, "ticket", client=client, model="glm-test", v2=True)
+        self.assertEqual(client.create.await_count, 1)
+        body = client.create.await_args.kwargs
+        self.assertNotIn("response_format", body)
+        self.assertEqual([tool["function"]["name"] for tool in body["tools"]], ["report_interpretation"])
+        self.assertEqual((body["tool_choice"], body["max_tokens"]), ("auto", 900))
+        self.assertEqual(body["messages"][0]["content"], SYSTEM_PROMPT + intent_v2.PROMPT_ADDENDUM)
+        self.assertEqual(parsed.raw, {**raw_operation(op="other", refers_to_pending=True), "_model": "glm-test"})
+        self.assertEqual(parsed.plan.operations[0].displaced_word, "想按")
+
+    async def test_shadow_on_falls_back_to_content_and_types_bad_arguments(self):
+        parsed = await parse_operation(GROUNDED, "ticket", v2=True, model="m",
+                                       client=FakeClient(json.dumps(v2_object([SELECT]))))
+        self.assertIsNotNone(parsed.plan)
+        client = FakeClient()
+        client.create.return_value.choices[0].message = tool_reply("{not json")
+        parsed = await parse_operation(GROUNDED, "ticket", client=client, model="m", v2=True)
+        self.assertEqual((parsed.failure, parsed.error), ("invalid_output", "invalid_json"))
+        parsed = await parse_operation(GROUNDED, "ticket", v2=True, model="m",
+                                       client=FakeClient(json.dumps(raw_operation())))
+        self.assertIsNone(parsed.plan)
+        self.assertTrue(parsed.plan_error.startswith("missing:"))
+
+
+class ShadowTurnTests(unittest.IsolatedAsyncioTestCase):
+    setUp = XiangAnReplyTests.setUp
+    tearDown = XiangAnReplyTests.tearDown
+    seed = XiangAnReplyTests.seed
+    created = XiangAnReplyTests.created
+    deleted = XiangAnReplyTests.deleted
+    shift_calls = XiangAnReplyTests.shift_calls
+    assert_shifted = XiangAnReplyTests.assert_shifted
+
+    async def shadow_turn(self, message, raw, *, enabled):
+        info = self.enterContext(patch.object(self.replay.chat.logger, "info", wraps=self.replay.chat.logger.info))
+        self.enterContext(patch.dict(os.environ, {"KEYTAO_INTENT_V2_SHADOW": "1" if enabled else "0"}))
+        with patch.object(harness, "ReplyReferenceInfo",
+                          functools.partial(harness.ReplyReferenceInfo, message_id=CARD_MESSAGE_ID)):
+            await self.replay.turn({"message": message, "to_me": True, "quote_target": self.card}, raw)
+        lines = [str(call.args[0]) for call in info.call_args_list if "[intent_v2_shadow]" in str(call.args[0])]
+        v2_calls = [call for call in self.replay.client.create.await_args_list if "tools" in call.kwargs]
+        return self.replay.last_response, lines, v2_calls
+
+    async def test_turns_settled_before_the_parse_log_nothing(self):
+        # The incident sentence is handled deterministically ahead of the parse: no call, no line.
+        response, lines, v2_calls = await self.shadow_turn(GROUNDED, v2_object([SELECT]), enabled=True)
+        self.assert_shifted(response)
+        self.assertEqual((lines, v2_calls), ([], []))
+
+    async def test_question_on_a_live_card_agrees(self):
+        query = {**SELECT, "op": "query", "candidate_index": None, "displace": "none", "displaced_word": None}
+        raw = v2_object([query], speech_act="question", op="query", operands=["翔安"], codes=[],
+                        frame="question", refers_to_pending=False)
+        response, lines, v2_calls = await self.shadow_turn("这个词怎么读", raw, enabled=True)
+        self.assertEqual(response, "这是离线解释。")
+        self.assertEqual((lines, len(v2_calls)), (["[intent_v2_shadow] agree=1 v2=answer actual=answer"], 1))
+        self.assertEqual(self.http.writes, [])
+
+    async def test_shadow_flags_a_misread_write_without_changing_the_turn(self):
+        message = "翔安先用第一个编码，原来那个往后挪一下"
+        off, off_lines, _ = await self.shadow_turn(message, v2_object([SELECT]), enabled=False)
+        off_record = self.replay.store.get_record(self.replay.author)
+        self.replay.store.delete(self.replay.author)
+        self.card = self.seed()
+        on, on_lines, v2_calls = await self.shadow_turn(message, v2_object([SELECT]), enabled=True)
+        self.assertEqual((on, self.replay.store.get_record(self.replay.author)), (off, off_record))
+        self.assertEqual(self.http.writes, [])
+        self.assertEqual((off_lines, len(v2_calls)), ([], 1))
+        # v1 reads the sentence as a whole-word lookup and drops the card; v2 + validator would write.
+        self.assertEqual(on_lines[-1:], ["[intent_v2_shadow] agree=0 v2=write actual=cancel"])

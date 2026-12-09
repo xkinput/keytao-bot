@@ -4021,6 +4021,8 @@ class TurnContext:
     # answer read-only, never touch the card, and admit an unavailable service plainly.
     semantic_failure_chat_only: bool = False
     semantic_failure: str = ""
+    # B1 shadow (KEYTAO_INTENT_V2_SHADOW=1): what the v2 plan saw at parse time.
+    intent_v2_shadow: Optional[Dict[str, Any]] = None
     semantic_nonwrite_route: str = ""
     semantic_query_reply: str = ""
     semantic_query_candidates_prepared: bool = False
@@ -5030,23 +5032,26 @@ async def _stage_resolve_current_pending_scope(ctx: TurnContext) -> bool:
     return False
 
 
+def _pending_reply_bound(ctx: TurnContext, record: PendingStateRecord) -> bool:
+    """Whether this message answers the owner's latest ticket prompt (quoted reply or next turn)."""
+    if ctx.reply_reference.is_reply:
+        return ctx.verified_current_pending_reply
+    latest = _get_latest_assistant_message(
+        ctx.history if ctx.history is not None else get_history(ctx.conv_key)
+    )
+    return bool(
+        record.origin_prompt_digest and not record.execution_id
+        and record.owner_key == normalize_conversation_key(ctx.conv_key, ctx.space_key)
+        and record.owner_key.platform == ctx.platform
+        and record.owner_key.actor_id == str(ctx.user_id)
+        and latest and _prompt_capability_digest(latest) == record.origin_prompt_digest
+    )
+
+
 def _owner_bound_literal_text(ctx: TurnContext, record: PendingStateRecord) -> str:
     """In the ticket owner's bound reply, quotes only delimit literals; report markers still frame."""
     text = ctx.normalized_message_text
-    if ctx.reply_reference.is_reply:
-        bound = ctx.verified_current_pending_reply
-    else:
-        latest = _get_latest_assistant_message(
-            ctx.history if ctx.history is not None else get_history(ctx.conv_key)
-        )
-        bound = bool(
-            record.origin_prompt_digest and not record.execution_id
-            and record.owner_key == normalize_conversation_key(ctx.conv_key, ctx.space_key)
-            and record.owner_key.platform == ctx.platform
-            and record.owner_key.actor_id == str(ctx.user_id)
-            and latest and _prompt_capability_digest(latest) == record.origin_prompt_digest
-        )
-    return unquote_literal_spans(text) if bound else text
+    return unquote_literal_spans(text) if _pending_reply_bound(ctx, record) else text
 
 
 SEMANTIC_BUSY_REPLY = "语义服务暂时繁忙，这条指令我没能理解，本次未写入，请稍后再发一次。"
@@ -5860,6 +5865,7 @@ async def _stage_understand_operation(ctx: TurnContext) -> bool:
                 pending_snapshot = None
             message = ctx.normalized_message_text
             pending_context = _pending_context_for_command_intent(pending_snapshot)
+            shadow_v2 = os.getenv("KEYTAO_INTENT_V2_SHADOW") == "1"
             async with AsyncOpenAI(
                 api_key=OPENAI_API_KEY, base_url=OPENAI_BASE_URL,
                 timeout=8.0, max_retries=1,
@@ -5867,7 +5873,10 @@ async def _stage_understand_operation(ctx: TurnContext) -> bool:
                 parsed = await parse_operation(
                     message, pending_context, client=client,
                     model=WORD_QUERY_INTENT_MODEL, timeout=8.0,
+                    **({"v2": True} if shadow_v2 else {}),
                 )
+            if shadow_v2:
+                _capture_intent_v2_shadow(ctx, parsed, pending_snapshot, current_record, message)
             raw = parsed.raw
             validated, violations = validate_operation(raw, message, pending_snapshot, shift_known_words=(
                 _chat_commands._standalone_shift_bound_words(
@@ -8564,6 +8573,74 @@ RESPONSE_STAGES: Tuple[ChatStage, ...] = (
 )
 
 
+_WRITE_DONE_RE = re.compile(r"✅\s*(?:已|批次|草稿|操作已完成)")
+
+
+def _capture_intent_v2_shadow(ctx, parsed, pending_snapshot, record, message: str) -> None:
+    """Keep what the v2 decision needs; never alters the turn."""
+    import copy
+
+    try:
+        owner = bool(
+            record is not None and record.owner_key.platform == ctx.platform
+            and record.owner_key.actor_id == str(ctx.user_id)
+        )
+        bound = False
+        if record is not None and pending_snapshot is not None:
+            # Earlier stages may return before verifying the quote; verify on a copy so
+            # the probe cannot write back into this turn's context.
+            probe = copy.copy(ctx)
+            bound = _pending_reply_bound(probe, record) or (
+                ctx.reply_reference.is_reply and _verified_pending_reply(probe, record)
+            )
+        ctx.intent_v2_shadow = {
+            "parsed": parsed, "ticket": pending_snapshot, "message": message,
+            "owner": owner, "bound": bool(bound),
+        }
+    except Exception as error:
+        logger.warning(f"[intent_v2_shadow] capture_failed={type(error).__name__}")
+
+
+def _actual_turn_category(ctx: TurnContext, ticket) -> str:
+    """Coarse category of what the live pipeline did this turn (shadow comparison only)."""
+    from ..utils.observability import current_turn_metrics
+
+    reply = ctx.response or ""
+    outcome = getattr(current_turn_metrics(), "outcome", "")
+    record = conversation_state_store.get_record(ctx.conv_key) if ctx.conv_key is not None else None
+    after = record.state if record is not None else None
+    if ctx.semantic_failure_visible or reply in {SEMANTIC_UNAVAILABLE_REPLY, SEMANTIC_CONFIG_REPLY}:
+        return "unavailable"
+    if outcome == "policy-blocked" or "未写入" in reply:
+        return "reject"
+    if _WRITE_DONE_RE.search(reply) or (isinstance(after, PendingToolConfirm) and after != ticket):
+        return "write"
+    if ticket is not None and after is None:
+        return "cancel"
+    return "answer"
+
+
+def _log_intent_v2_shadow(ctx: TurnContext) -> None:
+    """One line per parsed turn: categories and reason tokens, no text or ids."""
+    try:
+        from ..harness.intent_v2 import ShadowDecision, decide, shadow_log_line
+
+        shadow = ctx.intent_v2_shadow
+        parsed = shadow["parsed"]
+        if parsed.unavailable:
+            decision = ShadowDecision("unavailable", parsed.failure or "")
+        else:
+            decision = decide(
+                parsed.plan, ticket=shadow["ticket"], message=shadow["message"],
+                sender_is_owner=shadow["owner"], reply_bound=shadow["bound"],
+                ticket_released=ctx.semantic_pending_released,
+                plan_error=parsed.plan_error or parsed.error,
+            )
+        logger.info(shadow_log_line(decision, _actual_turn_category(ctx, shadow["ticket"])))
+    except Exception as error:
+        logger.warning(f"[intent_v2_shadow] failed={type(error).__name__}")
+
+
 STAGES: Tuple[ChatStage, ...] = (
     _stage_load_platform_reply_adapter,
     _stage_collect_message_inputs,
@@ -8624,6 +8701,14 @@ async def _handle_ai_chat_serialized(
         platform=platform,
         user_id=user_id,
     )
+    try:
+        await _run_chat_stages(ctx)
+    finally:
+        if ctx.intent_v2_shadow is not None:
+            _log_intent_v2_shadow(ctx)
+
+
+async def _run_chat_stages(ctx: TurnContext) -> None:
     for stage in STAGES:
         try:
             if await stage(ctx):
