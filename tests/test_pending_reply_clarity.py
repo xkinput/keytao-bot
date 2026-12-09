@@ -379,6 +379,45 @@ class PendingReplyClarityTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual([(name, args.get("word")) for name, args in replay.writes], writes)
                 print(f"\n[qq] fast path {message}:\n{delivered}")
 
+    async def test_card_after_a_void_notice_still_answers_plain_and_quoted(self):
+        _kind, make_state, card = CARDS[1]
+        for quoted in (False, True):
+            with self.subTest(quoted=quoted):
+                replay = Replay({
+                    "sender": "owner", "dictionary": [{"word": "荷马", "code": "hems", "type": "Phrase"}],
+                    "live_ticket": {"type": "tool", "function_name": "keytao_shift_phrase_code", "args": make_state().args, "prompt": card},
+                }, harness, FakeClient)
+
+                def remember(key, memory, message, response, replay=replay):
+                    # As remember_conversation does: history keeps the delivered reply.
+                    replay.history.extend([{"role": "user", "content": message}, {
+                        "role": "assistant", "content": self.chat._prepare_user_facing_reply(str(response), memory),
+                    }])
+
+                with ExitStack() as stack:
+                    for context in replay.patches():
+                        stack.enter_context(context)
+                    stack.enter_context(patch.object(socket.socket, "connect", side_effect=AssertionError("Offline only")))
+                    stack.enter_context(patch.object(self.chat, "remember_conversation", side_effect=remember))
+                    await replay.seed()
+                    claims = self.chat.current_draft_delivery_claims.set([])
+                    try:
+                        await replay.turn({"message": "把荷马顺延到hems", "to_me": True}, raw_operation(
+                            op="move", operands=["荷马"], codes=["hems"], confidence="medium"))
+                        delivered = self.chat._prepare_user_facing_reply(replay.last_response, replay.memory)
+                    finally:
+                        self.chat.current_draft_delivery_claims.reset(claims)
+                    replacement = replay.store.get_record(replay.author)
+                    self.assertEqual(delivered.splitlines()[0], "之前那张顺延调码确认（将执行：「基督徒」jdtv → jdt…）已作废。")
+                    self.assertEqual(replacement.state.function_name, "keytao_understood_command")
+                    self.assertEqual(replacement.origin_prompt_digest, self.chat._chat_routing._prompt_capability_digest(delivered))
+                    replay.prompt = delivered  # what the author sees, and quotes
+                    replay.calls.clear()
+                    await replay.turn({"message": "确认", "to_me": True, **({"quote_target": "ticket"} if quoted else {})},
+                                      raw_operation(op="confirm", operands=[], codes=[], refers_to_pending=True))
+                self.assertIsNot(replay.store.get_record(replay.author), replacement)
+                self.assertIn("keytao_list_draft_items", [name for name, _args in replay.calls])
+
     async def test_chat_never_voids_the_card_even_when_it_reads_like_a_write(self):
         message = "喵喵 删了吧哈哈"  # keyword-only (not @), reads like a write, the model reads chat
         self.assertTrue(self.chat.message_authorizes_mutation(message))

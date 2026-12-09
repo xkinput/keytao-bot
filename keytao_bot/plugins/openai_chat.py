@@ -3355,17 +3355,16 @@ def _prepare_user_facing_reply(
     prepared = community_vote.prepare_delivery(prepared, memory_context)
     if platform == "qq":
         prepared = render_platform_public_links(prepared, platform)
+    notices = [
+        receipt.get("notice") for receipt in own_deliveries
+        if receipt.get("operationKind") == "ticket_replacement" and receipt.get("notice")
+    ][::-1]
     if live_record is not None and any(
         receipt.get("operationKind") == "ticket_replacement" and receipt.get("nonce") == live_record.nonce
         for receipt in own_deliveries
     ):
-        notice = "原待确认提交已取消，已改为以下新操作。"
-        if notice not in prepared:
-            prepared = notice + "\n" + prepared
-    for receipt in own_deliveries:
-        notice = receipt.get("notice") if receipt.get("operationKind") == "ticket_replacement" else ""
-        if notice and notice not in prepared:
-            prepared = notice + "\n" + prepared
+        notices.append("原待确认提交已取消，已改为以下新操作。")
+    notices = [notice for notice in dict.fromkeys(notices) if notice not in prepared]
     if (
         live_record is not None and not live_record.execution_id
         and _reply_copy.has_candidate_card(prepared)
@@ -3378,13 +3377,15 @@ def _prepare_user_facing_reply(
             "这次服务没有完成处理，本次未写入。",
         }:
             prepared = "\n".join(lines[1:]).lstrip()
+    # The card is judged without the notices above it, then bound with them as delivered.
+    card, prepared = prepared, "\n".join([*notices, prepared])
     if live_record is not None and not live_record.execution_id and (
         # A refusal carries the card; the card keeps its own binding.
-        _chat_routing.strip_pending_refusal_header(prepared) == prepared
+        _chat_routing.strip_pending_refusal_header(card) == card
     ) and (
         (
-            advertised_reply_contract(prepared).requires_live_state
-            and _advertised_reply_matches_live_record(prepared, live_record)
+            advertised_reply_contract(card).requires_live_state
+            and _advertised_reply_matches_live_record(card, live_record)
         )
         or (
             isinstance(response, ReviewedSelectionReply)
