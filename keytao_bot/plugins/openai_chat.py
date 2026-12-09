@@ -4017,6 +4017,10 @@ class TurnContext:
     released_pending_turn: bool = False
     semantic_pending_released: bool = False
     semantic_failure_visible: bool = False
+    # Semantic parse failed on a live card for a message that does not look like a write:
+    # answer read-only, never touch the card, and admit an unavailable service plainly.
+    semantic_failure_chat_only: bool = False
+    semantic_failure: str = ""
     semantic_nonwrite_route: str = ""
     semantic_query_reply: str = ""
     semantic_query_candidates_prepared: bool = False
@@ -5046,30 +5050,50 @@ def _owner_bound_literal_text(ctx: TurnContext, record: PendingStateRecord) -> s
 
 
 SEMANTIC_BUSY_REPLY = "语义服务暂时繁忙，这条指令我没能理解，本次未写入，请稍后再发一次。"
+# A wrong key, model name or quota cannot recover by resending.
+SEMANTIC_CONFIG_REPLY = "语义服务配置异常，这条指令暂时无法处理，本次未写入，已记录错误供排查。"
+SEMANTIC_UNAVAILABLE_REPLY = "服务暂时不可用，本次未写入。"
 
 
-def _semantic_failure_is_user_visible(
+def _semantic_failure_route(
     ctx: TurnContext,
     fast_request: Any,
     pending_snapshot: Any,
     message: str,
-) -> bool:
-    """Fail closed for a live ticket or a write-shaped turn unless a closed path already owns it."""
-    if getattr(ctx, "scoped_pending_intent", None) is not None or getattr(ctx, "scoped_pending_state", None) is not None:
-        return False
+) -> str:
+    """After a failed parse: "closed" (a deterministic grammar owns the turn), "busy" (a write-shaped
+    turn fails closed) or "read_only" (chat or a question goes to the read-only path)."""
+    if (
+        getattr(ctx, "scoped_pending_intent", None) is not None
+        or getattr(ctx, "scoped_pending_state", None) is not None
+        or getattr(ctx, "scoped_pending_response", None) is not None
+    ):
+        return "closed"
     source = str(getattr(fast_request, "source", "") or "")
     # Closed grammars stay usable; the reviewed-selection parser is not closed
     # because it also reads verbs as words ("加入1，顺延X" → operand 加入).
     if source.startswith("fast_path:") and source != "fast_path:parse_reviewed_selection_command":
-        return False
+        return "closed"
     if (
         _extract_explicit_reviewed_add_word(message)
         or _chat_commands._explicit_add_candidate_words(message)
         or _chat_routing.parse_parenthesised_readings(message)
         or _chat_routing.parse_literal_phrase_query(message) is not None
     ):
-        return False
-    return pending_snapshot is not None or _authorization_grammar.looks_like_mutation_grammar_gap(message)
+        return "closed"
+    if _authorization_grammar.looks_like_mutation_grammar_gap(message):
+        return "busy"
+    # On a live card an unparsed answer that names a mutation verb is still a write attempt;
+    # chat and questions go to the read-only path. Reuses existing detectors, no new lexicon.
+    from ..harness.semantic_parser import _FRAME_MUTATION_RE
+
+    if (
+        pending_snapshot is not None
+        and _FRAME_MUTATION_RE.search(message) is not None
+        and not _authorization_grammar.is_interrogative_message(message)
+    ):
+        return "busy"
+    return "read_only"
 
 
 _semantic_shadow_tasks: set[asyncio.Task] = set()
@@ -5866,7 +5890,11 @@ async def _stage_understand_operation(ctx: TurnContext) -> bool:
             logger.warning(f"[semantic_shadow] failed={type(error).__name__}")
             return False
         if parsed.unavailable:
-            visible = _semantic_failure_is_user_visible(ctx, fast_request, pending_snapshot, message)
+            ctx.semantic_failure = parsed.failure or ""
+            failure_route = _semantic_failure_route(ctx, fast_request, pending_snapshot, message)
+            visible = failure_route == "busy"
+            # Released read-only in _stage_handle_simple_word_query once no deterministic stage claims it.
+            ctx.semantic_failure_chat_only = failure_route == "read_only" and pending_snapshot is not None
             logger.warning(
                 f"[semantic_parse] failed={parsed.error} user_visible={int(visible)} kind={parsed.failure}"
             )
@@ -8175,6 +8203,11 @@ async def _stage_handle_simple_word_query(ctx: TurnContext) -> bool:
                 ctx.bot, ctx.event, ctx.user_id, ctx.memory_context, ctx.response, ctx.QQMessageSegment,
             )
             return True
+    if ctx.semantic_failure_chat_only and ctx.response is None and not ctx.semantic_pending_released:
+        # Chat or a question while the parser is down: the same release as a "not about this
+        # ticket" verdict, so lookups keep the card and G8 vetoes every write tool.
+        ctx.released_pending_turn = ctx.semantic_pending_released = True
+        ctx.current_pending_record = record
     if getattr(ctx, "semantic_pending_released", False):
         if ctx.response is None and not _is_scheme_concept_question(ctx.normalized_message_text):
             words = _bare_lexical_query_words(ctx.normalized_message_text)
@@ -8292,7 +8325,9 @@ async def _stage_generate_ai_response(ctx: TurnContext) -> bool:
     """Production scenario: unresolved turns reach the model with history and reply context."""
     if ctx.response is None and ctx.semantic_failure_visible:
         # No regex guess or free-form reply stands in for the failed parse: nothing was written, say so.
-        ctx.response = SEMANTIC_BUSY_REPLY
+        from ..harness.semantic_parser import PERSISTENT_FAILURES
+
+        ctx.response = SEMANTIC_CONFIG_REPLY if ctx.semantic_failure in PERSISTENT_FAILURES else SEMANTIC_BUSY_REPLY
         remember_conversation(ctx.conv_key, ctx.memory_context, ctx.normalized_message_text, ctx.response)
         await _finish_ai_chat_response(
             ctx.bot, ctx.event, ctx.user_id, ctx.memory_context, ctx.response, ctx.QQMessageSegment,
@@ -8341,6 +8376,10 @@ async def _stage_generate_ai_response(ctx: TurnContext) -> bool:
             and getattr(ctx.operation_request, "op", "chat") in {"chat", "help", "other"}
             and await to_me()(ctx.bot, ctx.event, {})
         )
+        from ..utils.observability import current_turn_metrics
+
+        metrics = current_turn_metrics()
+        outcome_before = metrics.outcome if metrics is not None else None
         ctx.response = await get_ai_response_core(
             ctx.normalized_message_text,
             ctx.platform,
@@ -8372,6 +8411,10 @@ async def _stage_generate_ai_response(ctx: TurnContext) -> bool:
             ctx.response = enforce_conversational_reply(
                 ctx.normalized_message_text, ctx.response, conversational_turn[1],
             )
+        generation_failed = metrics is not None and metrics.outcome == "error" and outcome_before != "error"
+        if ctx.semantic_failure_chat_only and (not ctx.response or generation_failed):
+            # The released turn vetoes every write tool (G8), so "未写入" holds; never claim a misunderstood command.
+            ctx.response = SEMANTIC_UNAVAILABLE_REPLY
     return False
 
 
