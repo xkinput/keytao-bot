@@ -27,6 +27,8 @@ from tests.helpers import (
     urlsplit,
 )
 
+# Captured at import: other suites in one discover process can leave this patched.
+REAL_LOOKUP_CODES = review.lookup_codes
 CARD_MESSAGE_ID = "865007764"
 REMARK = (
     "喵喵审词：读音 Xiáng ān；来源 开放词典数据（CC-CEDICT）；开放拼音数据（large_pinyin）；\n"
@@ -108,7 +110,7 @@ class XiangAnReplyTests(unittest.IsolatedAsyncioTestCase):
         B18RealToolTests_setUp(self)
         self.http = XiangAnHTTP()
         self.enterContext(patch.object(TOOLS.http_client, "_keytao_client", self.http))
-        self.enterContext(patch.multiple(review, **REAL_REVIEW_READS))
+        self.enterContext(patch.multiple(review, **REAL_REVIEW_READS, lookup_codes=REAL_LOOKUP_CODES))
         functions = {**harness._lookup_tools.TOOL_FUNCTIONS,
                      **harness._review_tools.TOOL_FUNCTIONS, **TOOLS.TOOL_FUNCTIONS}
         self.enterContext(patch.object(self.replay.chat.tool_executor, "_get_tool_function", functions.get))
