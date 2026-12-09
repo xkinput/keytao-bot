@@ -7,6 +7,7 @@ import functools
 import hashlib
 import html
 import importlib.util
+import itertools
 import json
 import math
 import re
@@ -444,7 +445,10 @@ REVIEW_DEGRADED_CACHE_TTL_SECONDS = 5 * 60
 REVIEW_CACHE_MAX_ENTRIES = 512
 
 _review_cache: "OrderedDict[Tuple[str, str], Tuple[float, Any]]" = OrderedDict()
-_evidence_host_failures: Dict[str, Tuple[int, float]] = {}
+# host -> (timeout streak, open_until monotonic, epoch the state was set).
+_evidence_host_failures: Dict[str, Tuple[int, float, int]] = {}
+# Orders "request sent" against "cooldown set" without relying on the clock.
+_evidence_host_epochs = itertools.count(1)
 _evidence_host_semaphores: Dict[
     str, Tuple[asyncio.AbstractEventLoop, asyncio.Semaphore]
 ] = {}
@@ -1039,11 +1043,7 @@ async def _fetch_review_url(
     **fetch_options: Any,
 ) -> Any:
     host = str(urlparse(url).hostname or "").lower().rstrip(".")
-    _, retry_after = _evidence_host_failures.get(host, (0, 0.0))
-    if retry_after > time.monotonic():
-        raise http_client.HostCooldownError(f"Evidence host circuit is open: {host}")
-    if retry_after:
-        _evidence_host_failures.pop(host, None)
+    _raise_if_evidence_host_cooling(host)
 
     async def attempt() -> Any:
         try:
@@ -1061,10 +1061,14 @@ async def _fetch_review_url(
                 raise http_client.TransientFetchError(str(error)) from error
             raise
 
+    sent_epoch = 0
     try:
         # Queueing for the host slot happens outside the per-attempt timeout,
         # so a wait never counts as a host timeout; caller budgets bound it.
         async with _evidence_host_gate(host):
+            # A request queued behind one that drew a 429 must not go out.
+            _raise_if_evidence_host_cooling(host)
+            sent_epoch = next(_evidence_host_epochs)
             response = await http_client.request_with_retries(
                 attempt,
                 method=fetch_options.get("method", "GET"),
@@ -1077,14 +1081,22 @@ async def _fetch_review_url(
                 retry_timeouts=False,
             )
     except Exception as error:
+        if not sent_epoch or _evidence_host_state_is_newer(host, sent_epoch):
+            raise
         if _is_timeout_error(error):
-            failures = _evidence_host_failures.get(host, (0, 0.0))[0] + 1
+            failures = _evidence_host_failures.get(host, (0, 0.0, 0))[0] + 1
             _evidence_host_failures[host] = (
-                failures, time.monotonic() + 600 if failures >= 3 else 0.0,
+                failures,
+                time.monotonic() + 600 if failures >= 3 else 0.0,
+                next(_evidence_host_epochs),
             )
         else:
             _evidence_host_failures.pop(host, None)
         raise
+    if _evidence_host_state_is_newer(host, sent_epoch):
+        # Sent before the current cooldown began: its outcome is stale and
+        # may neither clear nor overwrite that cooldown.
+        return response
     if getattr(response, "status_code", None) in EVIDENCE_HOST_THROTTLE_STATUSES:
         # The host asked us to back off: gate every lookup to it, honouring
         # Retry-After, instead of resetting the circuit as a "response".
@@ -1092,8 +1104,10 @@ async def _fetch_review_url(
         if cooldown is None:
             cooldown = EVIDENCE_HOST_THROTTLE_DEFAULT_SECONDS
         cooldown = min(max(cooldown, 1.0), EVIDENCE_HOST_THROTTLE_MAX_SECONDS)
-        failures = _evidence_host_failures.get(host, (0, 0.0))[0]
-        _evidence_host_failures[host] = (failures, time.monotonic() + cooldown)
+        failures = _evidence_host_failures.get(host, (0, 0.0, 0))[0]
+        _evidence_host_failures[host] = (
+            failures, time.monotonic() + cooldown, next(_evidence_host_epochs),
+        )
         logger.info(
             f"[evidence_host] host={host} status={response.status_code} "
             f"cooldown_seconds={cooldown:.0f}"
@@ -1101,6 +1115,20 @@ async def _fetch_review_url(
         return response
     _evidence_host_failures.pop(host, None)
     return response
+
+
+def _raise_if_evidence_host_cooling(host: str) -> None:
+    _, open_until, _ = _evidence_host_failures.get(host, (0, 0.0, 0))
+    if open_until > time.monotonic():
+        raise http_client.HostCooldownError(f"Evidence host circuit is open: {host}")
+    if open_until:
+        _evidence_host_failures.pop(host, None)
+
+
+def _evidence_host_state_is_newer(host: str, sent_epoch: int) -> bool:
+    """True when an active cooldown was set after this request went out."""
+    _, open_until, epoch = _evidence_host_failures.get(host, (0, 0.0, 0))
+    return open_until > time.monotonic() and epoch > sent_epoch
 
 
 def _evidence_host_gate(host: str) -> Any:

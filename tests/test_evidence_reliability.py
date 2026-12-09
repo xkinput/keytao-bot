@@ -154,6 +154,64 @@ class EvidenceHostCooldownTests(_ReviewStateMixin, unittest.IsolatedAsyncioTestC
         self.assertEqual(peak, 1)
 
 
+class HostCooldownRaceTests(_ReviewStateMixin, unittest.IsolatedAsyncioTestCase):
+    async def test_queued_wikimedia_requests_stop_after_429(self):
+        sent = []
+
+        async def fetch(url, **kwargs):
+            sent.append(url)
+            await asyncio.sleep(0)
+            if len(sent) == 1:
+                return _response(429, {"Retry-After": "120"})
+            return _response(200)
+
+        with patch.object(review.http_client, "guarded_fetch", fetch):
+            results = await asyncio.gather(*(
+                review._fetch_review_url(f"https://zh.wikipedia.org/wiki/{index}")
+                for index in range(4)
+            ), return_exceptions=True)
+
+        self.assertEqual(len(sent), 1)
+        self.assertEqual(results[0].status_code, 429)
+        self.assertTrue(all(
+            isinstance(result, http_client.HostCooldownError) for result in results[1:]
+        ))
+        with self.assertRaises(http_client.HostCooldownError):
+            await review._fetch_review_url("https://zh.wikipedia.org/wiki/later")
+
+    async def test_request_sent_before_429_cannot_clear_the_cooldown(self):
+        for late_outcome in ("ok", "timeout", "error"):
+            with self.subTest(late_outcome=late_outcome):
+                review._clear_review_caches()
+                release = asyncio.Event()
+                sent = []
+
+                async def fetch(url, **kwargs):
+                    sent.append(url)
+                    if url.endswith("early"):
+                        await release.wait()
+                        if late_outcome == "timeout":
+                            raise TimeoutError("late timeout")
+                        if late_outcome == "error":
+                            raise RuntimeError("late failure")
+                        return _response(200)
+                    return _response(429, {"Retry-After": "120"})
+
+                with patch.object(review.http_client, "guarded_fetch", fetch):
+                    early = asyncio.create_task(
+                        review._fetch_review_url("https://www.so.com/s?q=early")
+                    )
+                    for _ in range(3):
+                        await asyncio.sleep(0)
+                    throttled = await review._fetch_review_url("https://www.so.com/s?q=429")
+                    self.assertEqual(throttled.status_code, 429)
+                    release.set()
+                    await asyncio.gather(early, return_exceptions=True)
+                    with self.assertRaises(http_client.HostCooldownError):
+                        await review._fetch_review_url("https://www.so.com/s?q=after")
+                self.assertEqual(len(sent), 2)
+
+
 class WikimediaUserAgentTests(_RealHttpxMixin, unittest.IsolatedAsyncioTestCase):
     async def test_wikimedia_gets_descriptive_agent_and_others_keep_browser_agent(self):
         seen = {}
