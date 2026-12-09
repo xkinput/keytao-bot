@@ -215,5 +215,74 @@ class DeleteGapRuleTests(DeleteGapFixture):
         self.assertEqual({body["batchId"] for _path, body in self.http.writes}, {self.http.batch_id})
 
 
+    def prefix_queries(self):
+        return [body for method, path, body in self.http.requests if method == "GET" and path == "/api/phrases/by-code"]
+
+    async def test_entry_three_letters_deeper_requires_fill(self):
+        self.http.entries = [
+            {"word": "呵", "code": "he", "type": "Single", "weight": 100},
+            {"word": "河马", "code": "hemsu", "type": "Phrase", "weight": 100},
+        ]
+        result = await self.delete(word="呵", code="he", phrase_type="Single")
+        self.assertIs(result.get("gapFillRequired"), True, result)
+        self.assertEqual([row["code"] for row in result["gapFills"][0]["candidates"]], ["hemsu"])
+        self.assertEqual(self.posted("/pull-requests/batch-draft"), [])
+
+    async def test_long_english_code_requires_fill(self):
+        self.http.entries = [
+            {"word": "inter", "code": "inter", "type": "English", "weight": 100},
+            {"word": "international", "code": "international", "type": "English", "weight": 100},
+        ]
+        result = await self.delete(word="inter", code="inter", phrase_type="English")
+        self.assertIs(result.get("gapFillRequired"), True, result)
+        self.assertIn("删除 international international；添加 international inter", result["message"])
+
+    async def test_only_the_deleted_entry_under_its_prefix_is_allowed(self):
+        self.http.entries = [{"word": "和马", "code": "hems", "type": "Phrase", "weight": 100}]
+        result = await self.delete()
+        self.assertNotIn("gapFillRequired", result)
+        self.assertIs(result.get("requiresConfirmation"), True, result)
+        # The prefix total counts hems itself; only the remainder sits on longer codes.
+        self.assertEqual(self.prefix_queries(), [{"code": "hems", "page": 1}])
+
+    async def test_failed_prefix_count_refuses_delete(self):
+        from tests.helpers import OfflineResponse
+
+        respond = self.http._response
+        for name, reply in (
+            ("server error", OfflineResponse({"error": "查询失败"}, 500)),
+            ("missing total", OfflineResponse({"phrases": [], "pagination": {"page": 1}})),
+            ("total below page", OfflineResponse({"phrases": [{"word": "和马", "code": "hems"}],
+                                                   "pagination": {"total": 0}})),
+        ):
+            with self.subTest(name):
+                self.http._response = lambda method, url, kwargs, reply=reply: (
+                    reply if url.split("?")[0].endswith("/api/phrases/by-code") else respond(method, url, kwargs)
+                )
+                result = await self.delete()
+                self.assertIs(result.get("success"), False, result)
+                self.assertIn("暂时无法核验", result["message"])
+                self.assertEqual(self.posted("/pull-requests/batch-draft"), [])
+
+    async def test_deleted_word_at_a_longer_code_does_not_hide_a_deeper_entry(self):
+        self.http.entries = [
+            {"word": "和马", "code": "hems", "type": "Phrase", "weight": 100},
+            {"word": "和马", "code": "hemsu", "type": "Phrase", "weight": 100},
+            {"word": "河马", "code": "hemsuo", "type": "Phrase", "weight": 100},
+        ]
+        result = await self.delete()
+        self.assertIs(result.get("gapFillRequired"), True, result)
+        self.assertEqual([row["word"] for row in result["gapFills"][0]["candidates"]], ["河马"])
+
+    async def test_draft_only_longer_entry_occupies_but_is_not_offered_to_move(self):
+        self.http.entries = [{"word": "和马", "code": "hems", "type": "Phrase", "weight": 100}]
+        self.http.rows = [{"id": 1, "action": "Create", "word": "禾苗", "code": "hemsa", "type": "Phrase", "weight": 100}]
+        result = await self.delete()
+        self.assertIs(result.get("gapFillRequired"), True, result)
+        self.assertEqual(result["gapFills"][0]["candidates"], [])
+        self.assertNotIn("删除 禾苗", result["message"])
+        self.assertIn("先给 hems 添加一个词", result["message"])
+
+
 if __name__ == "__main__":
     unittest.main()

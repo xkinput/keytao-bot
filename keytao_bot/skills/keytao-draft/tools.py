@@ -15,7 +15,7 @@ import unicodedata
 from urllib.parse import quote, urlparse
 import httpx
 from collections import OrderedDict
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, FrozenSet, List, Optional, Tuple
 from nonebot.log import logger
 
 from keytao_bot.utils import http_client, keytao_review, review_flags
@@ -1652,7 +1652,6 @@ async def _lookup_codes_raw(codes: List[str]) -> Dict:
 
 
 GAP_FILL_CANDIDATE_LIMIT = 3
-_GAP_PROBE_MAX_CODE_LENGTH = 6
 
 
 def _gap_item_fields(item: Dict) -> Tuple[str, str, str, str, str]:
@@ -1689,7 +1688,8 @@ DELETE_MEANING_WARNING = "delete_meaning"
 _DELETE_MEANING_TIMEOUT_SECONDS = 8.0
 _SHOWN_MEANING_TTL_SECONDS = 1800.0
 # ponytail: process-local, so a restart asks once more; move into the pending store if that matters.
-_shown_delete_meanings: Dict[Tuple[str, str, str, str, str], float] = {}
+# (platform, id, type, code, word) -> (expiry, words the gap prompt offered to move into the code)
+_shown_delete_meanings: Dict[Tuple[str, str, str, str, str], Tuple[float, FrozenSet[str]]] = {}
 
 
 async def _lookup_delete_meaning(word: str) -> Tuple[str, str]:
@@ -1704,10 +1704,12 @@ async def _lookup_delete_meaning(word: str) -> Tuple[str, str]:
     for result in results:
         host = urlparse(str(result.get("url") or "")).netloc
         raw_title = str(result.get("title") or "")
-        title = re.sub(r"\s+", "", re.split(r"[（(_|｜-]", raw_title, maxsplit=1)[0])
+        # A bare hyphen belongs to words like e-mail; only a spaced dash separates the site name.
+        title = re.split(r"[（(_|｜]|\s[-–—]\s", raw_title, maxsplit=1)[0].strip()
+        same_word = re.sub(r"\s+", "", title).casefold() == re.sub(r"\s+", "", word).casefold()
         # Engines may hand back their own redirect link; the title suffix still names the source.
         encyclopedia = any(domain in host for domain in keytao_review.CONTEXT_ENTITY_SOURCE_DOMAINS)
-        if title == word and (encyclopedia or re.search(r"百度百科|维基百科", raw_title)):
+        if same_word and (encyclopedia or re.search(r"百度百科|维基百科", raw_title)):
             snippet = re.sub(r"\s+", " ", str(result.get("snippet") or "")).strip()
             sentence = re.split(r"(?<=[。！？!?；;])", snippet, maxsplit=1)[0]
             return "found", sentence[:80] or title
@@ -1725,19 +1727,43 @@ async def _delete_meaning_notes(rows: List[Tuple[str, str, str, str, str]]) -> D
     notes: Dict[str, str] = {}
     for word, (status, sentence) in zip(words, looked):
         if status == "found":
-            notes[word] = f"「{word}」释义：{sentence}"
+            notes[word] = _plain_meaning_note(f"「{word}」释义：{sentence}") or f"「{word}」在百科中有词条"
         elif status == "failed":
             notes[word] = f"「{word}」释义查询失败，无法确认是否为有意义的词"
     return notes
 
 
-def _remember_shown_meanings(platform: str, platform_id: str, rows: List[Dict]) -> None:
+def _plain_meaning_note(note: str) -> Optional[str]:
+    """The card renderer refuses text that reads like internals; never let a snippet break the card."""
+    try:
+        from keytao_bot.plugins.chat_render import _assert_plain_user_facing_reply
+
+        return _assert_plain_user_facing_reply(note)
+    except Exception:
+        return None
+
+
+def _remember_shown_meanings(platform: str, platform_id: str, gaps: List[Dict]) -> None:
     now = time.monotonic()
-    for key in [key for key, expires in _shown_delete_meanings.items() if expires <= now]:
+    for key in [key for key, (expires, _offered) in _shown_delete_meanings.items() if expires <= now]:
         del _shown_delete_meanings[key]
-    for row in rows:
-        key = (platform, platform_id, row["type"], row["code"], row["word"])
-        _shown_delete_meanings[key] = now + _SHOWN_MEANING_TTL_SECONDS
+    for gap in gaps:
+        offered = frozenset(row["word"] for row in gap["candidates"])
+        for row in gap["deleted"]:
+            key = (platform, platform_id, row["type"], row["code"], row["word"])
+            _shown_delete_meanings[key] = (now + _SHOWN_MEANING_TTL_SECONDS, offered)
+
+
+def _forget_unfollowed_meanings(platform: str, platform_id: str, items: List[Dict]) -> None:
+    """The prompt only counts as seen once the code holds a word it offered; any other fill asks again."""
+    rows = [_gap_item_fields(item) for item in items if isinstance(item, dict)]
+    placed = {(code, word) for action, word, _old, code, _type in rows if action in {"Create", "Change"}}
+    for action, word, _old, code, phrase_type in rows:
+        key = (platform, platform_id, phrase_type, code, word)
+        if action == "Delete" and key in _shown_delete_meanings and not any(
+            (code, offered) in placed for offered in _shown_delete_meanings[key][1]
+        ):
+            del _shown_delete_meanings[key]
 
 
 async def _attach_delete_meaning_warnings(
@@ -1751,7 +1777,8 @@ async def _attach_delete_meaning_warnings(
     rows = [
         row for row in _explicit_delete_rows(items)
         if (row[1], row[3]) not in resolved
-        and _shown_delete_meanings.get((platform, platform_id, row[4], row[3], row[1]), 0.0) <= now
+        # Single use: the gap prompt showed this meaning once and the copied command consumes it.
+        and _shown_delete_meanings.pop((platform, platform_id, row[4], row[3], row[1]), (0.0, None))[0] <= now
     ]
     notes = await _delete_meaning_notes(rows) if rows else {}
     warnings = [
@@ -1805,7 +1832,7 @@ def _project_code_occupants(live: Dict[str, List[Dict]], items: List[Dict]) -> D
             occupants.pop((phrase_type, old_word if action == "Change" else word), None)
         if action in {"Create", "Change"}:
             occupants[(phrase_type, word)] = {
-                "word": word, "code": code, "type": phrase_type, "weight": None,
+                "word": word, "code": code, "type": phrase_type, "weight": None, "draft": True,
             }
     return projected
 
@@ -1832,44 +1859,84 @@ def _rank_gap_fill_candidates(rows: List[Dict]) -> List[Dict]:
     return [dict(best[word]) for word in ordered_words[:GAP_FILL_CANDIDATE_LIMIT]]
 
 
+async def _lookup_code_prefix(code: str) -> Optional[Tuple[List[Dict], int]]:
+    """First page and total of finished entries in every dictionary whose code starts with code, itself included."""
+    try:
+        async with httpx.AsyncClient(timeout=15.0) as client:
+            response = await http_client.request_with_retries(
+                lambda: client.get(f"{get_keytao_url()}/api/phrases/by-code", params={"code": code, "page": 1}),
+                method="GET",
+                url="/api/phrases/by-code",
+                idempotent=True,
+            )
+            data = response.json()
+    except Exception as error:
+        logger.warning(f"[gap_fill] prefix lookup failed: {type(error).__name__}")
+        return None
+    phrases = data.get("phrases") if isinstance(data, dict) else None
+    pagination = data.get("pagination") if isinstance(data, dict) else None
+    total = pagination.get("total") if isinstance(pagination, dict) else None
+    if (
+        response.status_code != 200 or not isinstance(phrases, list)
+        or type(total) is not int or total < len(phrases)
+        or not all(
+            isinstance(row, dict) and str(row.get("code") or "").startswith(code) and str(row.get("word") or "").strip()
+            for row in phrases
+        )
+    ):
+        return None
+    return [
+        {"word": str(row["word"]).strip(), "code": str(row["code"]),
+         "type": str(row.get("type") or "Phrase"), "weight": row.get("weight")}
+        for row in phrases
+    ], total
+
+
 async def _empty_code_gaps(items: List[Dict], only_codes: Optional[set] = None) -> Dict:
-    """Codes a pure delete leaves empty while longer codes under them still hold entries."""
+    """Codes a pure delete leaves empty while strictly longer codes under them still hold entries."""
     gaps = {
         code: deleted for code, deleted in _pure_delete_gaps(items).items()
         if only_codes is None or code in only_codes
     }
     if not gaps:
         return {"success": True, "gaps": []}
-    letters = "abcdefghijklmnopqrstuvwxyz"
-    longer = {code: [code + letter for letter in letters] for code in gaps}
-    live = await _lookup_code_rows(sorted({*gaps, *(value for codes in longer.values() for value in codes)}))
+    fields = [_gap_item_fields(item) for item in items if isinstance(item, dict)]
+    # Draft rows under a gap code move entries in or out, so those codes are read exactly as well.
+    touched = {row[3] for row in fields for code in gaps if row[3].startswith(code) and len(row[3]) > len(code)}
+    live = await _lookup_code_rows(sorted({*gaps, *touched}))
     if live is None:
         return {"success": False, "message": "无法核验删除编码及其后续长码的占用情况"}
     projected = _project_code_occupants(live, items)
-    gaps = {code: deleted for code, deleted in gaps.items() if not projected[code]}
-    candidates = {
-        code: [row for value in longer[code] for row in projected[value].values()]
-        for code in gaps
-    }
-    # ponytail: probes two extra letters at most; deeper prefixes need a server prefix query.
-    deeper = {
-        code: [value + letter for value in longer[code] for letter in letters]
-        for code in gaps
-        if not candidates[code] and len(code) + 2 <= _GAP_PROBE_MAX_CODE_LENGTH
-    }
-    if deeper:
-        live = await _lookup_code_rows(sorted({value for codes in deeper.values() for value in codes}))
-        if live is None:
-            return {"success": False, "message": "无法核验删除编码后续长码的占用情况"}
-        projected = _project_code_occupants(live, items)
-        for code, codes in deeper.items():
-            candidates[code] = [row for value in codes for row in projected[value].values()]
     found: List[Dict] = []
     for code, deleted in sorted(gaps.items()):
+        if projected[code]:
+            continue
+        prefix = await _lookup_code_prefix(code)
+        if prefix is None:
+            return {"success": False, "message": "暂时无法核验删除编码后续长码的占用情况"}
+        page, total = prefix
+        below = {value for value in touched if value.startswith(code) and len(value) > len(code)}
+        page_below = [row for row in page if len(row["code"]) > len(code) and row["code"] not in below]
+        # The prefix total also counts the code itself and the codes read exactly above.
+        untouched = total - sum(len(live[value]) for value in (code, *below))
+        if untouched < len(page_below):
+            return {"success": False, "message": "暂时无法核验删除编码后续长码的占用情况"}
+        # The deleted word sitting at its own longer code is not a different entry to fill with.
         deleted_words = {row["word"] for row in deleted}
-        rows = [row for row in candidates[code] if row["word"] not in deleted_words]
-        if rows:
-            found.append({"code": code, "deleted": deleted, "candidates": _rank_gap_fill_candidates(rows)})
+        others = untouched - sum(row["word"] in deleted_words for row in page_below)
+        occupants = [
+            row for row in [*(row for value in below for row in projected[value].values()), *page_below]
+            if row["word"] not in deleted_words
+        ]
+        if others <= 0 and not occupants:
+            continue
+        # Only live rows can be moved by the copied command; draft-only rows still occupy.
+        movable = [row for row in occupants if not row.get("draft")]
+        found.append({
+            "code": code, "deleted": deleted,
+            "occupiedCodes": list(dict.fromkeys(row["code"] for row in occupants)),
+            "candidates": _rank_gap_fill_candidates(movable) if movable else [],
+        })
     return {"success": True, "gaps": found}
 
 
@@ -1880,20 +1947,23 @@ def _gap_fill_message(
     for gap in gaps:
         code = gap["code"]
         deleted = "、".join(f"「{row['word']}」" for row in gap["deleted"])
-        longer = "、".join(dict.fromkeys(row["code"] for row in gap["candidates"]))
+        longer = "、".join(gap["occupiedCodes"])
         lines.append(
-            f"删除{deleted}后 {code} 会变成空码，而更长编码 {longer} 上还有词条，"
+            f"删除{deleted}后 {code} 会变成空码，而{f'更长编码 {longer} 上' if longer else f'以 {code} 开头的更长编码上'}还有词条，"
             f"需要同时给 {code} 安排词条；本次{'未提交' if submit else '未删除'}。"
         )
         lines.extend(
             (meanings or {})[row["word"]] for row in gap["deleted"] if row["word"] in (meanings or {})
         )
         # Plain lines: fresh closed-grammar commands, not answers to a live ticket.
-        lines.append(f"先把一个长码词前移到 {code}（任选一行照抄，出现重码提示时回复确认）：")
-        lines.extend(
-            f"删除 {row['word']} {row['code']}；添加 {row['word']} {code}"
-            for row in gap["candidates"]
-        )
+        if gap["candidates"]:
+            lines.append(f"先把一个长码词前移到 {code}（任选一行照抄，出现重码提示时回复确认）：")
+            lines.extend(
+                f"删除 {row['word']} {row['code']}；添加 {row['word']} {code}"
+                for row in gap["candidates"]
+            )
+        else:
+            lines.append(f"先给 {code} 添加一个词。")
         if submit:
             lines.append("再提交。")
         else:
@@ -1925,13 +1995,14 @@ async def _gap_fill_guard(
     if checked.get("success") is not True:
         return _inject_known_batch_url({"success": False, "message": f"{checked['message']}；本次未写入。"}, batch_id)
     if not checked["gaps"]:
+        _forget_unfollowed_meanings(platform, platform_id, [*draft_items, *items])
         return None
     deleted = [row for gap in checked["gaps"] for row in gap["deleted"]]
     meanings = await _delete_meaning_notes(
         [("Delete", row["word"], "", row["code"], row["type"]) for row in deleted]
     )
-    # The copied delete command is the consent; do not ask about the meaning again.
-    _remember_shown_meanings(platform, platform_id, deleted)
+    # Copying the offered move, then the delete, is the consent; do not ask about the meaning again.
+    _remember_shown_meanings(platform, platform_id, checked["gaps"])
     return _inject_known_batch_url({
         "success": False,
         "gapFillRequired": True,

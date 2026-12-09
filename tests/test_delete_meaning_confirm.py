@@ -140,6 +140,44 @@ class DeleteMeaningConfirmTests(DeleteGapFixture):
         )
         self.assertEqual(self.queries(), ['"和马" 百度百科 OR 维基百科'])
 
+    async def test_gap_prompt_only_counts_once_the_offered_word_fills_the_code(self):
+        from tests.helpers import raw_operation
+
+        self.http.entries.append({"word": "河马", "code": "hemsu", "type": "Phrase", "weight": 100})
+        self.search.return_value = hits()
+        await self.chat_delete()
+        # hems gains a word the prompt never offered, so the earlier prompt is not consent.
+        self.http.entries.append({"word": "和吗", "code": "hems", "type": "Phrase", "weight": 101})
+        await self.turn("删词 和马 hems", self.bot.last_id, raw=raw_operation(
+            op="delete", operands=["和马"], codes=["hems"],
+        ))
+        self.assertIn(f"「和马」释义：{MEANING}", self.replay.last_response)
+        self.assertEqual(self.http.writes, [], self.replay.last_response)
+
+    async def test_snippet_the_reply_guard_rejects_falls_back_to_a_plain_note(self):
+        self.search.return_value = keytao_review._LookupResults([{
+            "title": "和马_百度百科", "url": "https://baike.baidu.com/item/和马",
+            "snippet": "和马是一种网络安全系统，不符合规则的流量会被拦截。",
+        }])
+        reply = await self.chat_delete()
+        self.assertIn("「和马」在百科中有词条", reply)
+        self.assertNotIn("拦截", reply)
+        await self.turn("确认", self.bot.last_id)
+        self.assertEqual(self.written(), [("Delete", "和马", "hems")], self.replay.last_response)
+
+    async def test_title_match_ignores_case_spacing_and_inner_hyphens(self):
+        for word, title in (
+            ("e-mail", "e-mail_百度百科"),
+            ("New York", "New York_百度百科"),
+            ("hello", "Hello - 维基百科，自由的百科全书"),
+            ("和马", "和马（日本姓氏）_百度百科"),
+        ):
+            with self.subTest(word):
+                self.search.return_value = keytao_review._LookupResults([
+                    {"title": title, "url": "https://example.com/x", "snippet": "一个有意义的词。"},
+                ])
+                self.assertEqual(await self.tools._lookup_delete_meaning(word), ("found", "一个有意义的词。"))
+
 
 class BotResolvedDeleteMeaningTests(unittest.IsolatedAsyncioTestCase):
     """Only words the user named are asked about; occupants the bot resolved by code are not."""
@@ -202,6 +240,19 @@ class BotResolvedDeleteMeaningTests(unittest.IsolatedAsyncioTestCase):
             [("Delete", b24_displace_OCCUPANT, b24_displace_CODES[0])],
             self.replay.last_response,
         )
+
+    async def test_occupant_the_user_typed_is_still_asked_about(self):
+        from tests.helpers import b24_displace_CODES, b24_displace_WORD, raw_operation
+
+        await self.seed()
+        self.replay.store.delete(self.replay.author)
+        # The parser keeps only the new word, but the user wrote the occupant out.
+        await self.turn("用豪横顶替 hzhr 的毫亨", self.original_id, raw=raw_operation(
+            op="move", operands=[b24_displace_WORD], codes=[b24_displace_CODES[0]],
+            relation="replace", refers_to_pending=False,
+        ))
+        self.assertEqual(self.http.writes, [], self.replay.last_response)
+        self.assertIn("「毫亨」释义：毫亨是一个词。", self.replay.last_response)
 
     async def test_shift_does_not_ask_about_the_moved_occupant(self):
         await self.seed()
