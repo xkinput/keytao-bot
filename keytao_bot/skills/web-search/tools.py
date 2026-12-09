@@ -252,6 +252,13 @@ def _record_search_outcome(backend: str, generation: int, *, success: bool, elap
         )
 
 
+def _release_search_probe(backend: str, generation: int) -> None:
+    """Hand back an unused half-open probe; the next request may probe again."""
+    health = _SEARCH_BACKEND_HEALTH[backend]
+    if generation == health.generation and health.state == "half_open":
+        health.state = "open"
+
+
 def _search_backend_rank(backend: str, index: int, now: float) -> tuple:
     health = _SEARCH_BACKEND_HEALTH.get(backend)
     if health is None:
@@ -1242,6 +1249,7 @@ async def web_search(
             providers_tried.append(provider)
             started = monotonic()
             succeeded = False
+            gated = False
             try:
                 results = await asyncio.wait_for(
                     _search_with_provider(provider, normalized_query, max_results),
@@ -1269,6 +1277,11 @@ async def web_search(
                 reason = _safe_reason(exc)
                 attempts.append({"backend": provider, "status": "empty", "reason": reason})
                 _record_backend_status(channel, provider, "empty", reason)
+            except http_client.HostCooldownError as exc:
+                # The host is backing off and nothing was sent: not evidence
+                # about the backend, so it must not trip or re-open the breaker.
+                gated = True
+                attempts.append({"backend": provider, "status": "skipped", "reason": _safe_reason(exc)})
             except Exception as exc:
                 reason = _safe_reason(exc) if str(exc).strip() else type(exc).__name__
                 provider_errors[provider] = reason
@@ -1278,9 +1291,12 @@ async def web_search(
             finally:
                 # Caller deadlines cancel with CancelledError (a BaseException).
                 # Count that incomplete attempt, release a probe, and propagate it.
-                _record_search_outcome(
-                    provider, generation, success=succeeded, elapsed=max(0.0, monotonic() - started),
-                )
+                if gated:
+                    _release_search_probe(provider, generation)
+                else:
+                    _record_search_outcome(
+                        provider, generation, success=succeeded, elapsed=max(0.0, monotonic() - started),
+                    )
 
         if not merged:
             return {

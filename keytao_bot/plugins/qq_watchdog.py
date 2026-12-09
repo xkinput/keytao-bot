@@ -5,15 +5,20 @@ Normal restarts that reconnect within 90s are silently ignored — unless the
 QQ account fails login verification after reconnect (e.g. kicked offline).
 
 Also runs a periodic heartbeat check to catch cases where NapCat keeps the
-WebSocket alive but the QQ account is actually kicked/invalid.
+WebSocket alive but the QQ account is actually kicked/invalid, and alerts at
+once when NapCat pushes a bot_offline notice.
 """
 import asyncio
+import json
 import os
+import time
 import httpx
 from datetime import datetime
+from pathlib import Path
 
-from nonebot import get_driver, get_bots
+from nonebot import get_driver, get_bots, on_notice
 from nonebot.adapters.onebot.v11 import Bot as QQBot
+from nonebot.adapters.onebot.v11 import NoticeEvent
 from nonebot.log import logger
 
 driver = get_driver()
@@ -25,6 +30,16 @@ RECONNECT_GRACE = 90   # seconds to wait before treating no-reconnect as real of
 LOGIN_VERIFY_DELAY = 5  # seconds after connect before checking status
 HEARTBEAT_INTERVAL = 60  # seconds between status checks and failed alert retries
 STATUS_TIMEOUT = 10
+# A plain container restart re-runs NapCat's quick login (what fixed the 2026-12-02 outage).
+RECOVERY_STEPS = (
+    "恢复：在 aliyun 上执行 docker restart napcat，约 20 秒后会自动重新登录；"
+    "仍未恢复再到 NapCat WebUI 扫码登录。"
+)
+# Contract with scripts/napcat_autorestart.py (host cron): we write the status file
+# atomically every heartbeat, it writes one JSON file per alert event for us to send.
+_DATA_DIR = Path(__file__).resolve().parents[2] / "data"
+STATUS_FILE = _DATA_DIR / "qq_status.json"
+AUTORESTART_EVENTS_DIR = _DATA_DIR / "napcat_autorestart" / "events"
 
 _tg_bots = getattr(config, "telegram_bots", None)
 if _tg_bots:
@@ -41,6 +56,9 @@ _pending: dict[str, asyncio.Task] = {}
 # Delivery is tracked per alert type until the account is confirmed online.
 _reported: dict[str, set[str]] = {}
 _checking: set[str] = set()
+# Start of the current confirmed-offline outage (epoch seconds); survives bot restarts via STATUS_FILE.
+_offline_since: float | None = None
+_undeletable_events: set[str] = set()  # handled event files we could not delete; never resend them
 # strong references to fire-and-forget tasks, so the event loop cannot collect
 # them mid-flight (asyncio only keeps weak references to running tasks)
 _background_tasks: set[asyncio.Task] = set()
@@ -100,9 +118,10 @@ async def _verify_login_after_reconnect(bot: QQBot, bot_id: str):
     await _check_qq_status(bot, bot_id)
 
 
-async def _check_qq_status(bot: QQBot, bot_id: str):
+async def _check_qq_status(bot: QQBot, bot_id: str) -> bool | None:
+    """Alert on a confirmed or unknown offline state; return online (None when unknown)."""
     if bot_id in _checking or bot_id in _pending or get_bots().get(bot_id) is not bot:
-        return
+        return None
     _checking.add(bot_id)
     try:
         try:
@@ -115,42 +134,155 @@ async def _check_qq_status(bot: QQBot, bot_id: str):
             online = None
 
         if bot_id in _pending or get_bots().get(bot_id) is not bot:
-            return
+            return None
         if online is True:
             if _reported.pop(bot_id, None):
                 logger.info(f"[watchdog] QQ bot {bot_id} recovered (heartbeat)")
-            return
+            return True
 
         ts = datetime.now().strftime("%H:%M:%S")
         if online is False:
             await _notify_once(
                 bot_id, "account_offline", "QQ 账号已掉线",
-                "NapCat 已确认账号离线，请在 NapCat WebUI 重新登录。", ts,
+                f"NapCat 已确认账号离线。\n{RECOVERY_STEPS}", ts,
             )
         else:
             await _notify_once(
                 bot_id, "status_unknown", "QQ 在线状态暂不可确认",
                 "NapCat 未返回可用的在线状态，请检查账号和连接。", ts,
             )
+        return online
     finally:
         _checking.discard(bot_id)
+
+
+def _record_status(online: bool | None, now: float | None = None) -> None:
+    """Atomically publish {online, offline_since, heartbeat_at} for the host autorestart cron."""
+    global _offline_since
+    now = time.time() if now is None else now
+    if online is True:
+        _offline_since = None
+    elif online is False and _offline_since is None:
+        _offline_since = now
+    payload = {"online": online, "offline_since": _offline_since, "heartbeat_at": now}
+    try:
+        STATUS_FILE.parent.mkdir(parents=True, exist_ok=True)
+        tmp = STATUS_FILE.with_name(f".{STATUS_FILE.name}.tmp")
+        tmp.write_text(json.dumps(payload))
+        os.replace(tmp, STATUS_FILE)
+    except OSError as error:
+        logger.warning(f"[watchdog] cannot write {STATUS_FILE.name}: {type(error).__name__}")
+
+
+def _load_offline_since() -> float | None:
+    """Keep the outage start across bot restarts, so one outage stays one outage for the cron."""
+    try:
+        data = json.loads(STATUS_FILE.read_text())
+    except (OSError, ValueError):
+        return None
+    if not isinstance(data, dict) or data.get("online") is True:
+        return None
+    value = data.get("offline_since")
+    return value if isinstance(value, (int, float)) and not isinstance(value, bool) else None
+
+
+def _autorestart_alert(event: dict) -> str:
+    kind, at, since = event["kind"], float(event["at"]), event.get("offline_since")
+    minutes = int((at - since) // 60) if isinstance(since, (int, float)) else None
+    offline = f"QQ 账号已离线 {minutes} 分钟。" if minutes is not None else ""
+    if kind == "restarted":
+        title = "QQ 掉线：已自动重启 napcat"
+        detail = (f"{offline}已自动执行 docker restart napcat，约 20 秒后会自动重新登录"
+                  f"（今天第 {event['restarts_today']}/{event['daily_limit']} 次）。10 分钟后仍离线会再告警。")
+    elif kind == "budget_exhausted":
+        title = "QQ 掉线：自动重启已达上限，需要人工处理"
+        detail = (f"{offline}今天已自动重启 {event['restarts_today']} 次，达到每日上限"
+                  f" {event['daily_limit']} 次，本次不再自动重启。\n{RECOVERY_STEPS}")
+    elif kind == "still_offline":
+        title = "QQ 自动重启后仍离线，需要人工处理"
+        detail = "自动重启 napcat 已过 10 分钟，账号仍未恢复在线，可能需要扫码。请到 NapCat WebUI 扫码登录。"
+    elif kind == "restart_failed":
+        title = "QQ 掉线：自动重启 napcat 失败，需要人工处理"
+        detail = f"{offline}docker restart napcat 执行失败（退出码 {event['exit_code']}）。\n{RECOVERY_STEPS}"
+    else:
+        raise KeyError(kind)
+    account = os.getenv("ACCOUNT", "").strip() or "QQ"
+    return f"⚠️ {title}\n账号：{account}\n时间：{datetime.fromtimestamp(at).strftime('%H:%M:%S')}\n\n{detail}"
+
+
+def _discard_event(path: Path) -> None:
+    try:
+        path.unlink(missing_ok=True)
+    except OSError as error:
+        _undeletable_events.add(path.name)
+        logger.warning(f"[watchdog] cannot delete autorestart event {path.name}: {type(error).__name__}")
+
+
+async def _deliver_autorestart_events() -> None:
+    """Send the host cron's alert events in order; keep a file until Telegram accepts it."""
+    try:
+        paths = sorted(AUTORESTART_EVENTS_DIR.glob("*.json"))
+    except OSError:
+        return
+    for path in paths:
+        if path.name in _undeletable_events:
+            continue
+        try:
+            text = _autorestart_alert(json.loads(path.read_text()))
+        except (OSError, ValueError, KeyError, TypeError, OverflowError) as error:
+            logger.warning(f"[watchdog] dropping unreadable autorestart event {path.name}: {type(error).__name__}")
+            _discard_event(path)
+            continue
+        if not await _send_tg(text):
+            return  # retried on the next heartbeat
+        _discard_event(path)
+        logger.info(f"[watchdog] autorestart alert sent: {path.name}")
 
 
 async def _heartbeat_loop():
     """
     Periodically check all connected QQ bots to detect cases where NapCat
-    keeps the WebSocket alive but the QQ account is actually kicked/invalid.
+    keeps the WebSocket alive but the QQ account is actually kicked/invalid,
+    publish the status file, and send the host autorestart cron's alerts.
     """
     while True:
         await asyncio.sleep(HEARTBEAT_INTERVAL)
-        bots = get_bots()
-        for bot_id, bot in list(bots.items()):
+        online = None
+        for bot_id, bot in list(get_bots().items()):
+            # ponytail: one status file for the one QQ account; per-account files if a second account is added
             if isinstance(bot, QQBot):
-                await _check_qq_status(bot, bot_id)
+                online = await _check_qq_status(bot, bot_id)
+        _record_status(online)
+        await _deliver_autorestart_events()
+
+
+def _is_bot_offline(event: NoticeEvent) -> bool:
+    return event.notice_type == "bot_offline"
+
+
+bot_offline_notice = on_notice(rule=_is_bot_offline, priority=1, block=False)
+
+
+@bot_offline_notice.handle()
+async def on_bot_offline(bot: QQBot, event: NoticeEvent):
+    """NapCat pushes bot_offline when QQ drops the login; alert without waiting for the heartbeat."""
+    reason = next(
+        (text.strip() for text in (getattr(event, "message", None), getattr(event, "tag", None))
+         if isinstance(text, str) and text.strip()),
+        "登录已失效",
+    )
+    logger.warning(f"[watchdog] QQ bot {bot.self_id} bot_offline notice: {reason}")
+    _record_status(False)
+    await _notify_once(
+        bot.self_id, "account_offline", "QQ 账号已掉线",
+        f"原因：{reason}\n{RECOVERY_STEPS}", datetime.now().strftime("%H:%M:%S"),
+    )
 
 
 @driver.on_startup
 async def start_heartbeat():
+    global _offline_since
+    _offline_since = _load_offline_since()
     _spawn_task(_heartbeat_loop())
     logger.info(f"[watchdog] heartbeat started, interval={HEARTBEAT_INTERVAL}s")
     account = os.getenv("ACCOUNT", "").strip()

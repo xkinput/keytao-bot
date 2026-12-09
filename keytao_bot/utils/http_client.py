@@ -17,6 +17,7 @@ import hmac
 import ipaddress
 import json
 import os
+import random
 import secrets
 import socket
 import time
@@ -40,6 +41,9 @@ _EXTERNAL_TIMEOUT = 12.0
 _EXTERNAL_FETCH_CONCURRENCY = 8
 
 _KEYTAO_RETRYABLE_STATUS = frozenset({408, 425, 429, 500, 502, 503, 504})
+# A server asking for a longer pause than this is not retried in-call: every
+# caller runs under a seconds-scale budget, so the response is returned as-is.
+_MAX_RETRY_AFTER_SECONDS = 5.0
 # Methods whose repetition is safe by definition. Everything else must opt in
 # via ``idempotent=True`` before a failed attempt is replayed.
 _IDEMPOTENT_METHODS = frozenset({"GET", "HEAD", "OPTIONS"})
@@ -172,6 +176,23 @@ EXTERNAL_USER_AGENT = (
     "AppleWebKit/537.36 (KHTML, like Gecko) "
     "Chrome/123.0.0.0 Safari/537.36"
 )
+
+# Wikimedia's User-Agent policy (meta.wikimedia.org/wiki/User-Agent_policy)
+# throttles browser-spoofing agents from cloud IPs with HTTP 429 and asks bots
+# to identify themselves with a contact URL. Other hosts keep the browser UA:
+# search engines may serve a bot UA differently.
+WIKIMEDIA_USER_AGENT = (
+    "KeyTaoBot/1.0 (https://github.com/xkinput/keytao-bot) python-httpx"
+)
+_WIKIMEDIA_DOMAINS = ("wikipedia.org", "wikimedia.org", "wiktionary.org", "wikidata.org")
+
+
+def is_wikimedia_host(host: Optional[str]) -> bool:
+    normalized = (host or "").lower().rstrip(".")
+    return any(
+        normalized == domain or normalized.endswith("." + domain)
+        for domain in _WIKIMEDIA_DOMAINS
+    )
 
 _keytao_client: Any = None
 _external_client: Any = None
@@ -334,6 +355,43 @@ class KeytaoApiError(Exception):
         self.status_code = status_code
 
 
+class HostCooldownError(TimeoutError):
+    """A host is backing off, so no request was sent.
+
+    Subclasses ``TimeoutError`` so lookups keep classifying it as
+    ``timed_out`` (unavailable), never as a terminal "page absent".
+    """
+
+
+def retry_after_seconds(response: Any) -> Optional[float]:
+    """Parse ``Retry-After`` (delta-seconds or HTTP-date); ``None`` if absent."""
+    headers = getattr(response, "headers", None)
+    try:
+        raw = str(
+            headers.get("retry-after") or headers.get("Retry-After") or ""
+        ).strip() if headers is not None else ""
+    except Exception:
+        return None
+    if not raw:
+        return None
+    try:
+        return max(0.0, float(raw))
+    except ValueError:
+        pass
+    from datetime import timezone
+    from email.utils import parsedate_to_datetime
+
+    try:
+        when = parsedate_to_datetime(raw)
+    except (TypeError, ValueError, IndexError):
+        return None
+    if when is None:
+        return None
+    if when.tzinfo is None:
+        when = when.replace(tzinfo=timezone.utc)
+    return max(0.0, when.timestamp() - time.time())
+
+
 async def request_with_retries(
     request_call: Callable[[], Awaitable[Any]],
     *,
@@ -366,12 +424,15 @@ async def request_with_retries(
     retryable_statuses = frozenset(retry_statuses)
     additional_retry_exceptions = tuple(retry_exceptions)
 
-    async def wait_before_retry(attempt: int, reason: str) -> None:
+    async def wait_before_retry(attempt: int, reason: str, minimum: float = 0.0) -> None:
         logger.info(
             f"[http_client] retry {attempt}/{attempts - 1} "
             f"{normalized_method} {url}: {reason}"
         )
-        await asyncio.sleep(0.5 * (2 ** (attempt - 1)))
+        # Jitter keeps concurrent callers that failed together from retrying
+        # in lockstep against the same host.
+        backoff = 0.5 * (2 ** (attempt - 1)) * random.uniform(0.5, 1.5)
+        await asyncio.sleep(max(minimum, backoff))
 
     for attempt in range(1, attempts + 1):
         try:
@@ -408,7 +469,10 @@ async def request_with_retries(
             and status_code in retryable_statuses
             and attempt < attempts
         ):
-            await wait_before_retry(attempt, f"HTTP {status_code}")
+            retry_after = retry_after_seconds(response)
+            if retry_after is not None and retry_after > _MAX_RETRY_AFTER_SECONDS:
+                return response
+            await wait_before_retry(attempt, f"HTTP {status_code}", retry_after or 0.0)
             continue
         return response
 
@@ -988,6 +1052,10 @@ async def guarded_fetch(
         request_headers = dict(_IDENTITY_ENCODING)
         if headers:
             request_headers.update(headers)
+        if is_wikimedia_host(parsed.hostname) and not any(
+            name.lower() == "user-agent" for name in request_headers
+        ):
+            request_headers["User-Agent"] = WIKIMEDIA_USER_AGENT
         request_headers["Host"] = host_header
 
         async with external_fetch_semaphore():

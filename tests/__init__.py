@@ -43,6 +43,7 @@ _DISCOVERY = (
     ('tests.test_community_vote', ()),
     ('tests.test_dictionary_status', ()),
     ('tests.test_encoding_retry', ()),
+    ('tests.test_evidence_reliability', ()),
     ('tests.test_github_sync_notification', ()),
     ('tests.test_glm_orchestrator', ()),
     ('tests.test_readings_and_flykeys', ('tests.test_readings_and_flykeys.ExplicitAddHotfixTests',)),
@@ -147,6 +148,8 @@ _DISCOVERY = (
     ('tests.test_intent_gate', ()),
     ('tests.test_delete_gap_rule', ()),
     ('tests.test_delete_meaning_confirm', ()),
+    ('tests.test_qq_watchdog', ()),
+    ('tests.test_napcat_autorestart', ()),
 )
 
 
