@@ -146,6 +146,8 @@ _DISCOVERY = (
     ('tests.test_add_and_select', ('tests.test_add_and_select.SelectionCommandTests',)),
     ('tests.test_intent_batch_a', ()),
     ('tests.test_intent_gate', ()),
+    ('tests.test_qq_watchdog', ()),
+    ('tests.test_napcat_autorestart', ()),
 )
 
 
