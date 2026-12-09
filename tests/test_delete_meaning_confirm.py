@@ -114,7 +114,7 @@ class DeleteMeaningConfirmTests(DeleteGapFixture):
                 self.assertEqual(self.queries(), ['"和马" 百度百科 OR 维基百科'])
         self.assertEqual(self.http.writes, [])
 
-    async def test_gap_prompt_carries_meaning_and_copied_delete_is_not_asked_again(self):
+    async def test_gap_prompt_explains_and_the_copied_delete_still_asks_once(self):
         from tests.helpers import raw_operation
 
         self.http.entries.append({"word": "河马", "code": "hemsu", "type": "Phrase", "weight": 100})
@@ -122,6 +122,7 @@ class DeleteMeaningConfirmTests(DeleteGapFixture):
         reply = await self.chat_delete()
         self.assertIn("删除「和马」后 hems 会变成空码", reply)
         self.assertIn(f"「和马」释义：{MEANING}", reply)
+        self.assertNotIn("回复「确认」", reply)
         self.assertEqual(self.http.writes, [], reply)
 
         await self.turn("删除 河马 hemsu；添加 河马 hems", self.bot.last_id, raw=raw_operation(
@@ -129,27 +130,28 @@ class DeleteMeaningConfirmTests(DeleteGapFixture):
         ))
         self.assertNotIn("释义", self.replay.last_response)
         await self.turn("确认", self.bot.last_id)
+        # The refusal was not the confirmation, so the copied delete gets the one meaning card.
         await self.turn("删词 和马 hems", self.bot.last_id, raw=raw_operation(
             op="delete", operands=["和马"], codes=["hems"],
         ))
-        self.assertNotIn("释义", self.replay.last_response)
+        self.assertIn(f"「和马」释义：{MEANING}", self.replay.last_response)
+        self.assertEqual(self.written(), [("Delete", "河马", "hemsu"), ("Create", "河马", "hems")],
+                         self.replay.last_response)
+        await self.turn("确认", self.bot.last_id)
         self.assertEqual(
             self.written(),
             [("Delete", "河马", "hemsu"), ("Create", "河马", "hems"), ("Delete", "和马", "hems")],
             self.replay.last_response,
         )
-        self.assertEqual(self.queries(), ['"和马" 百度百科 OR 维基百科'])
 
-    async def test_gap_prompt_only_counts_once_the_offered_word_fills_the_code(self):
+    async def test_filling_the_gap_with_another_word_in_one_batch_still_asks(self):
         from tests.helpers import raw_operation
 
         self.http.entries.append({"word": "河马", "code": "hemsu", "type": "Phrase", "weight": 100})
         self.search.return_value = hits()
-        await self.chat_delete()
-        # hems gains a word the prompt never offered, so the earlier prompt is not consent.
-        self.http.entries.append({"word": "和吗", "code": "hems", "type": "Phrase", "weight": 101})
-        await self.turn("删词 和马 hems", self.bot.last_id, raw=raw_operation(
-            op="delete", operands=["和马"], codes=["hems"],
+        self.assertIn("会变成空码", await self.chat_delete())
+        await self.turn("用和吗替换 hems 的和马", self.bot.last_id, raw=raw_operation(
+            op="move", operands=["和马", "和吗"], codes=["hems"], relation="replace", refers_to_pending=False,
         ))
         self.assertIn(f"「和马」释义：{MEANING}", self.replay.last_response)
         self.assertEqual(self.http.writes, [], self.replay.last_response)
@@ -210,7 +212,6 @@ class BotResolvedDeleteMeaningTests(unittest.IsolatedAsyncioTestCase):
         self.enterContext(patch.object(TOOLS, "_lookup_delete_meaning", AsyncMock(
             side_effect=lambda word: ("found", f"{word}是一个词。"),
         ), create=True))
-        getattr(TOOLS, "_shown_delete_meanings", {}).clear()
 
     async def test_code_target_replacement_does_not_ask_about_the_resolved_occupant(self):
         from tests.helpers import b24_displace_CODES, b24_displace_WORD, raw_operation

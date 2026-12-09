@@ -68,7 +68,6 @@ class DeleteGapFixture(unittest.IsolatedAsyncioTestCase):
         self.actor = self.replay.author.actor_id
         self.search = AsyncMock(return_value=keytao_review._LookupResults([]))
         self.enterContext(patch.object(keytao_review, "_search_web", self.search))
-        getattr(TOOLS, "_shown_delete_meanings", {}).clear()
 
     def posted(self, suffix):
         return [body for method, path, body in self.http.requests if method == "POST" and path.endswith(suffix)]
@@ -236,6 +235,20 @@ class DeleteGapRuleTests(DeleteGapFixture):
         result = await self.delete(word="inter", code="inter", phrase_type="English")
         self.assertIs(result.get("gapFillRequired"), True, result)
         self.assertIn("删除 international international；添加 international inter", result["message"])
+
+    async def test_every_storable_code_shape_is_checked(self):
+        for phrase_type, short, longer in (
+            ("English", "communication", "communications"),
+            ("Symbol", ";g", ";gh"),
+        ):
+            with self.subTest(phrase_type):
+                self.http.entries = [
+                    {"word": short, "code": short, "type": phrase_type, "weight": 100},
+                    {"word": longer, "code": longer, "type": phrase_type, "weight": 100},
+                ]
+                result = await self.delete(word=short, code=short, phrase_type=phrase_type)
+                self.assertIs(result.get("gapFillRequired"), True, result)
+                self.assertEqual([row["code"] for row in result["gapFills"][0]["candidates"]], [longer])
 
     async def test_only_the_deleted_entry_under_its_prefix_is_allowed(self):
         self.http.entries = [{"word": "和马", "code": "hems", "type": "Phrase", "weight": 100}]

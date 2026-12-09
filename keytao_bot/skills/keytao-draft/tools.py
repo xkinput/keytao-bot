@@ -15,7 +15,7 @@ import unicodedata
 from urllib.parse import quote, urlparse
 import httpx
 from collections import OrderedDict
-from typing import Dict, FrozenSet, List, Optional, Tuple
+from typing import Dict, List, Optional, Tuple
 from nonebot.log import logger
 
 from keytao_bot.utils import http_client, keytao_review, review_flags
@@ -1679,17 +1679,14 @@ def _pure_delete_gaps(items: List[Dict]) -> Dict[str, List[Dict]]:
     }
     gaps: Dict[str, List[Dict]] = {}
     for _action, word, _old_word, code, phrase_type in _explicit_delete_rows(items):
-        if code not in placed_codes and re.fullmatch(r"[a-z]{1,12}", code):
+        # keytao-next CODE_PATTERN and MAX_CODE_LENGTH_ANY_TYPE: English runs to 20, Symbol/Link start with ;.
+        if code not in placed_codes and len(code) <= 20 and re.fullmatch(r";{1,2}|;?[a-z]+", code):
             gaps.setdefault(code, []).append({"word": word, "code": code, "type": phrase_type})
     return gaps
 
 
 DELETE_MEANING_WARNING = "delete_meaning"
 _DELETE_MEANING_TIMEOUT_SECONDS = 8.0
-_SHOWN_MEANING_TTL_SECONDS = 1800.0
-# ponytail: process-local, so a restart asks once more; move into the pending store if that matters.
-# (platform, id, type, code, word) -> (expiry, words the gap prompt offered to move into the code)
-_shown_delete_meanings: Dict[Tuple[str, str, str, str, str], Tuple[float, FrozenSet[str]]] = {}
 
 
 async def _lookup_delete_meaning(word: str) -> Tuple[str, str]:
@@ -1743,43 +1740,12 @@ def _plain_meaning_note(note: str) -> Optional[str]:
         return None
 
 
-def _remember_shown_meanings(platform: str, platform_id: str, gaps: List[Dict]) -> None:
-    now = time.monotonic()
-    for key in [key for key, (expires, _offered) in _shown_delete_meanings.items() if expires <= now]:
-        del _shown_delete_meanings[key]
-    for gap in gaps:
-        offered = frozenset(row["word"] for row in gap["candidates"])
-        for row in gap["deleted"]:
-            key = (platform, platform_id, row["type"], row["code"], row["word"])
-            _shown_delete_meanings[key] = (now + _SHOWN_MEANING_TTL_SECONDS, offered)
-
-
-def _forget_unfollowed_meanings(platform: str, platform_id: str, items: List[Dict]) -> None:
-    """The prompt only counts as seen once the code holds a word it offered; any other fill asks again."""
-    rows = [_gap_item_fields(item) for item in items if isinstance(item, dict)]
-    placed = {(code, word) for action, word, _old, code, _type in rows if action in {"Create", "Change"}}
-    for action, word, _old, code, phrase_type in rows:
-        key = (platform, platform_id, phrase_type, code, word)
-        if action == "Delete" and key in _shown_delete_meanings and not any(
-            (code, offered) in placed for offered in _shown_delete_meanings[key][1]
-        ):
-            del _shown_delete_meanings[key]
-
-
-async def _attach_delete_meaning_warnings(
-    platform: str, platform_id: str, items: List[Dict], data: Dict,
-) -> None:
+async def _attach_delete_meaning_warnings(items: List[Dict], data: Dict) -> None:
     """Hold an explicit delete for one confirmation when its word has, or may have, a meaning."""
     if data.get("requiresConfirmation") is not True:
         return
-    now = time.monotonic()
     resolved = bot_resolved_deletes.get()
-    rows = [
-        row for row in _explicit_delete_rows(items)
-        if (row[1], row[3]) not in resolved
-        # Single use: the gap prompt showed this meaning once and the copied command consumes it.
-        and _shown_delete_meanings.pop((platform, platform_id, row[4], row[3], row[1]), (0.0, None))[0] <= now
-    ]
+    rows = [row for row in _explicit_delete_rows(items) if (row[1], row[3]) not in resolved]
     notes = await _delete_meaning_notes(rows) if rows else {}
     warnings = [
         {
@@ -1995,14 +1961,12 @@ async def _gap_fill_guard(
     if checked.get("success") is not True:
         return _inject_known_batch_url({"success": False, "message": f"{checked['message']}；本次未写入。"}, batch_id)
     if not checked["gaps"]:
-        _forget_unfollowed_meanings(platform, platform_id, [*draft_items, *items])
         return None
     deleted = [row for gap in checked["gaps"] for row in gap["deleted"]]
     meanings = await _delete_meaning_notes(
         [("Delete", row["word"], "", row["code"], row["type"]) for row in deleted]
     )
-    # Copying the offered move, then the delete, is the consent; do not ask about the meaning again.
-    _remember_shown_meanings(platform, platform_id, checked["gaps"])
+    # The refusal explains the meaning but is not the confirmation; the copied delete gets its own card.
     return _inject_known_batch_url({
         "success": False,
         "gapFillRequired": True,
@@ -2226,7 +2190,7 @@ async def _keytao_create_phrase_after_pending_check(
                 data = response.json()
                 data.setdefault("batchId", batch_id)
                 if not confirmed:
-                    await _attach_delete_meaning_warnings(platform, platform_id, [item], data)
+                    await _attach_delete_meaning_warnings([item], data)
                 if preview_only and not data.get("requiresConfirmation"):
                     return _inject_known_batch_url({
                         "success": False,
@@ -2252,7 +2216,7 @@ async def _keytao_create_phrase_after_pending_check(
                 data = response.json()
                 data.setdefault("batchId", batch_id)
                 if not confirmed:
-                    await _attach_delete_meaning_warnings(platform, platform_id, [item], data)
+                    await _attach_delete_meaning_warnings([item], data)
                 logger.info(f"[keytao_create_phrase] API response (400): {json.dumps(data, ensure_ascii=False)}")
                 # Attach draft snapshot so AI can report current state even when this item has a warning
                 if data.get("requiresConfirmation"):
@@ -5598,7 +5562,7 @@ async def _keytao_batch_add_to_draft_after_pending_check(
                 data["draftItems"] = [enrich_pr_item_labels(item) for item in data["draftItems"]]
             data.setdefault("batchId", batch_id)
             if not confirmed:
-                await _attach_delete_meaning_warnings(platform, platform_id, valid_items, data)
+                await _attach_delete_meaning_warnings(valid_items, data)
             if collision_replanned:
                 data["collisionReplanned"] = True
                 data["effectiveItems"] = [dict(item) for item in valid_items]
