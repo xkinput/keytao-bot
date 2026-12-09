@@ -7,6 +7,7 @@ from typing import Any, Callable, Dict, List, Mapping, Optional, Tuple
 
 from nonebot.log import logger
 
+from keytao_bot.utils.intent_gate import intent_gate
 from keytao_bot.utils.observability import observe_tool_call
 from keytao_bot.utils.pending_confirmation import (
     advertised_batch_assent_verb,
@@ -1505,7 +1506,7 @@ class ToolExecutor:
         from .authorization_grammar import looks_like_mutation_grammar_gap
 
         message = context.current_message or ""
-        if (
+        if not intent_gate(message, None, None, rule="G6.bridge_grammar_gap", outcome="pass" if (
             tool_name not in MUTATING_TOOL_NAMES
             or policy_error.get("blockReason") != BLOCK_REASON_VERB_NOT_MATCHED
             or context.attachment_context
@@ -1516,7 +1517,7 @@ class ToolExecutor:
             # a same-turn candidate capability. Keep other S58 families literal.
             or (not re.search(r"[a-z]{1,12}", message, re.IGNORECASE)
                 and tool_name not in {"keytao_create_phrase", "keytao_batch_add_to_draft"})
-        ):
+        ) else "rewrite").rewritten:
             return None
         refusal = {
             "success": False, "policyBlocked": True,
@@ -2090,7 +2091,9 @@ class ToolExecutor:
         batch_size_error = _validate_batch_size(tool_name, arguments)
         if batch_size_error:
             return batch_size_error
-        if context.preserve_pending and tool_name in MUTATING_TOOL_NAMES:
+        if context.preserve_pending and tool_name in MUTATING_TOOL_NAMES and intent_gate(
+            context.current_message, None, None, rule="G8.released_ticket_no_writes", outcome="veto",
+        ).vetoed:
             return policy_block(
                 BLOCK_REASON_PRESERVE_PENDING,
                 "当前还有待确认的操作，请先处理或取消，本次未写入。",
@@ -2121,6 +2124,7 @@ class ToolExecutor:
                 missing=["trustedBatchId"],
                 requestedBatchId=requested_batch[:64],
             )
+        # W6 write safety, not an intent rule: untrusted turns never write.
         if not context.writes_allowed and tool_name in MUTATING_TOOL_NAMES:
             if context.attachment_context:
                 return policy_block(
@@ -2175,7 +2179,10 @@ class ToolExecutor:
         if (
             message
             and tool_name in MUTATING_TOOL_NAMES
-            and not message_authorizes_mutation(message)
+            and intent_gate(
+                message, None, None, rule="G6.execution_verb",
+                outcome="pass" if message_authorizes_mutation(message) else "veto",
+            ).vetoed
         ):
             advertised_verb = advertised_batch_assent_verb(message)
             if advertised_verb:

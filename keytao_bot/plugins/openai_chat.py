@@ -63,6 +63,7 @@ from ..harness.tools import (
     trusted_mutation_source,
 )
 from ..utils.history_store import HistoryGenerationToken, get_history_store
+from ..utils import intent_gate as _intent_gate
 from ..utils.conversational_reply import enforce_conversational_reply
 from ..utils.dictionary_status import dictionary_status_reply
 from ..utils.phrase_history import phrase_history_reply
@@ -1819,7 +1820,10 @@ async def get_ai_response_core(
             )
         )
         mutations_allowed = (
-            not bool(visual_context) and not preserve_pending
+            not bool(visual_context)  # W6 write safety, not an intent rule
+            and not (preserve_pending and _intent_gate.intent_gate(
+                message, None, None, rule="G8.released_ticket_no_writes", outcome="veto",
+            ).vetoed)
             and (
                 message_authorizes_mutation(message)
                 or live_pending_authorizes_mutation
@@ -5713,7 +5717,9 @@ async def _stage_understand_operation_early(ctx: TurnContext) -> bool:
         and draft_operation_coordinator.find_for_actor((ctx.platform, ctx.user_id)) is None
     ):
         bare_words = ()
-    if alternative_words or bare_words:
+    if (alternative_words or bare_words) and _intent_gate.intent_gate(
+        ctx.normalized_message_text, record, None, rule="G10.split_word_query", outcome="rewrite",
+    ).rewritten:
         from ..harness.operation_request import OperationRequest
 
         words = alternative_words or bare_words
@@ -5921,6 +5927,9 @@ async def _stage_understand_operation(ctx: TurnContext) -> bool:
             and validated.op in {"other", "none"} and validated.refers_to_pending is False
             and validated.frame not in {"question", "reported", "negated"}
             and _authorization_grammar.looks_like_mutation_grammar_gap(message)
+            and _intent_gate.intent_gate(
+                message, current_record, validated, rule="G7.mixed_operations_early", outcome="veto",
+            ).vetoed
         ):
             ctx.response = mixed_operation_reply
             remember_conversation(ctx.conv_key, ctx.memory_context, message, ctx.response)
@@ -5963,7 +5972,9 @@ async def _stage_understand_operation(ctx: TurnContext) -> bool:
         # A live card owns bare replies (都要/好嘞/明白), so only look up words without one.
         if candidate_ticket:
             bare_words = ()
-        if bare_words:
+        if bare_words and _intent_gate.intent_gate(
+            message, current_record, validated, rule="G11.bare_lexical_query", outcome="rewrite",
+        ).rewritten:
             words = bare_words
             ctx.operation_request = replace(validated, op="query", operands=words, codes=())
             ctx.semantic_nonwrite_route = "query"
@@ -6067,6 +6078,9 @@ async def _stage_understand_operation(ctx: TurnContext) -> bool:
             owned_ticket and fast_request is not None and fast_request.refers_to_pending
             and fast_request.op in {"confirm", "cancel", "select_candidate", "pending_recode"}
             and validated.op in {"query", "chat", "help"}
+            and _intent_gate.intent_gate(
+                message, current_record, validated, rule="G9.fast_path_answer", outcome="veto",
+            ).vetoed
         ):
             # Model routing cannot release an answer already recognized for this ticket.
             ctx.operation_request = fast_request
@@ -6357,7 +6371,9 @@ async def _stage_understand_operation(ctx: TurnContext) -> bool:
                         )
                         return True
         if model_command:
-            if mixed_operations:
+            if mixed_operations and _intent_gate.intent_gate(
+                message, current_record, validated, rule="G7.mixed_operations", outcome="veto",
+            ).vetoed:
                 ctx.response = mixed_operation_reply
                 remember_conversation(ctx.conv_key, ctx.memory_context, message, ctx.response)
                 await _finish_ai_chat_response(
@@ -8204,7 +8220,10 @@ async def _stage_handle_simple_word_query(ctx: TurnContext) -> bool:
     if getattr(ctx, "semantic_pending_released", False):
         if ctx.response is None and not _is_scheme_concept_question(ctx.normalized_message_text):
             words = _bare_lexical_query_words(ctx.normalized_message_text)
-            if words:
+            if words and _intent_gate.intent_gate(
+                ctx.normalized_message_text, None, ctx.operation_request,
+                rule="G11.bare_lexical_query", outcome="rewrite",
+            ).rewritten:
                 ctx.response = await _chat_commands._prepare_multi_word_query(
                     words, ctx.platform, ctx.user_id, ctx.conv_key, ctx.space_key, ctx.owner_label,
                     preserve_pending=True,

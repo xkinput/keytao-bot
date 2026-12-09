@@ -5,6 +5,7 @@ import re
 from dataclasses import dataclass, replace
 from typing import Any, Dict, List, Optional, Tuple
 
+from keytao_bot.utils.intent_gate import GatedPattern, intent_gate, veto_on_match
 from keytao_bot.utils import review_flags
 from keytao_bot.utils.pending_confirmation import (
     ADD_OPERATION_VERB_FORMS,
@@ -466,6 +467,12 @@ _NON_LEXICAL_PROSE_FRAGMENT_RE = re.compile(
 
 
 def is_interrogative_message(message: str) -> bool:
+    """Gated entry; the rule body is ``_is_interrogative_message_rule``."""
+    hit = _is_interrogative_message_rule(message)
+    return intent_gate(message, None, None, rule="G5.interrogative", outcome="veto" if hit else "pass").vetoed
+
+
+def _is_interrogative_message_rule(message: str) -> bool:
     """Recognize turns whose actionable content is only a question."""
     source = str(message or "").strip()
     return bool(
@@ -999,7 +1006,7 @@ def parse_pending_positional_add(message: str) -> Optional[PendingPositionalAdd]
     ).strip()
     if (
         not source
-        or re.search(r"[?？\"'“”‘’『』]", source)
+        or veto_on_match("G3.positional_add", r"[?？\"'“”‘’『』]", source)
         or _NEGATIVE_MODAL_RE.search(source)
         or _NEGATED_NON_POSITIONAL_MUTATION_RE.search(source)
         or _POSITIONAL_REPORTED_CONTEXT_RE.search(source)
@@ -1206,7 +1213,7 @@ def _safe_whole_entry_command_source(message: str) -> str:
     ).strip()
     if (
         not source
-        or re.search(r"[?？\"'“”‘’『』]", source)
+        or veto_on_match("G3.whole_entry_command", r"[?？\"'“”‘’『』]", source)
         or _NEGATIVE_MODAL_RE.search(source)
         or _NEGATED_NON_POSITIONAL_MUTATION_RE.search(source)
         or _has_standalone_negation_before_mutation(source)
@@ -1723,7 +1730,7 @@ def contextual_front_preference_matches(
     if (
         not expected
         or not source
-        or re.search(r"[?？\"'“”‘’「」『』]", source)
+        or veto_on_match("G3.front_preference", r"[?？\"'“”‘’「」『』]", source)
         or _CONTEXTUAL_FRONT_PREFERENCE_NEGATION_RE.search(source)
         or _POSITIONAL_REPORTED_CONTEXT_RE.match(source)
         or _DATA_CONTEXT_RE.match(source)
@@ -2301,10 +2308,10 @@ _RECORD_ANALYSIS_TRANSLATION = str.maketrans({
     "備": "备",
     "註": "注",
 })
-_NEGATIVE_MODAL_RE = re.compile(
+_NEGATIVE_MODAL_RE = GatedPattern("G5.negative_modal", re.compile(
     r"(?:不要|别|不|无需|不用|禁止|不得|请勿|不予|严禁|不许|不可|不能|"
     r"切勿|拒绝|莫)"
-)
+))
 _CLAUSE_BOUNDARY_RE = re.compile(r"[。！？!?;；\n]")
 _ACTION_TOKENS = {
     "Create": re.compile(ADD_OPERATION_VERB_PATTERN),
@@ -2550,12 +2557,17 @@ def trusted_mutation_source(message: str) -> str:
         # A span is untrusted when its frame says so, or when it spells out a
         # whole command rather than an entry.
         quoted_content = match.group(0)[1:-1]
+        blank = bool(
+            _UNTRUSTED_QUOTE_PREFIX_RE.search(prefix)
+            or _quoted_span_is_command(quoted_content)
+        )
+        decision = intent_gate(
+            message, None, None, rule="G4.trusted_mutation_source",
+            outcome="rewrite" if blank else "pass",
+        )
         pieces.append(
             " " * (match.end() - match.start())
-            if (
-                _UNTRUSTED_QUOTE_PREFIX_RE.search(prefix)
-                or _quoted_span_is_command(quoted_content)
-            )
+            if decision.rewritten
             else match.group(0)
         )
         cursor = match.end()
@@ -3322,6 +3334,12 @@ def _is_quoted_compound_entry_command(source: str) -> bool:
 
 
 def message_authorizes_mutation(message: str) -> bool:
+    """Gated entry; the rule body is ``_message_authorizes_mutation_rule``."""
+    authorized = _message_authorizes_mutation_rule(message)
+    return not intent_gate(message, None, None, rule="G5.message_authorizes_mutation", outcome="pass" if authorized else "veto").vetoed
+
+
+def _message_authorizes_mutation_rule(message: str) -> bool:
     """Accept write authority only from the current user's explicit raw text."""
     # Resolve through the legacy re-export so existing patch targets keep the
     # same effect after this mechanical module move.
@@ -3625,6 +3643,12 @@ def parse_reviewed_multi_word_selection(
 
 
 def looks_like_mutation_grammar_gap(message: str) -> bool:
+    """Gated entry; the rule body is ``_looks_like_mutation_grammar_gap_rule``."""
+    hit = _looks_like_mutation_grammar_gap_rule(message)
+    return intent_gate(message, None, None, rule="G5.mutation_grammar_gap", outcome="veto" if hit else "pass").vetoed
+
+
+def _looks_like_mutation_grammar_gap_rule(message: str) -> bool:
     """Flag a positive write-shaped turn after authorization already failed."""
     raw = normalize_mutation_command_source(message).rstrip("。.!！").strip()
     if has_numbered_replacement_clause(raw):
