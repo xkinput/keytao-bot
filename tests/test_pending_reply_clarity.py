@@ -316,6 +316,7 @@ class PendingReplyClarityTests(unittest.IsolatedAsyncioTestCase):
         cases = (
             ("confirm form", "确认并提交", True),   # the card's own confirm-and-submit answer
             ("cancel form", "撤销", True),           # answers the card like 取消
+            ("named confirm", "确认顺延", True),     # names this card's operation
             ("question", "荷马怎么打？", True),
             ("chat route", "加词 盖亚 ghys", False),  # released as a question/chat, not a new command
         )
