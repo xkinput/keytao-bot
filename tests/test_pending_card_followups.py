@@ -16,6 +16,7 @@ from keytao_bot.harness.state import (
     PendingAddWord,
     PendingToolConfirm,
 )
+from keytao_bot.harness.semantic_parser import SemanticParse
 
 
 ChatMemoryContext = harness.ChatMemoryContext
@@ -238,7 +239,7 @@ class PendingCardFollowupTests(unittest.IsolatedAsyncioTestCase):
             patch.object(self.chat, "AsyncOpenAI", return_value=client),
             patch.object(self.chat, "get_history", return_value=ctx.history),
             patch.object(self.commands, "_try_handle_explicit_order_reorder_command", reorder_mock),
-            patch("keytao_bot.harness.semantic_parser.parse_operation", AsyncMock(return_value=raw_tweak)),
+            patch("keytao_bot.harness.semantic_parser.parse_operation", AsyncMock(return_value=SemanticParse.from_raw(raw_tweak))),
         ):
             self.assertTrue(await self.chat._stage_understand_operation_early(ctx))
 
@@ -292,7 +293,7 @@ class PendingCardFollowupTests(unittest.IsolatedAsyncioTestCase):
             patch.object(self.chat, "get_history", return_value=ctx.history),
             patch.object(self.chat, "to_me", return_value=AsyncMock(return_value=True)),
             patch.object(self.chat, "get_ai_response_core", ai_mock),
-            patch("keytao_bot.harness.semantic_parser.parse_operation", AsyncMock(return_value=raw_question)),
+            patch("keytao_bot.harness.semantic_parser.parse_operation", AsyncMock(return_value=SemanticParse.from_raw(raw_question))),
         ):
             self.assertFalse(await self.chat._stage_understand_operation_early(ctx))
             self.assertTrue(ctx.semantic_pending_released)

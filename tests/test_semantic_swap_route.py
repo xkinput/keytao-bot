@@ -16,6 +16,7 @@ from keytao_bot.harness.state import (
     PendingAddWord,
     PendingToolConfirm,
 )
+from keytao_bot.harness.semantic_parser import SemanticParse
 
 
 class SemanticSwapRouteTests(unittest.IsolatedAsyncioTestCase):
@@ -327,7 +328,7 @@ class SemanticSwapRouteTests(unittest.IsolatedAsyncioTestCase):
         async def blocked_parse(*args, **kwargs):
             started.set()
             await release.wait()
-            return self.swap_raw()
+            return SemanticParse.from_raw(self.swap_raw())
 
         with patch("keytao_bot.harness.semantic_parser.parse_operation", side_effect=blocked_parse):
             stage = asyncio.create_task(self.chat._stage_understand_operation(self.ctx))

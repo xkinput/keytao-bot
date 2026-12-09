@@ -22,6 +22,7 @@ from keytao_bot.utils.pending_confirmation import (
     UsageHelpReply,
     is_safe_usage_help_reply,
 )
+from keytao_bot.harness.semantic_parser import SemanticParse
 
 
 ChatMemoryContext = harness.ChatMemoryContext
@@ -157,7 +158,7 @@ class QuestionNotWordAddTests(unittest.IsolatedAsyncioTestCase):
             patch.object(self.commands, "call_tool_function", tool_mock),
             patch.object(self.chat, "to_me", return_value=AsyncMock(return_value=False)),
             patch.object(self.chat, "get_ai_response_core", AsyncMock(return_value=ai_answer)) as ai_mock,
-            patch("keytao_bot.harness.semantic_parser.parse_operation", AsyncMock(return_value=None)),
+            patch("keytao_bot.harness.semantic_parser.parse_operation", AsyncMock(return_value=SemanticParse.from_raw(None))),
         ):
             for stage in (
                 self.chat._stage_understand_operation_early,
@@ -276,7 +277,7 @@ class QuestionNotWordAddTests(unittest.IsolatedAsyncioTestCase):
                         patch.object(self.chat, "get_group_history_context", return_value=""),
                         patch(
                             "keytao_bot.harness.semantic_parser.parse_operation",
-                            AsyncMock(return_value=semantic_payload),
+                            AsyncMock(return_value=SemanticParse.from_raw(semantic_payload)),
                         ),
                     ):
                         for stage in (
@@ -351,7 +352,7 @@ class QuestionNotWordAddTests(unittest.IsolatedAsyncioTestCase):
                 patch.object(self.routing, "OPENAI_API_KEY", ""),
                 patch.object(self.chat.memory_store, "get_context_block", return_value=""),
                 patch.object(self.chat, "get_group_history_context", return_value=""),
-                patch("keytao_bot.harness.semantic_parser.parse_operation", AsyncMock(return_value=semantic_payload)),
+                patch("keytao_bot.harness.semantic_parser.parse_operation", AsyncMock(return_value=SemanticParse.from_raw(semantic_payload))),
             ):
                 self.assertTrue(await self.chat._stage_understand_operation_early(ctx))
             delivered = self.chat._prepare_user_facing_reply(ctx.response, self.memory)
@@ -414,7 +415,7 @@ class QuestionNotWordAddTests(unittest.IsolatedAsyncioTestCase):
                 patch.object(self.routing, "OPENAI_API_KEY", ""),
                 patch.object(self.chat.memory_store, "get_context_block", return_value=""),
                 patch.object(self.chat, "get_group_history_context", return_value=""),
-                patch("keytao_bot.harness.semantic_parser.parse_operation", AsyncMock(return_value=semantic_payload)),
+                patch("keytao_bot.harness.semantic_parser.parse_operation", AsyncMock(return_value=SemanticParse.from_raw(semantic_payload))),
             ):
                 self.assertTrue(await self.chat._stage_understand_operation_early(ctx))
             delivered = self.chat._prepare_user_facing_reply(ctx.response, self.memory)

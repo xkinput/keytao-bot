@@ -18,6 +18,7 @@ from keytao_bot.harness.state import (
     PendingAddWord,
     PendingToolConfirm,
 )
+from keytao_bot.harness.semantic_parser import SemanticParse
 
 
 class SemanticAddRouteTests(unittest.IsolatedAsyncioTestCase):
@@ -587,7 +588,7 @@ class SemanticAddRouteTests(unittest.IsolatedAsyncioTestCase):
                 payload = self.set_model(("燃面", "晕碳"), ("rfmm", "ywtfo"), confidence=confidence)
                 if confidence is None:
                     payload.pop("confidence")
-                with patch("keytao_bot.harness.semantic_parser.parse_operation", AsyncMock(return_value=payload)):
+                with patch("keytao_bot.harness.semantic_parser.parse_operation", AsyncMock(return_value=SemanticParse.from_raw(payload))):
                     handled, ctx = await self.stage("加词 燃面rfmm 晕碳ywtfo")
                 self.assertTrue(handled, ctx.response)
                 self.assertEqual(self.calls, [])
@@ -612,7 +613,7 @@ class SemanticAddRouteTests(unittest.IsolatedAsyncioTestCase):
                     payload = self.set_model(codes=codes, confidence=confidence)
                     if confidence is None:
                         payload.pop("confidence")
-                    with patch("keytao_bot.harness.semantic_parser.parse_operation", AsyncMock(return_value=payload)):
+                    with patch("keytao_bot.harness.semantic_parser.parse_operation", AsyncMock(return_value=SemanticParse.from_raw(payload))):
                         await self.assert_fallback(message)
 
     async def test_invalid_model_boolean_fields_fail_closed(self):

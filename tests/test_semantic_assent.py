@@ -23,6 +23,7 @@ from keytao_bot.harness.state import (
 from keytao_bot.plugins import chat_routing
 from keytao_bot.utils import community_vote as vote
 from eval.routing.replay_prod_cases import DEFAULT_CASES, Replay, load_cases
+from keytao_bot.harness.semantic_parser import SemanticParse
 
 
 AFFIRMATIVES = (
@@ -97,7 +98,7 @@ class SemanticAdvertisedAnswerTests(unittest.IsolatedAsyncioTestCase):
                 await self.offer(replay)
                 ctx = self.context(replay, "晕碳 添加2")
                 parse = stack.enter_context(patch(
-                    "keytao_bot.harness.semantic_parser.parse_operation", AsyncMock(return_value=raw),
+                    "keytao_bot.harness.semantic_parser.parse_operation", AsyncMock(return_value=SemanticParse.from_raw(raw)),
                 ))
                 self.assertTrue(await replay.chat._stage_understand_operation_early(ctx))
                 parse.assert_not_awaited()
@@ -118,7 +119,7 @@ class SemanticAdvertisedAnswerTests(unittest.IsolatedAsyncioTestCase):
                     stack.enter_context(context)
                 await self.offer(replay)
                 parse = stack.enter_context(patch(
-                    "keytao_bot.harness.semantic_parser.parse_operation", AsyncMock(return_value=raw_operation()),
+                    "keytao_bot.harness.semantic_parser.parse_operation", AsyncMock(return_value=SemanticParse.from_raw(raw_operation())),
                 ))
                 ctx = self.context(replay, message)
                 self.assertTrue(await replay.chat._stage_understand_operation_early(ctx))
@@ -135,7 +136,7 @@ class SemanticAdvertisedAnswerTests(unittest.IsolatedAsyncioTestCase):
             record = replay.store.get_record(replay.author)
             original = copy.deepcopy(record)
             stack.enter_context(patch("keytao_bot.harness.semantic_parser.parse_operation", AsyncMock(
-                return_value=raw_operation(op="chat", operands=[], codes=[], frame="none"),
+                return_value=SemanticParse.from_raw(raw_operation(op="chat", operands=[], codes=[], frame="none")),
             )))
             ctx = self.context(replay, "晕碳 添加2", quoted="Another bot message")
             await replay.chat._stage_understand_operation_early(ctx)

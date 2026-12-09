@@ -148,6 +148,7 @@ _DISCOVERY = (
     ('tests.test_intent_gate', ()),
     ('tests.test_qq_watchdog', ()),
     ('tests.test_napcat_autorestart', ()),
+    ('tests.test_intent_v2', ()),
 )
 
 
