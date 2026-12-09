@@ -5102,7 +5102,12 @@ def _semantic_failure_is_user_visible(
     # because it also reads verbs as words ("加入1，顺延X" → operand 加入).
     if source.startswith("fast_path:") and source != "fast_path:parse_reviewed_selection_command":
         return False
-    if _extract_explicit_reviewed_add_word(message):
+    if (
+        _extract_explicit_reviewed_add_word(message)
+        or _chat_commands._explicit_add_candidate_words(message)
+        or _chat_routing.parse_parenthesised_readings(message)
+        or _chat_routing.parse_literal_phrase_query(message) is not None
+    ):
         return False
     return pending_snapshot is not None or _authorization_grammar.looks_like_mutation_grammar_gap(message)
 
@@ -8779,6 +8784,7 @@ _CHAT_COMPAT_NAMES = (
     "pending_confirmation_prompt_instruction",
     "render_remediation_reply",
     "render_executable_suggestion",
+    "unquote_literal_spans",
     "render_platform_public_links",
     "strip_bare_batch_ids",
     "ChatMemoryContext",
