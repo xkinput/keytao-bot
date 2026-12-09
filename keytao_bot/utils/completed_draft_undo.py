@@ -13,10 +13,13 @@ from contextvars import ContextVar
 from dataclasses import dataclass
 from typing import Any, Callable, Dict, Optional
 
+from nonebot.log import logger
+
 from .draft_mutation_store import get_default_draft_mutation_claim_store
 from .draft_reminder import record_draft_write
 from . import http_client
 from .observability import observe_tool_call
+from .pending_confirmation import render_remediation_reply
 from .url_format import render_platform_public_links
 
 UNDO_WINDOW_SECONDS = 600
@@ -89,29 +92,62 @@ def _record_reminder_write(store: Any, scope: str, identity: Dict, batch_id: str
         })
 
 
-def _snapshot(data: Any, expected_batch: str = "") -> Optional[Dict]:
+def _listing_problem(data: Any, expected_batch: str = "") -> str:
+    """Name the first reason a listing cannot be an exact snapshot ("" when it can)."""
     if not isinstance(data, dict) or data.get("success") is not True:
-        return None
-    batch_id = str(data.get("batchId") or "")
-    version = data.get("contentVersion")
-    items = data.get("items")
-    if (
-        (expected_batch and batch_id != expected_batch)
-        or not isinstance(version, int) or isinstance(version, bool) or version < 0
-        or not isinstance(items, list) or data.get("itemsTruncationNotice")
-        or data.get("count", len(items)) != len(items)
-    ):
-        return None
-    normalized = []
+        return "list_failed"
+    version, items = data.get("contentVersion"), data.get("items")
+    if expected_batch and str(data.get("batchId") or "") != expected_batch:
+        return "batch_mismatch"
+    if not isinstance(version, int) or isinstance(version, bool) or version < 0:
+        return "invalid_content_version"
+    if not isinstance(items, list) or data.get("itemsTruncationNotice") or data.get("count", len(items)) != len(items):
+        return "incomplete_items"
     for item in items:
         if not isinstance(item, dict) or not str(item.get("id", "")).isdigit() or int(item["id"]) <= 0:
-            return None
-        if any(not str(item.get(field) or "") for field in ("word", "code", "type", "action")):
-            return None
-        normalized.append({field: int(item[field]) if field == "id" else item.get(field) for field in _FIELDS})
-    if len({item["id"] for item in normalized}) != len(normalized):
+            return "invalid_row_id"
+        missing = next((field for field in ("word", "code", "type", "action") if not str(item.get(field) or "")), "")
+        if missing:
+            return f"row_field_missing:{missing}"
+    if len({int(item["id"]) for item in items}) != len(items):
+        return "duplicate_row_id"
+    return ""
+
+
+def _snapshot(data: Any, expected_batch: str = "") -> Optional[Dict]:
+    if _listing_problem(data, expected_batch):
         return None
-    return {"batchId": batch_id, "contentVersion": version, "items": sorted(normalized, key=lambda item: item["id"]), "batchUrl": str(data.get("batchUrl") or "")}
+    normalized = [{field: int(item[field]) if field == "id" else item.get(field) for field in _FIELDS}
+                  for item in data["items"]]
+    return {"batchId": str(data.get("batchId") or ""), "contentVersion": data["contentVersion"],
+            "items": sorted(normalized, key=lambda item: item["id"]), "batchUrl": str(data.get("batchUrl") or "")}
+
+
+def _row_contract_problem(batch_status: Any, item: Dict) -> str:
+    """Undo restores persisted rows, so the listing must carry them (keytao-next ec5e9a4)."""
+    if batch_status not in ("Draft", "Rejected"):
+        return f"batch_status:{str(batch_status)[:20]}"
+    missing = next((field for field in ("persistedWeight", "targetPhraseId", "targetFingerprint") if field not in item), "")
+    if missing:
+        return f"row_field_missing:{missing}"
+    if item["persistedWeight"] is not None and type(item["persistedWeight"]) is not int:
+        return "invalid_persisted_weight"
+    return ""
+
+
+def _unavailable(reason: str, batch_id: str) -> None:
+    # Reason code only: listings carry user words and remarks.
+    logger.warning(f"[draft_snapshot] unavailable reason={reason} batch={batch_id or '-'}")
+    return None
+
+
+def _snapshot_unavailable_result(name: str, batch_id: str) -> Dict:
+    """Fail closed, saying exactly what did not happen and one way to retry."""
+    if name == "keytao_submit_batch":
+        message = render_remediation_reply("提交前没能读取完整草稿，本次没有提交，草稿内容保持不变", command="提交")
+    else:
+        message = render_remediation_reply("改动前没能读取完整草稿，本次未写入")
+    return {"success": False, "message": message, **({"batchId": batch_id} if batch_id else {})}
 
 
 def _will_write(name: str, args: Dict) -> bool:
@@ -134,24 +170,20 @@ async def _read_snapshot(listed: Callable, identity: Dict, batch_id: str = "", *
         and data.get("batchId") in (None, "") and data.get("contentVersion") == 0
         and not isinstance(data.get("contentVersion"), bool) and data.get("items") == []
     )
-    snapshot = _snapshot(data, "" if absence else batch_id)
+    expected = "" if absence else batch_id
+    snapshot = _snapshot(data, expected)
     if snapshot is None:
-        return snapshot
+        return _unavailable(_listing_problem(data, expected), batch_id)
     if not snapshot["batchId"]:
-        return None if snapshot["items"] else snapshot
+        return _unavailable("batch_missing", batch_id) if snapshot["items"] else snapshot
     batch_status = data.get("batchStatus")
     rows_by_id = {int(item["id"]): item for item in data["items"]}
     rows = []
     for row in snapshot["items"]:
         item = rows_by_id[row["id"]]
-        if (
-            batch_status not in ("Draft", "Rejected")
-            or "persistedWeight" not in item
-            or (item["persistedWeight"] is not None and type(item["persistedWeight"]) is not int)
-            or "targetPhraseId" not in item
-            or "targetFingerprint" not in item
-        ):
-            return None
+        problem = _row_contract_problem(batch_status, item)
+        if problem:
+            return _unavailable(problem, batch_id)
         rows.append({
             **row,
             "weight": item["persistedWeight"],
@@ -161,12 +193,14 @@ async def _read_snapshot(listed: Callable, identity: Dict, batch_id: str = "", *
     if rows:
         checked = await listed(**identity, batch_id=snapshot["batchId"])
         verify = _snapshot(checked, snapshot["batchId"])
+        if verify is None:
+            return _unavailable("verify_" + _listing_problem(checked, snapshot["batchId"]), batch_id)
         if (
-            verify is None or verify["contentVersion"] != snapshot["contentVersion"]
+            verify["contentVersion"] != snapshot["contentVersion"]
             or checked.get("batchStatus") != batch_status
             or [row["id"] for row in verify["items"]] != [row["id"] for row in rows]
         ):
-            return None
+            return _unavailable("changed_between_reads", batch_id)
     return {**snapshot, "items": rows, "batchStatus": batch_status}
 
 
@@ -339,7 +373,7 @@ async def invoke_with_operation_journal(name: str, args: Dict, invoke: Callable,
             allow_absence=(args.get("expected_content_version") == 0 and not isinstance(args.get("expected_content_version"), bool)),
         )
         if before is None:
-            return {"success": False, "message": "未能核验写入前的完整草稿，本次未写入。"}
+            return _snapshot_unavailable_result(name, batch_id)
     result = await invoke(**args)
     if (not isinstance(result, dict) or result.get("requiresConfirmation") is True
             or (result.get("success") is not True and not result.get("partialWrite"))):
