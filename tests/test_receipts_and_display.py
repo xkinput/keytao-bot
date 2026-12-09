@@ -920,7 +920,7 @@ class B19PartialReplyBindingTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(record, snapshot)
         self.assertIs(self.replay.store.get_record(other_memory.conversation_address), other_record)
         self.assertEqual(other_record, other_snapshot)
-        self.assertEqual(self.replay.last_response, REFUSAL)
+        self.assertRegex(self.replay.last_response, REFUSAL)
 
 # Source: test_b20_display.py
 class B20DisplayTests(unittest.IsolatedAsyncioTestCase):

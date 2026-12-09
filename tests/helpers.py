@@ -1446,7 +1446,8 @@ b19_partial_reply_binding_WORDS = ("马哲", *(word for word in b18_rest_real_to
 
 REST = b19_partial_reply_binding_WORDS[1:]
 
-REFUSAL = "这条回复未对应当前待确认操作；请引用当前候选消息后再回复。"
+# A refusal names whose pending card it is and shows that card, never a bare generic sentence.
+REFUSAL = r"^这条回复未对应当前待确认操作（.+ 的.+），本次未写入：\n\S"
 
 class OfflineQQBot:
     __module__ = "nonebot.adapters.onebot.v11"
@@ -1619,7 +1620,7 @@ async def B19PartialReplyBindingTests_assert_refused(self, reply_id, message="�
     self.assertEqual(self.http.writes, writes)
     self.assertIs(self.replay.store.get_record(self.replay.author), record)
     self.assertEqual(record, snapshot)
-    self.assertEqual(self.replay.last_response, REFUSAL)
+    self.assertRegex(self.replay.last_response, REFUSAL)
 
 # Source: test_b20_display.py
 class PendingWordHTTP(b19_partial_reply_binding_DraftHTTP):
@@ -2420,7 +2421,7 @@ async def B8CancelTests_assert_unbound_reply(self, message, *, model_op="query",
             codes=[], frame="direct" if model_op == "cancel" else "none",
             refers_to_pending=model_op == "cancel",
         ))
-        self.assertEqual(replay.last_response, "这条回复未对应当前待确认操作；请引用当前候选消息后再回复。")
+        self.assertRegex(replay.last_response, REFUSAL)
         self.assertIs(replay.store.get_record(replay.author), record)
         self.assertEqual(record, original)
         self.assertEqual(replay.calls, [])

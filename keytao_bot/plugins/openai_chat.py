@@ -31,6 +31,7 @@ from ..harness.orchestrator import (
     _command_suggestions_match_pending_batch,
     build_system_prompt,
     matches_binding_remediation_reply,
+    trust_gate_reply,
 )
 from ..harness.conversation import (
     ConversationAddress,
@@ -1671,6 +1672,7 @@ async def get_ai_response_core(
     docs_guard_allowed: bool = True,
     help_turn: bool = False,
     lightweight_prompt: bool = False,
+    preserved_record: Optional[PendingStateRecord] = None,
 ) -> Optional[str]:
     """Call OpenAI-compatible API with function calling support.
 
@@ -1819,6 +1821,9 @@ async def get_ai_response_core(
             and not _authorization_grammar.looks_like_mutation_grammar_gap(message)
             and (help_turn or _authorization_grammar.is_usage_help_question(message))
         )
+        pending_block_reply = _pending_block_reply(
+            preserved_record or actor_record or _active_operation_state_record(actor_address), history,
+        ) if preserve_pending else ""
         result = await orchestrator.run(
             message=message,
             context=AgentRequestContext(
@@ -1836,6 +1841,7 @@ async def get_ai_response_core(
                 visual_image_count=visual_image_count,
                 mutations_allowed=mutations_allowed,
                 preserve_pending=preserve_pending,
+                pending_block_reply=pending_block_reply,
                 progress_reporter=progress_reporter,
                 resolved_advertised_words=resolved_advertised_words,
                 advertised_snapshot_token=advertised_snapshot_token,
@@ -1848,6 +1854,9 @@ async def get_ai_response_core(
             ),
             max_iterations=max_iterations,
         )
+        if pending_block_reply and str(result or "").startswith(pending_block_reply.split("\n", 1)[0]):
+            # The loop strips card links as model prose; the record-rendered refusal keeps them.
+            return trust_gate_reply(pending_block_reply, message)
         server_backed_query = orchestrator.is_server_backed_query_reply(result)
         if server_backed_query:
             _current_conversational_turn.set(None)
@@ -2423,6 +2432,67 @@ def _render_live_single_candidate_record(
     return rendered
 
 
+def _is_recent_write_pointer(record: Optional[PendingStateRecord]) -> bool:
+    """The silent post-write submit pointer: never shown as a card, nothing to answer."""
+    return bool(
+        record is not None
+        and isinstance(record.state, PendingToolConfirm)
+        and record.state.args.get("_recent_own_write") is True
+    )
+
+
+def _pending_block_reply(
+    record: Optional[PendingStateRecord],
+    history: Optional[List[Dict[str, Any]]],
+    reason: str = "当前还有待确认的操作",
+) -> str:
+    """Refuse this turn by showing the pending card as its owner saw it."""
+    if record is None:
+        # Released without any ticket: the turn was routed as a question or chat.
+        return "这条消息按提问处理，本次未写入。"
+    state = record.state
+    # The delivered card is the source of truth; any card type that binds its
+    # digest is reproduced verbatim, with its own confirm/cancel forms.
+    card = next((
+        str(row.get("content") or "") for row in reversed(history or [])
+        if row.get("role") == "assistant" and record.origin_prompt_digest
+        and _chat_routing._prompt_capability_digest(str(row.get("content") or "")) == record.origin_prompt_digest
+    ), "") or (
+        _render_live_shift_record(record)
+        or _render_live_single_candidate_record(record)
+        or _render_live_batch_record(record)
+        or _render_live_choice_record(record)
+        or _render_live_duplicate_record(record)
+        or _render_live_word_set_record(record)
+    )
+    function_name = getattr(state, "function_name", "")
+    if not card:
+        card = (
+            _chat_render._format_pending_state_details(state) + "\n"
+            + _chat_render.pending_confirmation_copy_for_tool(function_name)
+        )
+    if isinstance(state, PendingAddWord):
+        kind = "选编码卡片"
+    elif isinstance(state, PendingAdvertisedWordSets):
+        kind = "候选词列表"
+    elif function_name == "keytao_submit_batch" and state.args.get("_recent_own_write") is True:
+        kind = "未提交的草稿"
+    else:
+        kind = {
+            "keytao_shift_phrase_code": "顺延调码确认",
+            "keytao_batch_add_to_draft": "写入草稿确认",
+            "keytao_create_phrase": "加词确认",
+            "keytao_remove_draft_item": "删除确认",
+            "keytao_batch_remove_draft_items": "删除确认",
+            "keytao_submit_batch": "提交确认",
+            "keytao_recall_batch": "撤回确认",
+        }.get(function_name, "操作确认")
+    return trust_gate_reply(
+        f"{reason}（{_chat_routing._pending_owner_label(record)} 的{kind}），本次未写入：\n{card.strip()}",
+        _current_turn_message.get(""),
+    )
+
+
 def _reply_carries_live_candidate_state(
     response: str,
     record: Optional[PendingStateRecord],
@@ -2978,6 +3048,10 @@ def _enforce_candidate_reply_contract(
     return "没找到要执行的操作，本次未写入。"
 
 
+# No 「请发」/「回复」 lead: the advertised-command contract must not police this hint.
+UNCOMMITTED_DRAFT_NOTE = "尚未提交，还不会进审核或生效；要提交就发「提交」。"
+
+
 def _append_unreported_submit_status(
     prepared: str,
     deliveries: List[Dict[str, Any]],
@@ -2985,11 +3059,11 @@ def _append_unreported_submit_status(
     *,
     platform: Optional[str] = None,
 ) -> str:
-    """Never end a 提交 turn with a write receipt that is silent about the submit.
+    """Never end a draft-write turn silent about whether the draft was submitted.
 
-    An instruction that asks to submit is answered by exactly one of three
-    facts: the batch was submitted, a live ticket is still asking about it, or
-    the plain reason it was not submitted.
+    A write receipt is followed by exactly one of three facts: the batch was
+    submitted, a live ticket is still asking about it, or that it is not yet
+    submitted and how to submit it.
     """
     platform = platform or (normalize_conversation_key(conv_key).platform if conv_key is not None else "web")
     claim_text = prepared
@@ -3037,12 +3111,9 @@ def _append_unreported_submit_status(
                 return "本次没有可核验的对应操作成功回执，无法确认操作已完成；请查看草稿核对。"
     if not claim_receipts["write"]:
         return prepared
-    asked_to_submit = parse_pending_assent_phrase(_current_turn_message.get(""))
-    if (
-        not asked_to_submit.submit_after
-        or asked_to_submit.rejection
-        or asked_to_submit.cancel_requested
-    ):
+    if parse_pending_assent_phrase(_current_turn_message.get("")).cancel_requested:
+        return prepared
+    if UNCOMMITTED_DRAFT_NOTE in prepared:
         return prepared
     if any(receipt.get("operationKind") == "draft_submit" for receipt in deliveries):
         return prepared
@@ -3061,7 +3132,11 @@ def _append_unreported_submit_status(
         and _state.server_warning_ticket_is_complete(record.state)
     ):
         return prepared
-    return prepared + "\n本轮只写入草稿，尚未提交审核。"
+    lines = prepared.splitlines()
+    header = next((line for line in lines if line.startswith(("✅", "⚠️"))), "")
+    note = UNCOMMITTED_DRAFT_NOTE if "草稿" in header else "已写入草稿，" + UNCOMMITTED_DRAFT_NOTE
+    at = next((index for index, line in enumerate(lines) if line.startswith("草稿地址：")), len(lines))
+    return "\n".join([*lines[:at], note, *lines[at:]])
 
 
 def _prepare_user_facing_reply(
@@ -5211,7 +5286,10 @@ async def _try_bound_pending_reply(ctx: TurnContext) -> bool:
     def unbound_answer() -> bool:
         if (canonical and (record.origin_prompt_digest or record.origin_message_id)
                 or affirmative and not _chat_routing._pending_assent_phrase_for_state(state, message).matched):
-            ctx.response = "这条回复未对应当前待确认操作；请引用当前候选消息后再回复。"
+            ctx.response = _pending_block_reply(
+                record, ctx.history if ctx.history is not None else get_history(ctx.conv_key),
+                "这条回复未对应当前待确认操作",
+            )
             ctx.scoped_pending_response = ctx.response
             ctx.operation_understood_early = True
             if ctx.reply_reference.is_reply:
@@ -5575,7 +5653,10 @@ async def _try_reviewed_operand_reply(ctx: TurnContext) -> bool:
         return False
     elif displacement is not None:
         if record is not None and ctx.reply_reference.is_reply and not _verified_pending_reply(ctx, record):
-            response = "这条回复未对应当前待确认操作；请引用当前候选消息后再回复。"
+            response = _pending_block_reply(
+                record, ctx.history if ctx.history is not None else get_history(ctx.conv_key),
+                "这条回复未对应当前待确认操作",
+            )
         else:
             response = await _chat_commands.try_handle_reviewed_displacement(
                 displacement, ctx.platform, ctx.user_id, ctx.conv_key, ctx.space_key, ctx.owner_label,
@@ -8229,7 +8310,10 @@ async def _stage_handle_simple_word_query(ctx: TurnContext) -> bool:
     ):
         if ctx.response is None:
             if ctx.reply_reference.is_reply and not _verified_pending_reply(ctx, record):
-                ctx.response = "这条回复未对应当前待确认操作；请引用当前候选消息后再回复。"
+                ctx.response = _pending_block_reply(
+                    record, ctx.history if ctx.history is not None else get_history(ctx.conv_key),
+                    "这条回复未对应当前待确认操作",
+                )
             else:
                 ctx.response = await handle_pending_message_core(
                     ctx.normalized_message_text, ctx.platform, ctx.user_id, ctx.conv_key,
@@ -8432,7 +8516,11 @@ async def _stage_generate_ai_response(ctx: TurnContext) -> bool:
             ctx.memory_context,
             progress_reporter=report_progress,
             released_pending_turn=ctx.released_pending_turn,
-            preserve_pending=getattr(ctx, "semantic_pending_released", False),
+            preserve_pending=bool(
+                getattr(ctx, "semantic_pending_released", False)
+                and not _is_recent_write_pointer(ctx.current_pending_record)
+            ),
+            preserved_record=ctx.current_pending_record,
             resolved_advertised_words=ctx.resolved_advertised_words,
             advertised_snapshot_token=ctx.advertised_snapshot_token,
             docs_guard_allowed=docs_guard_allowed,
