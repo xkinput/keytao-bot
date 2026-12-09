@@ -1793,13 +1793,12 @@ def _gap_fill_message(gaps: List[Dict], *, submit: bool = False) -> str:
         code = gap["code"]
         deleted = "、".join(f"「{row['word']}」" for row in gap["deleted"])
         longer = "、".join(dict.fromkeys(row["code"] for row in gap["candidates"]))
-        lead = f"未提交：草稿删除{deleted}后" if submit else f"未删除{deleted}：删除后"
         lines.append(
-            f"{lead} {code} 会变成空码，而更长编码 {longer} 上还有词条，"
-            f"需要同时给 {code} 安排词条。"
+            f"删除{deleted}后 {code} 会变成空码，而更长编码 {longer} 上还有词条，"
+            f"需要同时给 {code} 安排词条；本次{'未提交' if submit else '未删除'}。"
         )
         # Plain lines: fresh closed-grammar commands, not answers to a live ticket.
-        lines.append(f"先把一个长码词前移到 {code}（任选一行照抄）：")
+        lines.append(f"先把一个长码词前移到 {code}（任选一行照抄，出现重码提示时回复确认）：")
         lines.extend(
             f"删除 {row['word']} {row['code']}；添加 {row['word']} {code}"
             for row in gap["candidates"]

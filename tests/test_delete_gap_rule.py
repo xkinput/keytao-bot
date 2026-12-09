@@ -16,6 +16,8 @@ class DeleteGapRuleTests(unittest.IsolatedAsyncioTestCase):
 
     def setUp(self):
         from tests.helpers import B24DisplaceTests_setUp, DisplaceHTTP, OfflineResponse, TOOLS, urlsplit
+        import copy
+        import json
 
         B24DisplaceTests_setUp(self)
         self.tools = TOOLS
@@ -36,7 +38,20 @@ class DeleteGapRuleTests(unittest.IsolatedAsyncioTestCase):
                                    "pronunciationLookupStatus": "found", "phoneticCode": code, "shapeCode": "u"}
                                   for char, pinyin, code in zip(word, ("he", "ma"), ("he", "ms"))],
                     })
-                return super()._response(method, url, kwargs)
+                response = super()._response(method, url, kwargs)
+                if path.endswith(("/pull-requests/batch", "/pull-requests/batch-draft")):
+                    # The server warns on every Create that joins an occupied code.
+                    body = json.loads(kwargs["content"]) if kwargs.get("content") is not None else kwargs.get("json") or {}
+                    payload = response.json()
+                    payload["warnings"] = [
+                        {"warningType": "duplicate_code", "item": copy.deepcopy(item),
+                         "existing": [entry for entry in self.entries if entry["code"] == item["code"]]}
+                        for item in body["items"]
+                        if item.get("action") == "Create" and any(entry["code"] == item["code"] for entry in self.entries)
+                    ]
+                    payload["warnedCount"] = len(payload["warnings"])
+                    return OfflineResponse(payload, response.status_code)
+                return response
 
         self.http = GapHTTP()
         self.http.entries = [
@@ -69,7 +84,8 @@ class DeleteGapRuleTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(gap["deleted"], [{"word": "和马", "code": "hems", "type": "Phrase"}])
         self.assertEqual(len(gap["candidates"]), 3)
         self.assertTrue(all(row["code"].startswith("hems") and len(row["code"]) == 5 for row in gap["candidates"]))
-        self.assertIn("未删除「和马」", result["message"])
+        self.assertIn("删除「和马」后 hems 会变成空码", result["message"])
+        self.assertIn("本次未删除", result["message"])
         self.assertIn(f"删除 {gap['candidates'][0]['word']} {gap['candidates'][0]['code']}；"
                       f"添加 {gap['candidates'][0]['word']} hems", result["message"])
         self.assertIn("删词 和马 hems", result["message"])
@@ -149,7 +165,8 @@ class DeleteGapRuleTests(unittest.IsolatedAsyncioTestCase):
         with patch.object(self.tools, "audit_draft_items", AsyncMock(return_value=audit)):
             blocked = await self.tools.keytao_submit_batch("qq", self.actor)
             self.assertIs(blocked.get("gapFillRequired"), True, blocked)
-            self.assertTrue(blocked["message"].startswith("未提交：草稿删除「和马」后 hems"), blocked["message"])
+            self.assertTrue(blocked["message"].startswith("删除「和马」后 hems 会变成空码"), blocked["message"])
+            self.assertIn("本次未提交", blocked["message"])
             self.assertEqual(self.posted("/submit"), [])
             self.http.rows += [
                 {"id": 2, "action": "Delete", "word": "河马", "code": "hemsu", "type": "Phrase", "weight": 100},
@@ -167,13 +184,17 @@ class DeleteGapRuleTests(unittest.IsolatedAsyncioTestCase):
         await self.turn("删词 和马", self.bot.last_id, raw=raw_operation(op="delete", operands=["和马"], codes=[]))
         reply = self.replay.last_response
         self.assertEqual(self.http.writes, [], reply)
-        self.assertIn("未删除「和马」：删除后 hems 会变成空码", reply)
+        self.assertIn("删除「和马」后 hems 会变成空码", reply)
+        self.assertIn("本次未删除", reply)
         self.assertIn("删除 河马 hemsu；添加 河马 hems", reply)
         self.assertIn("删词 和马 hems", reply)
 
         await self.turn("删除 河马 hemsu；添加 河马 hems", self.bot.last_id, raw=raw_operation(
             op="recode", operands=["河马"], codes=["hemsu", "hems"],
         ))
+        self.assertIn("重码", self.replay.last_response)
+        await self.turn("确认", self.bot.last_id)
+        self.assertEqual(len(self.http.writes), 1, self.replay.last_response)
         await self.turn("删词 和马 hems", self.bot.last_id, raw=raw_operation(
             op="delete", operands=["和马"], codes=["hems"],
         ))
