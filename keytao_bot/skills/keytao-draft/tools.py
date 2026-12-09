@@ -1702,12 +1702,16 @@ async def _lookup_delete_meaning(word: str) -> Tuple[str, str]:
         return "failed", ""
     for result in results:
         host = urlparse(str(result.get("url") or "")).netloc
-        title = re.sub(r"\s+", "", re.split(r"[（(_|｜-]", str(result.get("title") or ""), maxsplit=1)[0])
-        if title == word and any(domain in host for domain in keytao_review.CONTEXT_ENTITY_SOURCE_DOMAINS):
+        raw_title = str(result.get("title") or "")
+        title = re.sub(r"\s+", "", re.split(r"[（(_|｜-]", raw_title, maxsplit=1)[0])
+        # Engines may hand back their own redirect link; the title suffix still names the source.
+        encyclopedia = any(domain in host for domain in keytao_review.CONTEXT_ENTITY_SOURCE_DOMAINS)
+        if title == word and (encyclopedia or re.search(r"百度百科|维基百科", raw_title)):
             snippet = re.sub(r"\s+", " ", str(result.get("snippet") or "")).strip()
             sentence = re.split(r"(?<=[。！？!?；;])", snippet, maxsplit=1)[0]
             return "found", sentence[:80] or title
-    if not results and getattr(results, "lookup_status", "completed") != "completed":
+    # Any engine that failed may have held the entry, so an unseen hit is not "missing".
+    if getattr(results, "lookup_status", "completed") != "completed":
         return "failed", ""
     return "missing", ""
 

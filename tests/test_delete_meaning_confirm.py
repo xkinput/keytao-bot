@@ -66,6 +66,22 @@ class DeleteMeaningConfirmTests(DeleteGapFixture):
         self.assertIn("「和马」释义查询失败", reply)
         self.assertIn("回复「确认」", reply)
 
+    async def test_partial_engine_failure_without_a_hit_holds_the_delete(self):
+        self.search.return_value = keytao_review._LookupResults(
+            [{"title": "和马 - 某论坛", "url": "https://bbs.example.com/1", "snippet": "无关内容"}],
+            lookup_status="timed_out",
+        )
+        result = await self.delete()
+        self.assertEqual([w["warningType"] for w in result["warnings"]], ["delete_meaning"], result)
+        self.assertIn("释义查询失败", result["warnings"][0]["message"])
+
+    async def test_redirect_link_with_encyclopedia_title_counts_as_found(self):
+        self.search.return_value = keytao_review._LookupResults([
+            {"title": "和马_百度百科", "url": "https://www.bing.com/ck/a?u=a1aHR0cHM", "snippet": MEANING},
+        ])
+        result = await self.delete()
+        self.assertEqual(result["warnings"][0]["message"], f"「和马」释义：{MEANING}", result)
+
     async def test_lookup_exception_holds_the_delete(self):
         self.search.side_effect = RuntimeError("search breaker open")
         result = await self.delete()
