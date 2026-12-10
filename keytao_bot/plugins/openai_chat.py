@@ -5323,7 +5323,7 @@ def _semantic_failure_route(
     if (
         pending_snapshot is not None
         and _FRAME_MUTATION_RE.search(message) is not None
-        and not _authorization_grammar.is_interrogative_message(message)
+        and not _authorization_grammar._chat_routing.is_interrogative_message(message)
     ):
         return "busy"
     return "read_only"
@@ -6229,6 +6229,8 @@ async def _stage_understand_operation_early(ctx: TurnContext) -> bool:
     ):
         if await _stage_handle_explicit_entry_operation(ctx):
             return True
+    if await _try_explicit_lookup_early(ctx, record):
+        return True
     if not enabled_semantic_routes(ctx.normalized_message_text) and await _try_g10_split_word_query_fallback(
         ctx, record,
     ):
@@ -6320,19 +6322,163 @@ def _alternative_query_words(message: str, pending_state=None) -> Tuple[str, ...
     return _chat_routing._coordinated_word_query_words(message, known_words=known_words)
 
 
+_EXPLICIT_LOOKUP_PREFIX_RE = re.compile(
+    r"^(?:查询词条|查词|查询|查(?=\s|[:：]))(?:\s*[:：]\s*|\s+)"
+)
+_DELIMITED_OR_QUOTED_EXPLICIT_ADD_RE = re.compile(
+    r"^(?:请|麻烦)?\s*(?:帮我|帮忙|给我)?\s*"
+    r"(?:加词|添加词|新增词|加一个词|添加一个词)"
+    r"(?:\s*[:：,，]\s*|\s+|(?=[「『“\"']))"
+    r"(?P<word>.+)$"
+)
+_INLINE_WORD_READING_RE = re.compile(
+    r"^(?P<word>[\u3400-\u9fff]{1,20})"
+    r"(?:\s*[:：]\s*|\s+)"
+    r"(?P<reading>[A-Za-züÜvV:āáǎàōóǒòēéěèīíǐìūúǔùǖǘǚǜńňǹḿ]+[0-5]?"
+    r"(?:\s+[A-Za-züÜvV:āáǎàōóǒòēéěèīíǐìūúǔùǖǘǚǜńňǹḿ]+[0-5]?)*)$"
+)
+_NON_LEXICAL_LOOKUP_TARGETS = frozenset({
+    "草稿", "当前草稿", "我的草稿", "待审核", "待审核批次", "批次", "提交记录", "记录", "状态", "帮助",
+})
+
+
+def _explicit_lookup_body(message: str) -> str:
+    source = _strip_command_message_prefixes(message).strip()
+    match = _EXPLICIT_LOOKUP_PREFIX_RE.match(source)
+    if match is None:
+        return ""
+    return source[match.end():].strip()
+
+
+def _has_explicit_lookup_prefix(message: str) -> bool:
+    return bool(_explicit_lookup_body(message))
+
+
+def _explicit_single_word_lookup(message: str) -> str:
+    body = _explicit_lookup_body(message)
+    if not body or _chat_routing.is_interrogative_message(message):
+        return ""
+    word = _chat_routing.parse_literal_phrase_query(body) or body.strip()
+    if (
+        not re.fullmatch(r"[\u3400-\u9fff]{1,20}", word)
+        or word in _NON_LEXICAL_LOOKUP_TARGETS
+        or not _chat_routing._is_bare_word_query_target(word)
+    ):
+        return ""
+    return word
+
+
+def _parse_inline_word_reading(text: str) -> Optional[Tuple[str, str]]:
+    clean = unicodedata.normalize("NFKC", str(text or "")).strip().rstrip("。.!！")
+    match = _INLINE_WORD_READING_RE.fullmatch(clean)
+    if match is None:
+        return None
+    word = match.group("word").strip()
+    raw_reading = match.group("reading").strip()
+    tokens = raw_reading.split()
+    has_tone = bool(re.search(r"[āáǎàōóǒòēéěèīíǐìūúǔùǖǘǚǜńňǹḿ1-5]", raw_reading))
+    if (
+        not word
+        or word in _NON_LEXICAL_LOOKUP_TARGETS
+        or not _chat_routing._is_bare_word_query_target(word)
+        or len(tokens) != len(word)
+        or (len(word) == 1 and not has_tone)
+    ):
+        return None
+    reading = _chat_commands.keytao_review.normalize_pinyin_sequence(raw_reading)
+    if len(reading) != len(word) or not all(reading):
+        return None
+    return word, " ".join(reading)
+
+
+def _parse_explicit_lookup_readings(message: str):
+    body = _explicit_lookup_body(message)
+    if not body or _chat_routing.is_interrogative_message(message):
+        return ()
+    reading_requests = _chat_routing.parse_parenthesised_readings(body)
+    if reading_requests:
+        return reading_requests
+    inline = _parse_inline_word_reading(body)
+    if inline is not None:
+        from ..utils.reading_request import ReadingRequest
+
+        return (ReadingRequest(word=inline[0], reading=inline[1]),)
+    return ()
+
+
+def _is_delimited_or_quoted_explicit_add(message: str) -> bool:
+    if _chat_routing.is_interrogative_message(message):
+        return False
+    if _chat_commands._explicit_add_candidate_words(message):
+        return True
+    if not _extract_explicit_reviewed_add_word(message):
+        return False
+    if _chat_routing.parse_explicit_single_phrase_add(message) is not None:
+        return True
+    text = re.sub(r"\s+", " ", _strip_command_message_prefixes(message)).strip()
+    return _DELIMITED_OR_QUOTED_EXPLICIT_ADD_RE.fullmatch(text) is not None
+
+
+async def _try_explicit_lookup_early(
+    ctx: TurnContext,
+    record: Optional[PendingStateRecord],
+) -> bool:
+    """Keep explicit 查词/查询 multi-word and reading-annotated lookups deterministic."""
+    if not _has_explicit_lookup_prefix(ctx.normalized_message_text):
+        return False
+    reading_requests = _parse_explicit_lookup_readings(ctx.normalized_message_text)
+    if reading_requests:
+        from ..harness.operation_request import OperationRequest
+
+        words = tuple(row.word for row in reading_requests)
+        preserve_pending = _author_live_card(ctx) is not None
+        if len(reading_requests) == 1 and not reading_requests[0].code:
+            response = await _try_handle_simple_single_word_query(
+                f"查词 {reading_requests[0].word}",
+                ctx.platform, ctx.user_id, ctx.conv_key, ctx.space_key, ctx.owner_label,
+                requested_reading=reading_requests[0].reading,
+                preserve_pending=preserve_pending,
+            )
+        else:
+            response = await _chat_commands._prepare_multi_word_query(
+                words, ctx.platform, ctx.user_id, ctx.conv_key, ctx.space_key, ctx.owner_label,
+                reading_requests=reading_requests,
+                preserve_pending=preserve_pending,
+            )
+        if response is None:
+            return False
+        ctx.operation_request = OperationRequest(
+            op="query", operands=words, frame="none", source="fast_path:explicit_query",
+        )
+        ctx.simple_word_query_words = words
+        ctx.semantic_nonwrite_route = "query"
+        ctx.operation_understood_early = True
+        ctx.response = _prepare_user_facing_reply(response, ctx.memory_context)
+        remember_conversation(ctx.conv_key, ctx.memory_context, ctx.normalized_message_text, ctx.response)
+        await _finish_ai_chat_response(
+            ctx.bot, ctx.event, ctx.user_id, ctx.memory_context, ctx.response, ctx.QQMessageSegment,
+        )
+        return True
+    if _chat_commands._bare_multi_word_query_words(ctx.normalized_message_text):
+        return await _try_g10_split_word_query_fallback(ctx, record, explicit_prefix=True)
+    return False
+
+
 async def _try_g10_split_word_query_fallback(
     ctx: TurnContext,
     record: Optional[PendingStateRecord],
     llm_result: Any = None,
+    *,
+    explicit_prefix: bool = False,
 ) -> bool:
-    """Fallback multi-word split query used only when semantic routing is off or unavailable."""
+    """Fallback multi-word split query for explicit lookup prefixes or when semantic routing is unavailable."""
     pending_state = record.state if record is not None else None
     candidate_ticket = isinstance(pending_state, PendingAddWord) or (
         isinstance(pending_state, PendingToolConfirm) and bool(pending_state.args.get("_candidate_scopes"))
     )
-    alternative_words = _alternative_query_words(ctx.normalized_message_text, pending_state)
+    alternative_words = () if explicit_prefix else _alternative_query_words(ctx.normalized_message_text, pending_state)
     bare_words = _chat_commands._bare_multi_word_query_words(ctx.normalized_message_text)
-    if bare_words and candidate_ticket:
+    if bare_words and candidate_ticket and not explicit_prefix:
         bare_words = ()
     if not (alternative_words or bare_words) or not _intent_gate.intent_gate(
         ctx.normalized_message_text, record, llm_result, rule="G10.split_word_query", outcome="rewrite",
@@ -6448,9 +6594,12 @@ async def _stage_understand_operation(ctx: TurnContext) -> bool:
             logger.warning(f"[semantic_shadow] failed={type(error).__name__}")
             return False
         failure_route = ""
+        explicit_lookup_word = _explicit_single_word_lookup(message)
         if parsed.unavailable:
             ctx.semantic_failure = parsed.failure or ""
-            failure_route = _semantic_failure_route(ctx, fast_request, pending_snapshot, message)
+            failure_route = "read_only" if explicit_lookup_word else _semantic_failure_route(
+                ctx, fast_request, pending_snapshot, message,
+            )
             visible = failure_route == "busy"
             # Released read-only in _stage_handle_simple_word_query once no deterministic stage claims it.
             ctx.semantic_failure_chat_only = failure_route == "read_only" and pending_snapshot is not None
@@ -6466,17 +6615,41 @@ async def _stage_understand_operation(ctx: TurnContext) -> bool:
                 return True
         elif (
             "query" not in route_ops and fast_op == "none"
-            and validated.op in {"none", "query"} and not validated.codes and not validated.refers_to_pending
+            and (validated.op in {"none", "query", "other"} or validated.op in {"chat", "help"} - route_ops)
+            and not validated.codes and not validated.refers_to_pending
             and await _try_g10_split_word_query_fallback(ctx, current_record, validated)
         ):
             return True
-        if (validated.op == "chat" and validated.frame == "reported"
+        if (
+            not parsed.unavailable
+            and explicit_lookup_word
+            and "query" in route_ops
+            and not ctx.reply_reference.is_reply
+            and (validated.op != "query" or validated.operands != (explicit_lookup_word,))
+        ):
+            from ..harness.operation_request import OperationRequest
+
+            validated = OperationRequest(
+                op="query",
+                operands=(explicit_lookup_word,),
+                frame="none",
+                refers_to_pending=False,
+                source="fast_path:explicit_query",
+            )
+            violations = []
+            raw = {"refers_to_pending": False, "submit_after": False, "confidence": "high"}
+            ctx.operation_request = validated
+            ctx.operation_violations = ()
+        if (validated.op == "chat" and "chat" in route_ops and validated.frame == "reported"
+                and not explicit_lookup_word
                 and ctx.memory_context is not None and ctx.memory_context.space_type == "group"
                 and not await to_me()(ctx.bot, ctx.event, {})):
             ctx.response = None
             return True
         keyword_only_chat = False
-        if (validated.op == "chat" and raw is not None and validated.refers_to_pending is False
+        if (validated.op == "chat" and "chat" in route_ops and raw is not None and validated.refers_to_pending is False
+                and not explicit_lookup_word
+                and not _is_delimited_or_quoted_explicit_add(message)
                 and all(value.startswith("frame_backstop:") for value in violations)
                 and pending_snapshot is None
                 and ctx.platform == "qq"
@@ -6523,21 +6696,30 @@ async def _stage_understand_operation(ctx: TurnContext) -> bool:
         )
         if (validated.op in {"chat", "other", "help"}
                 and not parse_pending_assent_phrase(message).matched
-                and _extract_explicit_reviewed_add_word(message)):
+                and (
+                    _extract_explicit_reviewed_add_word(message)
+                    or _chat_commands._explicit_add_candidate_words(message)
+                )):
             live_card = _author_live_card(ctx)
-            if validated.op != "other":
-                # Chat or help stays chat/help: never rescued into an add card.
-                return await _answer_on_chat_route(ctx, message, route=validated.op, card=live_card)
-            response = await _try_handle_simple_single_word_query(
-                message, ctx.platform, ctx.user_id, ctx.conv_key, ctx.space_key, ctx.owner_label,
+            delimited_explicit_add = (
+                _is_delimited_or_quoted_explicit_add(message)
+                and validated.frame not in {"question", "reported", "negated"}
             )
-            if response is not None:
-                ctx.response = response
-                remember_conversation(ctx.conv_key, ctx.memory_context, message, response)
-                await _finish_ai_chat_response(
-                    ctx.bot, ctx.event, ctx.user_id, ctx.memory_context, response, ctx.QQMessageSegment,
+            if validated.op != "other" and not delimited_explicit_add:
+                if validated.op in route_ops:
+                    # Unseparated prose with "加词" on chat/help stays chat/help: never rescued into an add card.
+                    return await _answer_on_chat_route(ctx, message, route=validated.op, card=live_card)
+            elif validated.op == "other" or delimited_explicit_add:
+                response = await _try_handle_simple_single_word_query(
+                    message, ctx.platform, ctx.user_id, ctx.conv_key, ctx.space_key, ctx.owner_label,
                 )
-                return True
+                if response is not None:
+                    ctx.response = response
+                    remember_conversation(ctx.conv_key, ctx.memory_context, message, response)
+                    await _finish_ai_chat_response(
+                        ctx.bot, ctx.event, ctx.user_id, ctx.memory_context, response, ctx.QQMessageSegment,
+                    )
+                    return True
         # Fall back to bare lexical lookup only when the semantic parse is unavailable or query routing is off.
         bare_fallback_allowed = (
             parsed.unavailable and failure_route == "read_only"
@@ -6689,12 +6871,14 @@ async def _stage_understand_operation(ctx: TurnContext) -> bool:
             and validated.refers_to_pending is False
             and (validated.op != "query" or validated.operands)
         ):
+            if explicit_lookup_word and validated.op in {"chat", "help"}:
+                return False
             ctx.semantic_nonwrite_route = validated.op
             ctx.released_pending_turn = ctx.semantic_pending_released = True
             ctx.scoped_pending_state = ctx.scoped_pending_intent = ctx.scoped_pending_response = None
             ctx.response = None
             _current_conversational_turn.set(None)
-            if validated.op == "chat" and "query" in route_ops:
+            if validated.op == "chat":
                 await _stage_generate_ai_response(ctx)
                 if isinstance(ctx.response, UnansweredChatReply) or re.fullmatch(
                     r"(?:目前没有对应的操作请求|当前没有可验证的可执行操作|没找到要执行的操作(?:，本次未写入)?|"
@@ -6702,17 +6886,17 @@ async def _stage_understand_operation(ctx: TurnContext) -> bool:
                     str(ctx.response or "").strip(),
                 ):
                     source = _strip_command_message_prefixes(message).strip()
-                    words = await _get_simple_word_query_words(message)
-                    if words == (source,) and _chat_routing._is_chat_word_query_target(source):
-                        validated = replace(validated, op="query", operands=words)
-                        ctx.operation_request = validated
-                        ctx.semantic_nonwrite_route = "query"
-                        ctx.response = None
-                    elif words == (source,):
+                    if _chat_routing._is_bare_word_query_target(source):
                         ctx.response = enforce_conversational_reply(message, "", ctx.history or [])
                     else:
                         ctx.response = UnansweredChatReply("暂时没有更多信息。")
             if validated.op == "query":
+                inline_reading = _parse_inline_word_reading(_strip_command_message_prefixes(message).strip())
+                inline_reading_map = (
+                    {inline_reading[0]: inline_reading[1]}
+                    if inline_reading is not None and validated.operands == (inline_reading[0],)
+                    else {}
+                )
                 reviewable_words = tuple(
                     word for word in validated.operands if _chat_routing._is_bare_word_query_target(word)
                 )
@@ -6735,6 +6919,7 @@ async def _stage_understand_operation(ctx: TurnContext) -> bool:
                     replies.append(await _try_handle_simple_single_word_query(
                         word, ctx.platform, ctx.user_id, ctx.conv_key,
                         ctx.space_key, ctx.owner_label,
+                        requested_reading=inline_reading_map.get(word, ""),
                         preserve_pending=True, query_only=True,
                         _missing_words=missing_words if reviewable else None,
                         _prepared_existing_words=present_word_codes if reviewable else None,
@@ -6761,7 +6946,7 @@ async def _stage_understand_operation(ctx: TurnContext) -> bool:
                             if await stage(ctx):
                                 return True
                         return True
-                    if message.strip() != " ".join(validated.operands):
+                    if message.strip() != " ".join(validated.operands) and not inline_reading_map:
                         ctx.semantic_query_reply += "\n\n" + "\n".join(
                             f"「{word}」未在词库中找到。" for word in missing_words
                         )
@@ -6772,10 +6957,12 @@ async def _stage_understand_operation(ctx: TurnContext) -> bool:
                         explanation = re.sub(r"^[-*•]\s*", "", explanation).strip()
                         if explanation:
                             replies.append(explanation)
-                    if len(missing_words) == 1:
+                    if len(missing_words) == 1 and not present_word_codes:
                         candidates = await _try_handle_simple_single_word_query(
                             missing_words[0], ctx.platform, ctx.user_id, ctx.conv_key,
-                            ctx.space_key, ctx.owner_label, _literal_word=True,
+                            ctx.space_key, ctx.owner_label,
+                            requested_reading=inline_reading_map.get(missing_words[0], ""),
+                            _literal_word=True,
                             _include_char_split=len(operands) == 1,
                             **({"preserve_pending": True} if keep_live_card else {}),
                         )
@@ -6794,7 +6981,7 @@ async def _stage_understand_operation(ctx: TurnContext) -> bool:
                     _strip_command_message_prefixes(message).strip(), count=1,
                 )
                 word_pattern = "(?:" + "|".join(re.escape(word) for word in validated.operands) + ")"
-                plain_lookup = re.fullmatch(
+                plain_lookup = bool(inline_reading_map) or re.fullmatch(
                     r'[\s「」“”\"\']*' + word_pattern
                     + r'(?:[\s，,、；;「」“”\"\']+' + word_pattern + r')*[\s。.!！「」“”\"\']*',
                     query_source,
@@ -6856,7 +7043,7 @@ async def _stage_understand_operation(ctx: TurnContext) -> bool:
             if (
                 "pending_answer" in route_ops and validated.refers_to_pending is True
                 and validated.op in {"query", "chat", "help"}
-                and (validated.frame == "question" or _authorization_grammar.is_interrogative_message(message))
+                and (validated.frame == "question" or _authorization_grammar._chat_routing.is_interrogative_message(message))
                 and not closed_answer
                 and (not validated.operands or set(validated.operands).issubset(card_words))
             ):
@@ -8830,9 +9017,13 @@ async def _stage_handle_simple_word_query(ctx: TurnContext) -> bool:
         # ticket" verdict, so lookups keep the card and G8 vetoes every write tool.
         ctx.released_pending_turn = ctx.semantic_pending_released = True
         ctx.current_pending_record = record
+    semantic_op = getattr(ctx.operation_request, "op", "")
     model_chat_or_help = bool(
         not ctx.semantic_failure
-        and getattr(ctx.operation_request, "op", "") in {"chat", "help"}
+        and semantic_op in {"chat", "help"}
+        and semantic_op in enabled_semantic_routes(ctx.normalized_message_text)
+        and not _is_delimited_or_quoted_explicit_add(ctx.normalized_message_text)
+        and not _has_explicit_lookup_prefix(ctx.normalized_message_text)
     )
     if getattr(ctx, "semantic_pending_released", False):
         if (
