@@ -61,7 +61,17 @@ _ORDINAL_EVIDENCE_RE = re.compile(
     rf"|(?:选|换|加入|要)\s*(?P<verb>[1-9][0-9]?)\s*号?"
     rf"|(?P<numbered>{_CARD_NUMBER})\s*号"
 )
-_QUOTE_CHARS = "「」“”\"'『』‘’【】《》 \t"
+_QUOTE_PAIRS = {
+    "「": "」",
+    "“": "”",
+    '"': '"',
+    "'": "'",
+    "『": "』",
+    "‘": "’",
+    "【": "】",
+    "《": "》",
+}
+_OPEN_QUOTE_CHARS = "".join(_QUOTE_PAIRS)
 
 PROMPT_ADDENDUM = """
 Call report_interpretation with one JSON object.
@@ -305,7 +315,10 @@ _OTHER_MENTION_RE = re.compile(r"^\s*@\S+")
 _EXTRA_NEGATION_RE = re.compile(r"(?:甭|勿|没|未|跳过|排除|放弃)")
 _ABORT_EXTRA_RE = re.compile(r"(?:放弃)")
 _CLAUSE_SPLIT_RE = re.compile(r"[，,。.!！?？;；\n]+")
-_NO_DISPLACE_CLAUSE_RE = re.compile(r"^(?:先|暂|暂时)?(?:不用|不要|别|无需)顺延.*")
+_NO_DISPLACE_CLAUSE_RE = re.compile(
+    r"^(?:先|暂|暂时)?(?:不用|不要|别|无需|不必)顺延"
+    r"(?:(?:其他|原|已有|现有|后面|后续)(?:的)?词?|它)?[了吧啊呀哈]*$"
+)
 _REJECTED_NUMBER_CLAUSE_RE = re.compile(
     rf"^(?:先|暂|暂时)?(?:不要|别|不选|不用)\s*(?:选|换|加入|要)?\s*(?:第\s*)?(?P<num>{_CARD_NUMBER})\s*(?:{'|'.join(_CARD_UNITS)})?$"
 )
@@ -391,11 +404,27 @@ def _cited(evidence: Optional[str], message: str) -> bool:
     return bool(norm_evidence) and norm_evidence in _normalize_fullwidth(message)
 
 
+def _is_quoted_evidence(text: Optional[str]) -> bool:
+    """True only when ``text`` is explicitly wrapped in a matched quote pair (never spaces/tabs)."""
+    if not text:
+        return False
+    stripped = text.strip(" \t")
+    return len(stripped) >= 2 and _QUOTE_PAIRS.get(stripped[0]) == stripped[-1]
+
+
+def _strip_matched_quotes(text: str) -> str:
+    """Strip token whitespace and, only when wrapped in a matched quote pair, those outer quotes."""
+    stripped = text.strip(" \t")
+    if len(stripped) >= 2 and _QUOTE_PAIRS.get(stripped[0]) == stripped[-1]:
+        return stripped[1:-1]
+    return stripped
+
+
 def _cites_text(value: str, evidence: Optional[str], message: str) -> bool:
-    """The cited substring is in the message and, without quote marks, is exactly the value."""
+    """The cited substring is in the message and, without matched quote marks, is exactly the value."""
     norm_evidence = _normalize_evidence(evidence)
     norm_value = _normalize_fullwidth(value)
-    return _cited(norm_evidence, message) and norm_evidence.strip(_QUOTE_CHARS) == norm_value
+    return _cited(norm_evidence, message) and _strip_matched_quotes(norm_evidence) == norm_value
 
 
 def _cites_code(code: str, evidence: Optional[str], message: str) -> bool:
@@ -406,7 +435,7 @@ def _cites_code(code: str, evidence: Optional[str], message: str) -> bool:
         return False
     lower_evidence = norm_evidence.lower()
     lower_message = norm_message.lower()
-    if lower_evidence not in lower_message or lower_evidence.strip(_QUOTE_CHARS) != code:
+    if lower_evidence not in lower_message or _strip_matched_quotes(lower_evidence) != code:
         return False
     return re.search(rf"(?<![a-z]){re.escape(code)}(?![a-z])", lower_message) is not None
 
@@ -494,17 +523,31 @@ def _is_whole_word(word: str, message: str) -> bool:
     return bool(_word_grounded_spans(word, message))
 
 
-def _maskable_word_spans(word: str, message: str) -> Tuple[Tuple[int, int], ...]:
-    """Only spans that appear after a command/displacement verb or inside quotes can be masked."""
+def _maskable_word_spans(word: str, evidence: Optional[str], message: str) -> Tuple[Tuple[int, int], ...]:
+    """Only spans after a command/displacement verb or explicitly cited inside matched quotes can be masked."""
     from .authorization_grammar import DISPLACEMENT_VERBS
     from .semantic_parser import _FRAME_MUTATION_RE
 
-    verb_before = re.compile(rf"(?:{_FRAME_MUTATION_RE.pattern}|{'|'.join(sorted(DISPLACEMENT_VERBS))})\s*[「“\"『【‘']?\Z")
+    verb_before = re.compile(
+        rf"(?:{_FRAME_MUTATION_RE.pattern}|{'|'.join(sorted(DISPLACEMENT_VERBS))})"
+        rf"\s*[{re.escape(_OPEN_QUOTE_CHARS)}]?\Z"
+    )
+    norm_evidence = _normalize_evidence(evidence)
+    cited_quotes = None
+    if _is_quoted_evidence(norm_evidence):
+        stripped = norm_evidence.strip(" \t")
+        cited_quotes = (stripped[0], stripped[-1])
     maskable = []
     for start, end in _word_grounded_spans(word, message):
         before = message[:start]
-        quoted = start > 0 and end < len(message) and message[start - 1] in _QUOTE_CHARS and message[end] in _QUOTE_CHARS
-        if quoted or verb_before.search(before):
+        explicitly_quoted = (
+            cited_quotes is not None
+            and start > 0
+            and end < len(message)
+            and message[start - 1] == cited_quotes[0]
+            and message[end] == cited_quotes[1]
+        )
+        if explicitly_quoted or verb_before.search(before):
             maskable.append((start, end))
     return tuple(maskable)
 
@@ -570,7 +613,7 @@ def validate_against_ticket(ops: Sequence[PlanOp], ticket: Any, message: str) ->
             reason = _word_check(word, cited.get("word"), norm_message)
             if reason:
                 return fail(reason)
-            mask_spans.extend(_maskable_word_spans(word, norm_message))
+            mask_spans.extend(_maskable_word_spans(word, cited.get("word"), norm_message))
             op_has_message_grounding = True
         index_code = None
         if item.candidate_index is not None:
@@ -599,7 +642,7 @@ def validate_against_ticket(ops: Sequence[PlanOp], ticket: Any, message: str) ->
             reason = _word_check(displaced, cited.get("displaced_word"), norm_message)
             if reason:
                 return fail(reason)
-            mask_spans.extend(_maskable_word_spans(displaced, norm_message))
+            mask_spans.extend(_maskable_word_spans(displaced, cited.get("displaced_word"), norm_message))
             op_has_message_grounding = True
             if facts is not None and facts.occupants:
                 holders = [held for held, words in facts.occupants.items() if displaced in words]

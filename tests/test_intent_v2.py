@@ -963,3 +963,77 @@ class ReviewRound1FixTests(unittest.TestCase):
         bad_shift = bare("select_candidate", word="翔安", candidate_index=1, displace="shift",
                          displaced_word="想按", evidence={"candidate_index": "选1", "displaced_word": "想按"})
         self.assertEqual(decide([bad_shift], "不用顺延想按，直接选1").category, "reject")
+
+
+class ReviewRound2NegationTighteningTests(unittest.TestCase):
+    def select(self, message, index, evidence, card=None):
+        op = bare("select_candidate", word="翔安", candidate_index=index, evidence={"candidate_index": evidence})
+        return intent_v2.decide(
+            plan_of([op]), ticket=ticket() if card is None else card, message=message,
+            sender_is_owner=True, reply_bound=True, ticket_released=False,
+        )
+
+    def test_protective_clause_only_exempts_bounded_no_displace_clause(self):
+        # Trailing negation or refusal in the same clause must stay rejected.
+        for message, op_name, word in (
+            ("不要顺延但别删除想按", "delete", "想按"),
+            ("别顺延也不要加词想按", "add", "想按"),
+        ):
+            with self.subTest(message=message):
+                decision = decide([bare(op_name, word=word, evidence={"word": word})],
+                                  message, card=False, refers_to_pending=False)
+                self.assertEqual((decision.category, decision.reason), ("reject", "negated_message"))
+
+        for message in (
+            "不用顺延但别加入，选1",
+            "不用顺延也不要选1，选1",
+            "直接选1，不用顺延但也别加入",
+            "选1，不用顺延但不要1",
+            "不用顺延跳过第1个，选1",
+            "不用顺延禁止选1，选1",
+        ):
+            with self.subTest(message=message):
+                decision = self.select(message, 1, "选1")
+                self.assertEqual((decision.category, decision.reason), ("reject", "negated_message"))
+
+        # Bounded protective clauses still pass when the write is explicitly grounded.
+        for message in ("不用顺延，直接选1", "选1，不要顺延其他词", "先不用顺延了，选1"):
+            with self.subTest(message=message):
+                decision = self.select(message, 1, "选1")
+                self.assertEqual(decision.category, "write", decision)
+
+    def test_whitespace_and_tabs_are_not_quotes_when_masking_word_spans(self):
+        # Unquoted whitespace/tab-delimited negations and aborts must never be masked out.
+        for message, op_name, word in (
+            ("先 别 删除", "delete", "别"),
+            ("先\t别\t删除", "delete", "别"),
+            ("先 不要 删除", "delete", "不要"),
+            ("先 取消 加入", "add", "取消"),
+            ("加词 别，先 别 加", "add", "别"),
+            ("加词 别 别 加", "add", "别"),
+            ("请 别 删除 别", "delete", "别"),
+            ("我 不 想加 不", "add", "不"),
+            ("我 取消 删除 取消", "delete", "取消"),
+            ("先「别」删除", "delete", "别"),
+        ):
+            with self.subTest(message=message):
+                decision = decide([bare(op_name, word=word, evidence={"word": word})],
+                                  message, card=False, refers_to_pending=False)
+                self.assertEqual((decision.category, decision.reason), ("reject", "negated_message"))
+
+        # Explicit matched quote citation or command-verb argument still grounds literal modal words.
+        for message, op_name, word, ev in (
+            ("删除「别」", "delete", "别", "「别」"),
+            ("把「不」删掉", "delete", "不", "「不」"),
+            ("加词 不", "add", "不", "不"),
+            ("删除 别", "delete", "别", "别"),
+        ):
+            with self.subTest(valid=message):
+                decision = decide([bare(op_name, word=word, evidence={"word": ev})],
+                                  message, card=False, refers_to_pending=False)
+                self.assertEqual(decision.category, "write", decision)
+
+        # Unmatched quote marks in evidence are not stripped as matched quotes.
+        unmatched = decide([bare("delete", word="别", evidence={"word": "「别"})],
+                           "删除「别", card=False, refers_to_pending=False)
+        self.assertEqual((unmatched.category, unmatched.reason), ("reject", "word_not_grounded"))
