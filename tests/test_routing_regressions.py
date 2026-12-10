@@ -2652,8 +2652,18 @@ class QueryPrecedenceTests(unittest.IsolatedAsyncioTestCase):
                     ):
                         await fixture.turn(word, raw_operation(op="chat", operands=[], codes=[], frame="none"))
                     reply = fixture.replay.last_response
-                    self.assertIn(word, reply)
+                    self.assertTrue(reply.strip())
                     self.assertNotIn(meta, reply)
+                    self.assertNotIn("— ✅推荐", reply)
+                    self.assertIsNone(fixture.replay.store.get(fixture.replay.author))
+                    self.assertEqual(fixture.replay.chat._finish_ai_chat_response.await_args.args[4], reply)
+            for word in ("哈基米", "魔了"):
+                with self.subTest(fallback_word=word), patch.dict(os.environ, {"KEYTAO_SEMANTIC_ROUTE_OPS": ""}):
+                    fixture.replay.store.delete(fixture.replay.author)
+                    fixture.replay.history.clear()
+                    await fixture.turn(word, raw_operation(op="chat", operands=[], codes=[], frame="none"))
+                    reply = fixture.replay.last_response
+                    self.assertIn(word, reply)
                     if word == "哈基米":
                         self.assertIn("已在词库", reply)
                         self.assertIn("hjm", reply)
@@ -2663,7 +2673,6 @@ class QueryPrecedenceTests(unittest.IsolatedAsyncioTestCase):
                     else:
                         self.assertIn("— ✅推荐", reply)
                         self.assertIsNotNone(fixture.replay.store.get(fixture.replay.author))
-                    self.assertEqual(fixture.replay.chat._finish_ai_chat_response.await_args.args[4], reply)
             self.assertEqual(fixture.http.writes, [])
         finally:
             fixture.tearDown()

@@ -589,10 +589,24 @@ class B14MultiSelectionTests(unittest.IsolatedAsyncioTestCase):
                 await self.replay.turn({"message": message, "to_me": True}, raw_operation(
                     op=op, operands=list(operands) if op == "query" else [], codes=[],
                 ))
-                for word in operands:
-                    self.assertIn(word, self.replay.last_response)
-                self.assertTrue("未收录" in self.replay.last_response or "候选" in self.replay.last_response)
+                if op == "chat":
+                    self.assertIsNone(self.replay.store.get_record(self.replay.author))
+                    self.assertNotIn("宾语前置", self.replay.last_response)
+                else:
+                    for word in operands:
+                        self.assertIn(word, self.replay.last_response)
+                    self.assertTrue("未收录" in self.replay.last_response or "候选" in self.replay.last_response)
                 self.assertEqual(self.replay.writes, [])
+        with patch.dict(os.environ, {"KEYTAO_SEMANTIC_ROUTE_OPS": ""}):
+            self.replay.store.delete(self.replay.author)
+            self.replay.history.clear()
+            await self.replay.turn({"message": "宾语前置 定语后置", "to_me": True}, raw_operation(
+                op="chat", operands=[], codes=[],
+            ))
+            for word in words[:2]:
+                self.assertIn(word, self.replay.last_response)
+            self.assertIn("候选", self.replay.last_response)
+            self.assertEqual(self.replay.writes, [])
     async def test_r1_exact_t3_selects_seven_bound_creates(self):
         prompt = await self.candidates(*b14_multi_select_FACTS)
         record = self.replay.store.get_record(self.replay.author)

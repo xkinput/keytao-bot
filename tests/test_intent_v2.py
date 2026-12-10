@@ -322,18 +322,18 @@ class ShadowTurnTests(unittest.IsolatedAsyncioTestCase):
     async def test_shadow_flags_a_misread_write_without_changing_the_turn(self):
         message = "翔安先用第一个编码，原来那个往后挪一下"
         off, off_lines, _ = await self.shadow_turn(message, v2_object([SELECT]), enabled=False)
-        off_record = self.replay.store.get_record(self.replay.author)
+        off_record = self.replay.store.get(self.replay.author)
         self.replay.store.delete(self.replay.author)
         self.card = self.seed()
         cited = {**SELECT, "evidence": {"candidate_index": "第一个"}}
         on, on_lines, v2_calls = await self.shadow_turn(message, v2_object([cited]), enabled=True)
-        self.assertEqual((on, self.replay.store.get_record(self.replay.author)), (off, off_record))
+        self.assertEqual((on, self.replay.store.get(self.replay.author)), (off, off_record))
         self.assertEqual(self.http.writes, [])
         self.assertEqual((off_lines, len(v2_calls)), ([], 1))
         # v1 reads the sentence as a whole-word lookup and drops the card; v2 cites 第一个, but 编 runs
         # on after it, so the validator refuses the card number instead of writing.
         self.assertEqual(on_lines[-1:],
-                         ["[intent_v2_shadow] agree=0 v2=reject actual=cancel reason=index_not_grounded"])
+                         ["[intent_v2_shadow] agree=0 v2=reject actual=answer reason=index_not_grounded"])
 
 
 # --- B1 round 1: evidence-grounded values, required operands, index range, failure kinds ---

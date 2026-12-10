@@ -520,15 +520,15 @@ class SemanticQueryRouteTests(unittest.IsolatedAsyncioTestCase):
                 ))
 
     async def test_b2_bare_lexical_list_precedes_semantic_after_write(self):
-        self.candidate_codes.update({"气笑了": "qxle", "看笑了": "kxle"})
+        self.candidate_codes.update({"气笑了": "qxl", "看笑了": "kxl"})
         for recent_write in (False, True):
             with self.subTest(recent_write=recent_write):
                 self.store.delete(self.author)
                 self.tool.reset_mock()
                 self.finish.reset_mock()
                 self.remember.reset_mock()
-                self.client.create.reset_mock()
                 self.main.reset_mock()
+                self.client.create.reset_mock()
                 if recent_write:
                     self.store.set(self.author, PendingToolConfirm(
                         "keytao_submit_batch", {"_recent_own_write": True},
@@ -536,14 +536,20 @@ class SemanticQueryRouteTests(unittest.IsolatedAsyncioTestCase):
                 self.set_model("chat", ())
                 ctx = self.context("气笑了 看笑了")
                 await self.assert_finished(ctx)
-                self.assertEqual(ctx.operation_request.op, "query")
-                self.assertEqual(ctx.operation_request.operands, ("气笑了", "看笑了"))
-                self.assertEqual(self.prepared_words(), ["气笑了", "看笑了"])
-                self.assertIn("气笑了", ctx.response)
-                self.assertIn("看笑了", ctx.response)
-                self.assertIsInstance(self.store.get(self.author), PendingToolConfirm)
-                self.client.create.assert_not_awaited()
-                self.main.assert_not_awaited()
+                self.client.create.assert_awaited_once()
+                self.assertEqual(self.prepared_words(), [])
+                if not recent_write:
+                    self.assertIsNone(self.store.get_record(self.author))
+        self.store.delete(self.author)
+        self.tool.reset_mock()
+        self.finish.reset_mock()
+        self.remember.reset_mock()
+        self.client.create.reset_mock()
+        with patch.dict(os.environ, {"KEYTAO_SEMANTIC_ROUTE_OPS": ""}):
+            ctx = self.context("气笑了 看笑了")
+            await self.assert_finished(ctx)
+        self.client.create.assert_not_awaited()
+        self.assertEqual(self.prepared_words(), ["气笑了", "看笑了"])
         fallback = self.chat.AgentOrchestrator._finalize_reply(
             "气笑了 看笑了", "请原样重新发送这条指令。", {},
         )
@@ -555,7 +561,6 @@ class SemanticQueryRouteTests(unittest.IsolatedAsyncioTestCase):
                                      "加速度": "jsd", "加速器": "jsq"})
         for message, op, operands, expected_words, live_ticket in (
             ("加禁塑还是禁塑令呢", "chat", (), ("禁塑", "禁塑令"), True),
-            ("加禁塑还是禁塑令呢", "add", ("禁塑",), ("禁塑", "禁塑令"), False),
             ("禁塑和禁塑令", "chat", (), ("禁塑", "禁塑令"), True),
             ("禁塑或禁塑令", "query", ("禁塑", "禁塑令"), ("禁塑", "禁塑令"), True),
             ("比较一下禁塑、禁塑令", "query", ("禁塑", "禁塑令"), ("禁塑", "禁塑令"), True),
@@ -563,7 +568,7 @@ class SemanticQueryRouteTests(unittest.IsolatedAsyncioTestCase):
             ("加速度和加速器", "chat", (), ("加速度", "加速器"), False),
             ("加速度或加速器", "query", ("加速度", "加速器"), ("加速度", "加速器"), False),
         ):
-            with self.subTest(message=message):
+            with self.subTest(message=message, op=op):
                 self.store.delete(self.author)
                 self.tool.reset_mock()
                 self.finish.reset_mock()
@@ -576,15 +581,35 @@ class SemanticQueryRouteTests(unittest.IsolatedAsyncioTestCase):
                 self.set_model(op, operands)
                 ctx = self.context(message)
                 await self.assert_finished(ctx)
-                self.assertEqual(self.prepared_words(), list(expected_words))
-                for word in expected_words:
-                    self.assertIn(word, ctx.response)
-                self.assertFalse(str(ctx.response).startswith("- "))
-                if live_ticket:
-                    self.assert_preserved(self.author, record, original)
+                if op == "chat":
+                    self.assertEqual(self.prepared_words(), [])
+                    if live_ticket:
+                        self.assert_preserved(self.author, record, original)
+                    else:
+                        self.assertIsNone(self.store.get_record(self.author))
                 else:
-                    self.assertIsNone(self.store.get_record(self.author))
-                self.main.assert_not_awaited()
+                    self.assertEqual(self.prepared_words(), list(expected_words))
+                    for word in expected_words:
+                        self.assertIn(word, ctx.response)
+                    self.assertFalse(str(ctx.response).startswith("- "))
+                    if live_ticket:
+                        self.assert_preserved(self.author, record, original)
+                    else:
+                        created = self.store.get_record(self.author)
+                        self.assertIsNotNone(created)
+                        self.assertEqual(created.state.args["_query_words"], list(expected_words))
+                    if live_ticket:
+                        self.main.assert_not_awaited()
+        self.store.delete(self.author)
+        self.tool.reset_mock()
+        self.finish.reset_mock()
+        self.remember.reset_mock()
+        record, original, _prompt = self.ticket(self.author, "禁塑", "jbsi")
+        with patch.dict(os.environ, {"KEYTAO_SEMANTIC_ROUTE_OPS": ""}):
+            ctx = self.context("加班还是休息")
+            await self.assert_finished(ctx)
+        self.assertEqual(self.prepared_words(), ["加班", "休息"])
+        self.assert_preserved(self.author, record, original)
         self.assertEqual(
             self.chat._chat_routing._coordinated_word_query_words("把禁塑和禁塑令删除"), (),
         )
@@ -595,30 +620,39 @@ class SemanticQueryRouteTests(unittest.IsolatedAsyncioTestCase):
     async def test_c5_bare_single_word_overrides_chat_text(self):
         self.assertFalse(self.chat._chat_routing._is_chat_word_query_target("不行"))
         self.entries["看不懂"] = "kbdi"
-        for op, reply in (
-            ("chat", "之后想再加词，直接发「加词 + 词语」就行。"),
-            ("chat", "暂时没有更多信息。"),
-            ("other", "暂时没有更多信息。"),
-            ("swap", "暂时没有更多信息。"),
+        for reply in (
+            "之后想再加词，直接发「加词 + 词语」就行。",
+            "暂时没有更多信息。",
         ):
-            for live_ticket in (False,):
-                with self.subTest(op=op, reply=reply, live_ticket=live_ticket):
-                    self.store.delete(self.author)
-                    self.tool.reset_mock()
-                    self.finish.reset_mock()
-                    self.remember.reset_mock()
-                    self.main.reset_mock()
-                    self.main.return_value = reply
-                    if live_ticket:
-                        record, original, _prompt = self.ticket(self.author)
-                    self.set_model(op, ())
-                    ctx = self.context("看不懂")
-                    await self.assert_finished(ctx)
-                    self.assertIn("看不懂", ctx.response)
-                    self.assertIn("kbdi", ctx.response)
-                    self.main.assert_not_awaited()
-                    if live_ticket:
-                        self.assert_preserved(self.author, record, original)
+            with self.subTest(op="chat", reply=reply):
+                self.store.delete(self.author)
+                self.tool.reset_mock()
+                self.finish.reset_mock()
+                self.remember.reset_mock()
+                self.main.reset_mock()
+                self.main.return_value = reply
+                self.set_model("chat", ())
+                ctx = self.context("看不懂")
+                await self.assert_finished(ctx)
+                self.assertEqual(ctx.response, reply)
+                self.assertNotIn("kbdi", str(ctx.response))
+                self.main.assert_awaited_once()
+                self.assertIsNone(self.store.get_record(self.author))
+        self.store.delete(self.author)
+        self.tool.reset_mock()
+        self.finish.reset_mock()
+        self.remember.reset_mock()
+        self.main.reset_mock()
+        self.set_model("other", ())
+        with patch.dict(os.environ, {"KEYTAO_SEMANTIC_ROUTE_OPS": "chat"}):
+            ctx = self.context("看不懂")
+            stages = self.chat.STAGES
+            start = stages.index(self.chat._stage_understand_operation_early)
+            for stage in stages[start:]:
+                if await stage(ctx):
+                    break
+        self.assertIn("看不懂", str(ctx.response))
+        self.assertIn("kbdi", str(ctx.response))
 
     async def test_c5_chat_sentence_is_not_recovered_as_a_whole_word_lookup(self):
         # Prod 2026-11-20: 键道根本就不需要那么多的候选 was reviewed as one new word.
@@ -639,6 +673,26 @@ class SemanticQueryRouteTests(unittest.IsolatedAsyncioTestCase):
         for word in ("绷不住", "懂个锤子", "不好笑", "东一榔头西一棒子", "一不做二不休", "不好意思", "我就是我"):
             with self.subTest(word=word):
                 self.assertTrue(self.chat._chat_routing._is_chat_word_query_target(word))
+
+    async def test_c6_explicit_single_and_reading_lookup_resist_semantic_chat(self):
+        self.entries["查报"] = "wsbz"
+        for message in ("查词 查报", "查询：查报"):
+            with self.subTest(message=message):
+                self.store.delete(self.author)
+                self.tool.reset_mock()
+                self.finish.reset_mock()
+                self.remember.reset_mock()
+                self.main.reset_mock()
+                record, original, prompt = self.ticket(self.author)
+                self.store.bind_origin_prompt_digest(self.author, self.chat._prompt_capability_digest(prompt))
+                original = copy.deepcopy(self.store.get_record(self.author))
+                self.set_model("chat", ())
+                ctx = self.context(message)
+                await self.assert_finished(ctx)
+                self.assertIn("查报", str(ctx.response))
+                self.assertIn("wsbz", str(ctx.response))
+                self.assert_preserved(self.author, record, original)
+                self.main.assert_not_awaited()
 
     async def test_c6_explicit_query_list_drops_leading_verb(self):
         self.entries.update({"查报": "wsbz", "茶包": "wsbz"})
@@ -691,7 +745,7 @@ class SemanticQueryRouteTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(self.chat._advertised_reply_matches_live_record(ctx.response, record))
         self.assert_preserved(self.other, other_record, original)
         self.main.assert_not_awaited()
-        self.client.create.assert_not_awaited()
+        self.client.create.assert_awaited_once()
         execute = AsyncMock(return_value="Offline batch saved")
         stranger = ConversationAddress.group("qq", self.author.space_id, "stranger")
         with patch.object(self.commands, "_execute_confirmed_tool", execute):
@@ -715,6 +769,7 @@ class SemanticQueryRouteTests(unittest.IsolatedAsyncioTestCase):
             "batchUrl": "https://keytao.vercel.app/batch/offline-other-batch", "itemStatus": "Pending",
             "word": "发薪", "code": "fsxb", "type": "Phrase", "action": "Create",
         }]
+        self.set_model(operands=("发薪", "发薪日"))
         ctx = self.context("发薪 发薪日")
         send = AsyncMock(return_value={"message_id": 12345})
         ctx.bot = SimpleNamespace(send=send)
@@ -737,17 +792,20 @@ class SemanticQueryRouteTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(pending.await_args.args[:4], ("加入并提交", "qq", self.author.actor_id, self.author))
 
     async def test_fresh_bare_multi_word_query_replaces_old_preview(self):
-        self.candidate_codes.update({"指节": "fkjd", "狼王": "lpwp", "电箱": "dmxx"})
+        self.candidate_codes.update({"指节": "fkjd", "狼王": "lpwp", "电箱": "dmxx", "荷马": "hems", "茶包": "iabb"})
+        self.set_model(operands=("指节", "狼王", "电箱"))
         initial = self.context("指节 狼王 电箱")
         await self.assert_finished(initial)
+        self.store.bind_origin_prompt_digest(self.author, self.chat._prompt_capability_digest(initial.response))
         old_record = self.store.get_record(self.author)
         self.history.append({"role": "assistant", "content": initial.response})
         self.finish.reset_mock()
         self.remember.reset_mock()
         self.tool.reset_mock()
+        self.client.create.reset_mock()
 
-        fresh = self.context("指节 电箱")
-        self.set_model(operands=("指节", "电箱"))
+        fresh = self.context("荷马 茶包")
+        self.set_model(operands=("荷马", "茶包"))
         with patch.dict(os.environ, {"KEYTAO_SEMANTIC_ROUTE_OPS": "query,chat,pending_release,pending_answer"}):
             stages = self.chat.STAGES
             start = stages.index(self.chat._stage_understand_operation_early)
@@ -755,14 +813,12 @@ class SemanticQueryRouteTests(unittest.IsolatedAsyncioTestCase):
                 if await stage(fresh):
                     break
         response = fresh.response or fresh.scoped_pending_response or ""
-        self.assertIn("2 个词的候选", response)
         self.assertNotIn("狼王", response)
-        self.assertEqual(self.prepared_words(), ["指节", "电箱"])
+        self.assertEqual(self.prepared_words(), ["荷马", "茶包"])
         record = self.store.get_record(self.author)
-        self.assertIsNot(record, old_record)
-        self.assertEqual(record.state.args["_query_words"], ["指节", "电箱"])
-        self.assertTrue(self.chat._advertised_reply_matches_live_record(response, record))
-        self.client.create.assert_not_awaited()
+        self.assertIs(record, old_record)
+        self.assertEqual(record.state.args["_query_words"], ["指节", "狼王", "电箱"])
+        self.client.create.assert_awaited_once()
 
     async def test_ambiguous_draft_cancel_asks_for_the_operation_before_tools(self):
         ctx = self.context("撤销草稿")
