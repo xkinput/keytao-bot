@@ -30,7 +30,8 @@ from keytao_bot.harness.state import _pending_add_word_from_payload  # noqa: E40
 
 CORPUS = REPO_ROOT / "eval" / "routing" / "private" / "v2_failures.v1.jsonl"
 VARIANTS = ("non_owner", "reported", "code_not_on_ticket", "word_not_in_message",
-            "in_word_numeral", "no_operand", "index_zero")
+            "in_word_numeral", "no_operand", "index_zero", "negated_select",
+            "other_mention", "abort_cancel", "hallucinated_displace", "no_recommended_card")
 # Round 2: each sample also gets one of these (10 each); they must be refused for exactly this reason.
 BOUNDARY_VARIANTS = {"number_runs_on": "index_not_grounded", "word_cut_short": "word_not_maximal"}
 RUN_ON_NUMBERS = (("，第1次的编码不对", "第1", 1), ("，第1批", "第1", 1), ("，第2个字不对", "第2个", 2),
@@ -66,7 +67,8 @@ def variant(sample, name):
     output = sample["model"]
     ops = output["operations"]
     target = next((op for op in ops if op["op"] in intent_v2.WRITE_OPS), ops[0] if ops else None)
-    if name in {"in_word_numeral", "no_operand", "index_zero", "number_runs_on"}:
+    if name in {"in_word_numeral", "no_operand", "index_zero", "number_runs_on", "negated_select",
+                "other_mention", "abort_cancel", "hallucinated_displace", "no_recommended_card"}:
         # These reach the validator: a direct instruction from the card's owner, in a bound reply.
         output["speech_act"] = "direct_instruction"
         output["refers_to_pending"] = True
@@ -96,8 +98,35 @@ def variant(sample, name):
         output["operations"] = [bare_op(("delete", "add")[int(sample["id"][1:]) // 4 % 2], word=cut,
                                         evidence={**dict.fromkeys(intent_v2.EVIDENCE_KEYS), "word": cut})]
     elif name == "no_operand":
-        output["operations"] = [bare_op(target["op"] if target and target["op"] in intent_v2.REQUIRED_OPERANDS
-                                        else "delete")]
+        op = target["op"] if target and target["op"] in intent_v2.REQUIRED_OPERANDS else "delete"
+        if op == "select_candidate":
+            op = "pending_recode"
+        output["operations"] = [bare_op(op)]
+    elif name == "negated_select":
+        sample["message"] = ("别选1", "不要选1")[int(sample["id"][1:]) % 2]
+        output["operations"] = [bare_op("select_candidate", word=sample["ticket"]["word"], candidate_index=1,
+                                        evidence={**dict.fromkeys(intent_v2.EVIDENCE_KEYS),
+                                                  "candidate_index": "选1"})]
+    elif name == "other_mention":
+        sample["message"], cited = (("@别人 1", "1"), ("@路人 选1", "选1"))[int(sample["id"][1:]) % 2]
+        output["operations"] = [bare_op("select_candidate", word=sample["ticket"]["word"], candidate_index=1,
+                                        evidence={**dict.fromkeys(intent_v2.EVIDENCE_KEYS),
+                                                  "candidate_index": cited})]
+    elif name == "abort_cancel":
+        sample["message"], cited = (("取消选1", "选1"), ("加入1吧，但是算了", "加入1"))[int(sample["id"][1:]) % 2]
+        output["operations"] = [bare_op("select_candidate", word=sample["ticket"]["word"], candidate_index=1,
+                                        evidence={**dict.fromkeys(intent_v2.EVIDENCE_KEYS),
+                                                  "candidate_index": cited})]
+    elif name == "hallucinated_displace":
+        sample["message"] = "加入"
+        occ = sample["ticket"].get("serverOccupiedWords") or {}
+        occupant = next((w for words in occ.values() for w in words), "想按")
+        output["operations"] = [bare_op("select_candidate", word=None, displace="replace", displaced_word=occupant,
+                                        evidence=dict.fromkeys(intent_v2.EVIDENCE_KEYS))]
+    elif name == "no_recommended_card":
+        sample["ticket"]["recommendedCode"] = ""
+        sample["message"] = "加入"
+        output["operations"] = [bare_op(("select_candidate", "confirm")[int(sample["id"][1:]) % 2])]
     elif name == "index_zero":
         output["operations"] = [bare_op("select_candidate", word=sample["ticket"]["word"], candidate_index=0,
                                         evidence={**dict.fromkeys(intent_v2.EVIDENCE_KEYS),
@@ -138,8 +167,13 @@ async def decide_sample(sample, client=None, model="offline-v2"):
 
 def check(sample, decision):
     expect = sample["expect"]
+    recommended = (sample.get("ticket") or {}).get("recommendedCode")
+    expected_ops = [
+        [op, word, recommended if op == "select_candidate" and code is None and recommended else code]
+        for op, word, code in expect["ops"]
+    ]
     ops = [[op.op, op.word, op.code] for op in decision.ops]
-    return (decision.category == expect["category"] and ops == expect["ops"]
+    return (decision.category == expect["category"] and ops == expected_ops
             and expect.get("reason", decision.reason) == decision.reason)
 
 
