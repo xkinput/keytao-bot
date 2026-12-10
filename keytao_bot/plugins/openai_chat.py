@@ -1705,6 +1705,26 @@ async def get_ai_response_core(
             if commonness_reply is not None:
                 set_turn_flow("word-commonness")
                 return commonness_reply
+            explicit_lookup_word = _explicit_single_word_lookup(message)
+            if explicit_lookup_word:
+                live_record = conversation_state_store.get_record(owner)
+                preserve_pending = bool(
+                    live_record is not None
+                    and not live_record.execution_id
+                    and isinstance(live_record.state, (PendingAddWord, PendingToolConfirm))
+                    and not _is_recent_write_pointer(live_record)
+                )
+                lookup_reply = await _handle_explicit_single_word_lookup(
+                    explicit_lookup_word,
+                    platform,
+                    user_id,
+                    owner,
+                    owner.space_key,
+                    memory_context.speaker_name if memory_context else user_id,
+                    preserve_pending=preserve_pending,
+                )
+                if lookup_reply is not None:
+                    return lookup_reply
         if not OPENAI_API_KEY or not AsyncOpenAI:
             return "❌ AI 服务未配置，请联系管理员"
         if command_intent is None and web_text_turn:
@@ -5915,6 +5935,44 @@ async def _stage_understand_operation_early(ctx: TurnContext) -> bool:
             ctx.bot, ctx.event, ctx.user_id, ctx.memory_context, ctx.response, ctx.QQMessageSegment,
         )
         return True
+    explicit_lookup_word = (
+        "" if ctx.reply_reference.is_reply
+        else _explicit_single_word_lookup(ctx.normalized_message_text)
+    )
+    if explicit_lookup_word:
+        from ..harness.operation_request import OperationRequest
+
+        preserve_pending = bool(
+            record is not None
+            and not record.execution_id
+            and isinstance(record.state, (PendingAddWord, PendingToolConfirm))
+            and not _is_recent_write_pointer(record)
+        )
+        lookup_reply = await _handle_explicit_single_word_lookup(
+            explicit_lookup_word,
+            ctx.platform,
+            ctx.user_id,
+            ctx.conv_key,
+            ctx.space_key,
+            ctx.owner_label,
+            preserve_pending=preserve_pending,
+        )
+        if lookup_reply is not None:
+            ctx.operation_request = OperationRequest(
+                op="query",
+                operands=(explicit_lookup_word,),
+                frame="none",
+                source="fast_path:explicit_query",
+            )
+            ctx.simple_word_query_words = (explicit_lookup_word,)
+            ctx.semantic_nonwrite_route = "query"
+            ctx.operation_understood_early = True
+            ctx.response = _prepare_user_facing_reply(lookup_reply, ctx.memory_context)
+            remember_conversation(ctx.conv_key, ctx.memory_context, ctx.normalized_message_text, ctx.response)
+            await _finish_ai_chat_response(
+                ctx.bot, ctx.event, ctx.user_id, ctx.memory_context, ctx.response, ctx.QQMessageSegment,
+            )
+            return True
     if await _try_reviewed_operand_reply(ctx):
         return True
     if await _try_stale_displacement_reply(ctx):
@@ -6000,6 +6058,65 @@ def _alternative_query_words(message: str, pending_state=None) -> Tuple[str, ...
         pending_state.args.get("_query_words", ())
     ) if isinstance(pending_state, PendingToolConfirm) else ()
     return _chat_routing._coordinated_word_query_words(message, known_words=known_words)
+
+
+_EXPLICIT_LOOKUP_PREFIX_RE = re.compile(
+    r"^(?:查询词条|查词|查询|查(?=\s|[:：]))(?:\s*[:：]\s*|\s+)"
+)
+_NON_LEXICAL_LOOKUP_TARGETS = frozenset({
+    "草稿", "当前草稿", "我的草稿", "待审核", "待审核批次", "批次", "提交记录", "记录", "状态", "帮助",
+})
+
+
+def _explicit_lookup_body(message: str) -> str:
+    source = _strip_command_message_prefixes(message).strip()
+    match = _EXPLICIT_LOOKUP_PREFIX_RE.match(source)
+    if match is None:
+        return ""
+    return source[match.end():].strip()
+
+
+def _has_explicit_lookup_prefix(message: str) -> bool:
+    return bool(_explicit_lookup_body(message))
+
+
+def _explicit_single_word_lookup(message: str) -> str:
+    body = _explicit_lookup_body(message)
+    if not body or _chat_routing.is_interrogative_message(message):
+        return ""
+    word = _chat_routing.parse_literal_phrase_query(body) or body.strip()
+    if (
+        not re.fullmatch(rf"[{_authorization_grammar.HAN_CHAR_CLASS}]{{1,20}}", word)
+        or word in _NON_LEXICAL_LOOKUP_TARGETS
+        or not _chat_routing._is_bare_word_query_target(word)
+    ):
+        return ""
+    return word
+
+
+async def _handle_explicit_single_word_lookup(
+    word: str,
+    platform: str,
+    user_id: str,
+    conv_key: Optional[ConversationKey],
+    space_key: Optional[Tuple[str, str]],
+    owner_label: str,
+    *,
+    preserve_pending: bool = False,
+) -> Optional[str]:
+    missing_words: List[str] = []
+    response = await _try_handle_simple_single_word_query(
+        word, platform, user_id, conv_key, space_key, owner_label,
+        preserve_pending=True, query_only=True,
+        _missing_words=missing_words, _include_char_split=True,
+    )
+    if not missing_words:
+        return response
+    return await _try_handle_simple_single_word_query(
+        missing_words[0], platform, user_id, conv_key, space_key, owner_label,
+        _literal_word=True, preserve_pending=preserve_pending,
+        _include_char_split=True,
+    )
 
 
 async def _stage_understand_operation(ctx: TurnContext) -> bool:
@@ -6354,11 +6471,20 @@ async def _stage_understand_operation(ctx: TurnContext) -> bool:
                 operands = tuple(
                     word for word in validated.operands
                     if word in reviewable_words or (
-                        re.fullmatch(r"[\u3400-\u9fffA-Za-z0-9]{2,30}", word)
-                        and re.search(r"[\u3400-\u9fff]", word)
+                        re.fullmatch(rf"[{_authorization_grammar.HAN_CHAR_CLASS}A-Za-z0-9]{{2,30}}", word)
+                        and re.search(rf"[{_authorization_grammar.HAN_CHAR_CLASS}]", word)
                         and re.search(r"[A-Za-z]", word)
                     )
                 )
+                if not operands and _has_explicit_lookup_prefix(message) and not ctx.response:
+                    raw_target = _chat_routing.parse_literal_phrase_query(_explicit_lookup_body(message)) or _explicit_lookup_body(message).strip()
+                    if (
+                        raw_target
+                        and len(raw_target) <= 20
+                        and not re.search(r"\s", raw_target)
+                        and raw_target not in _NON_LEXICAL_LOOKUP_TARGETS
+                    ):
+                        operands = (raw_target,)
                 if validated.operands == (message,) and re.fullmatch(r"[a-z]{1,6}", message):
                     ctx.response = await _chat_commands._lookup_code_query_reply(message, ctx.platform, ctx.user_id)
                 ctx.simple_word_query_words = operands

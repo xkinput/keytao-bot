@@ -26,6 +26,7 @@ from ..harness.state import (
     trusted_word_record_is_complete,
 )
 from ..harness.authorization_grammar import (
+    HAN_CHAR_CLASS,
     DISPLACEMENT_VERBS,
     _NEGATIVE_MODAL_RE,
     _POSITIONAL_REPORTED_CONTEXT_RE,
@@ -253,10 +254,10 @@ _LEADING_COMMAND_PREFIX_RE = re.compile(
 )
 
 
-_PURE_CHINESE_WORDS_RE = re.compile(r'^[\u4e00-\u9fff]+(?:[\s、，,；;]+[\u4e00-\u9fff]+)*$')
+_PURE_CHINESE_WORDS_RE = re.compile(rf"^[{HAN_CHAR_CLASS}]+(?:[\s、，,；;]+[{HAN_CHAR_CLASS}]+)*$")
 
 
-_PURE_CHINESE_TOKEN_RE = re.compile(r'^[\u4e00-\u9fff]{1,30}$')
+_PURE_CHINESE_TOKEN_RE = re.compile(rf"^[{HAN_CHAR_CLASS}]{{1,30}}$")
 
 
 _CODE_TOKEN_RE = re.compile(r"^[a-z]{2,12}$", re.IGNORECASE)
@@ -3625,7 +3626,7 @@ async def _get_simple_word_query_words(message_text: str) -> Tuple[str, ...]:
         return ()
     explicit = re.fullmatch(
         r"(?:查词|查询词条|查询|查(?=\s|[:：]))\s*[:：]?\s*"
-        r"(?P<words>[\u3400-\u9fff]{1,20}(?:[\s、，,]+[\u3400-\u9fff]{1,20})*)",
+        rf"(?P<words>[{HAN_CHAR_CLASS}]{{1,20}}(?:[\s、，,]+[{HAN_CHAR_CLASS}]{{1,20}})*)",
         _strip_command_message_prefixes(message_text),
     )
     if explicit is not None:
