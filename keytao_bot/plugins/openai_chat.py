@@ -6465,8 +6465,14 @@ async def _stage_understand_operation(ctx: TurnContext) -> bool:
                     else:
                         ctx.response = UnansweredChatReply("暂时没有更多信息。")
             if validated.op == "query":
+                explicit_lookup = _has_explicit_lookup_prefix(message)
                 reviewable_words = tuple(
-                    word for word in validated.operands if _chat_routing._is_bare_word_query_target(word)
+                    word for word in validated.operands
+                    if (
+                        _chat_routing._is_bare_word_query_target(word)
+                        if explicit_lookup
+                        else _chat_routing._is_chat_word_query_target(word)
+                    )
                 )
                 operands = tuple(
                     word for word in validated.operands
@@ -6476,7 +6482,7 @@ async def _stage_understand_operation(ctx: TurnContext) -> bool:
                         and re.search(r"[A-Za-z]", word)
                     )
                 )
-                if not operands and _has_explicit_lookup_prefix(message) and not ctx.response:
+                if not operands and explicit_lookup and not ctx.response:
                     raw_target = _chat_routing.parse_literal_phrase_query(_explicit_lookup_body(message)) or _explicit_lookup_body(message).strip()
                     if (
                         raw_target
@@ -6487,6 +6493,8 @@ async def _stage_understand_operation(ctx: TurnContext) -> bool:
                         operands = (raw_target,)
                 if validated.operands == (message,) and re.fullmatch(r"[a-z]{1,6}", message):
                     ctx.response = await _chat_commands._lookup_code_query_reply(message, ctx.platform, ctx.user_id)
+                if not operands and not explicit_lookup and not ctx.response:
+                    ctx.semantic_nonwrite_route = "chat"
                 ctx.simple_word_query_words = operands
                 replies = []
                 missing_words = []

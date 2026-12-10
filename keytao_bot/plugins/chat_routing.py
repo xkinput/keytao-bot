@@ -3568,17 +3568,24 @@ def _coordinated_word_query_words(message_text: str, *, known_words: Tuple[str, 
 _CHAT_SENTENCE_SHAPE_RE = re.compile(
     r"(.)[不没]\1"  # A-not-A questions: 是不是/有没有/要不要
     r"|(?:就|都|也|还|并|根本|完全|真的?)(?:不|没)"
-    r"|不(?:需要|用|想|会|能|必)(?![\u3400-\u9fff]?$)"
+    rf"|不(?:需要|用|想|会|能|必)(?![{HAN_CHAR_CLASS}]?$)"
     r"|(?:规则|原理|意思|方法|区别|特点|作用)是"
-    r"|^(?:把|将)[\u3400-\u9fff]{1,12}(?:放|排|挪|移|调|改|换|删|提)"
+    rf"|^(?:把|将)[{HAN_CHAR_CLASS}]{{1,12}}(?:放|排|挪|移|调|改|换|删|提)"
     r"|[了吗呢吧啊呀嘛啦]$"
     r"|(?:是吧|对吧|对不对|是不是|还好|挺好|不错|还行|就行|就好|而已)$"
+)
+_PASSIVE_OR_COMPLAINT_CLAUSE_RE = re.compile(
+    r"被.{1,8}(?:删|踢|封|禁|撤|吞|拦|屏蔽|退|清)"
+    r"|(?:老是|总是|动不动|经常|一直).{1,12}(?:被|删|踢|封|禁|撤|吞|拦|挂|崩|坏|掉线|出错|异常|不回|没反应)"
 )
 
 
 def _looks_like_chat_sentence(word: str) -> bool:
     """A long clause with sentence function words is prose, not a new entry."""
-    return len(word) >= 5 and _CHAT_SENTENCE_SHAPE_RE.search(word) is not None
+    return (
+        (len(word) >= 4 and _PASSIVE_OR_COMPLAINT_CLAUSE_RE.search(word) is not None)
+        or (len(word) >= 5 and _CHAT_SENTENCE_SHAPE_RE.search(word) is not None)
+    )
 
 
 def _is_chat_word_query_target(word: str) -> bool:
@@ -3643,6 +3650,8 @@ async def _get_simple_word_query_words(message_text: str) -> Tuple[str, ...]:
     structural_words = tuple(_extract_pure_chinese_words(message_text))
     if not structural_words:
         return ()
+    if len(structural_words) == 1 and _looks_like_chat_sentence(structural_words[0]):
+        return ()
     if (
         len(structural_words) == 1
         and _is_chat_word_query_target(structural_words[0])
@@ -3669,7 +3678,7 @@ async def _get_simple_word_query_words(message_text: str) -> Tuple[str, ...]:
         return ()
     return tuple(
         word for word in intent.words
-        if _is_bare_word_query_target(word)
+        if _is_chat_word_query_target(word)
     )
 
 
