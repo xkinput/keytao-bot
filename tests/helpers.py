@@ -72,17 +72,29 @@ class FlyKeyReplay(Replay):
             (self.chat.current_operation_capture, self.chat.current_operation_capture.set(None)),
             (self.chat.current_draft_delivery_claims, self.chat.current_draft_delivery_claims.set([])),
         )
+        delivered = []
+        record_delivered = self.chat._record_delivered_reply
+
+        def capture_delivered(text, memory_context):
+            delivered.append(text)
+            return record_delivered(text, memory_context)
+
         try:
             with (
                 patch.object(self.chat, "STAGES", tuple(traced(stage) for stage in self.chat.STAGES)),
                 patch.object(self.chat, "extract_memory_context", AsyncMock(return_value=self.memory)),
                 patch.object(self.chat, "extract_reply_reference_info", AsyncMock(return_value=reply)),
                 patch.object(self.chat, "_classify_message_command_intent", AsyncMock(return_value=self.chat.MessageCommandIntent())),
+                patch.object(self.chat, "_record_delivered_reply", side_effect=capture_delivered),
             ):
                 await self.chat._handle_ai_chat_serialized(SimpleNamespace(), event, "qq", self.author.actor_id)
                 ctx = captured[-1]
                 response = ctx.response if ctx.response is not None else ctx.scoped_pending_response
-                self.last_response = self.chat._prepare_user_facing_reply(str(response), self.memory)
+                self.last_response = (
+                    delivered[-1]
+                    if delivered
+                    else self.chat._prepare_user_facing_reply(str(response), self.memory)
+                )
         finally:
             for variable, token in reversed(tokens):
                 variable.reset(token)
