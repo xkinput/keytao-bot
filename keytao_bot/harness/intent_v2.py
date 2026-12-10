@@ -53,9 +53,10 @@ REQUIRED_OPERANDS = {
 _CARD_NUMBER = r"[1-9][0-9]?|[一二两三四五六七八九十]"
 _CARD_UNITS = ("个", "号", "项", "条", "位")
 _MINUS_SIGNS = ("-", "－", "−")
+_TRAILING_PARTICLES = "吧啊呀哈"
 _ORDINAL_EVIDENCE_RE = re.compile(
-    rf"(?:选|换|加入)?\s*第\s*(?P<nth>{_CARD_NUMBER})\s*(?P<nth_unit>{'|'.join(_CARD_UNITS)})?"
-    rf"|(?:选|换|加入)\s*(?P<verb>[1-9][0-9]?)\s*号?"
+    rf"(?:选|换|加入|要)?\s*第\s*(?P<nth>{_CARD_NUMBER})\s*(?P<nth_unit>{'|'.join(_CARD_UNITS)})?"
+    rf"|(?:选|换|加入|要)\s*(?P<verb>[1-9][0-9]?)\s*号?"
     rf"|(?P<numbered>{_CARD_NUMBER})\s*号"
 )
 _QUOTE_CHARS = "「」“”\"'『』‘’【】《》 \t"
@@ -299,20 +300,59 @@ class TicketCheck:
     ops: Tuple[ResolvedOp, ...] = ()
 
 
+def _normalize_message(message: str) -> str:
+    """NFKC-normalize and strip bot address/command prefixes identically to the parser."""
+    from ..plugins.chat_routing import _strip_command_message_prefixes
+
+    return _strip_command_message_prefixes(unicodedata.normalize("NFKC", message))
+
+
+def _normalize_evidence(evidence: Optional[str]) -> Optional[str]:
+    return unicodedata.normalize("NFKC", evidence) if isinstance(evidence, str) else None
+
+
+def _clause_at(message: str, start: int, end: int) -> str:
+    left = max((message.rfind(sep, 0, start) for sep in "，,。.!！?？;；\n"), default=-1) + 1
+    right_hits = [pos for sep in "，,。.!！?？;；\n" if (pos := message.find(sep, end)) != -1]
+    right = min(right_hits) if right_hits else len(message)
+    return message[left:right]
+
+
+def _has_negative_modal(text: str) -> bool:
+    from .authorization_grammar import _NEGATIVE_MODAL_RE
+
+    return _NEGATIVE_MODAL_RE.search(text) is not None
+
+
+def _strip_cited_literals(message: str, literal_words: Sequence[str]) -> str:
+    from .semantic_parser import _FRAME_QUOTE_RE
+
+    text = _FRAME_QUOTE_RE.sub(" ", message)
+    for word in sorted(set(literal_words), key=len, reverse=True):
+        if len(word) >= 2:
+            text = text.replace(word, " ")
+    return text
+
+
 def _cited(evidence: Optional[str], message: str) -> bool:
-    return bool(evidence) and evidence in message
+    norm_evidence = _normalize_evidence(evidence)
+    return bool(norm_evidence) and norm_evidence in unicodedata.normalize("NFKC", message)
 
 
 def _cites_text(value: str, evidence: Optional[str], message: str) -> bool:
     """The cited substring is in the message and, without quote marks, is exactly the value."""
-    return _cited(evidence, message) and evidence.strip(_QUOTE_CHARS) == value
+    norm_evidence = _normalize_evidence(evidence)
+    norm_value = unicodedata.normalize("NFKC", value)
+    return _cited(norm_evidence, message) and norm_evidence.strip(_QUOTE_CHARS) == norm_value
 
 
 def _cites_code(code: str, evidence: Optional[str], message: str) -> bool:
     """The cited code is in the message as a whole token, not inside a longer code."""
-    if not _cited(evidence, message) or evidence.strip(_QUOTE_CHARS).lower() != code:
+    norm_evidence = _normalize_evidence(evidence)
+    norm_message = unicodedata.normalize("NFKC", message)
+    if not norm_evidence or norm_evidence not in norm_message or norm_evidence.strip(_QUOTE_CHARS).lower() != code:
         return False
-    return re.search(rf"(?<![a-z]){re.escape(code)}(?![a-z])", message.lower()) is not None
+    return re.search(rf"(?<![a-z]){re.escape(code)}(?![a-z])", norm_message.lower()) is not None
 
 
 def _is_punctuation(char: str) -> bool:
@@ -322,32 +362,43 @@ def _is_punctuation(char: str) -> bool:
 def _cited_card_number(evidence: Optional[str], message: str) -> Optional[int]:
     """The card number a cited standalone ordinal expression states, else None.
 
-    The cited number must end where the message, whitespace or punctuation does (one card
-    unit such as 号 may follow): 第1次, 第2个字, 选1下, 2号线, 加入1.5 and -1 state no card number.
+    The cited number must end where the message, whitespace, sentence-final particle (吧/啊/呀/哈)
+    or punctuation does (one card unit such as 号 may follow): 第1次, 第2个字, 选1下, 2号线,
+    加入1.5, -1 and negated clauses (别选1, 不要选1) state no card number.
     """
     from ..plugins.pending_card_helpers import _parse_small_card_number
 
-    if not _cited(evidence, message):
+    norm_message = _normalize_message(message)
+    norm_evidence = _normalize_evidence(evidence)
+    if not _cited(norm_evidence, norm_message):
         return None
-    text = evidence.strip()
-    if re.fullmatch(_CARD_NUMBER, text):
-        # A bare number is a card number only when it is the whole message (trailing 。 allowed).
-        core = message.strip()
-        while core and _is_punctuation(core[-1]):
+    text = norm_evidence.strip()
+    bare_text = text
+    while bare_text and (_is_punctuation(bare_text[-1]) or bare_text[-1] in _TRAILING_PARTICLES):
+        bare_text = bare_text[:-1].rstrip()
+    if re.fullmatch(_CARD_NUMBER, bare_text):
+        if _has_negative_modal(norm_message):
+            return None
+        # A bare number is a card number only when it is the whole message (trailing particle/punct allowed).
+        core = norm_message.strip()
+        while core and (_is_punctuation(core[-1]) or core[-1] in _TRAILING_PARTICLES):
             core = core[:-1].rstrip()
-        return _parse_small_card_number(text) if core == text else None
+        return _parse_small_card_number(bare_text) if core == bare_text else None
     match = _ORDINAL_EVIDENCE_RE.fullmatch(text)
     if match is None:
         return None
-    for found in re.finditer(re.escape(evidence), message):
-        before = message[found.start() - 1:found.start()]
+    for found in re.finditer(re.escape(norm_evidence), norm_message):
+        before = norm_message[found.start() - 1:found.start()]
         if before.isdigit() or before in _MINUS_SIGNS:
             continue
-        rest = message[found.end():]
+        if _has_negative_modal(_clause_at(norm_message, found.start(), found.end())):
+            continue
+        rest = norm_message[found.end():]
         if text[-1] not in _CARD_UNITS and rest[:1] in _CARD_UNITS:
             if match.group("verb") and rest[0] != "号":
                 continue  # 选2个 is a count, not card 2
             rest = rest[1:]
+        rest = rest.lstrip(_TRAILING_PARTICLES)
         if rest and not (rest[0].isspace() or (_is_punctuation(rest[0]) and not rest[1:2].isdigit())):
             continue  # 第1次, 第2个字, 2号线; 加入1.5 is a decimal
         return _parse_small_card_number(match.group("nth") or match.group("verb") or match.group("numbered"))
@@ -358,19 +409,23 @@ def _is_whole_word(word: str, message: str) -> bool:
     """Some occurrence of the word is not cut out of a longer word (想 is not cited by 删除想按).
 
     Either the parser's own exact-target rule finds it, or it directly follows a parser command
-    verb (删, 加, 换, 顶替 ...) and ends where a non-word, or one of the parser's right-of-word
-    suffixes (和, 删了, 的编码 ...), begins.
+    verb (删, 加, 换, 顶替 ...) and ends where a non-word, sentence-final particle, or one of
+    the parser's right-of-word suffixes (和, 删了, 的编码 ...), begins.
     """
     from .authorization_grammar import DISPLACEMENT_VERBS, _WORD_RIGHT_SUFFIXES, _exact_target_spans
     from .semantic_parser import _FRAME_MUTATION_RE
 
-    if _exact_target_spans(message, word):
+    norm_message = _normalize_message(message)
+    norm_word = unicodedata.normalize("NFKC", word)
+    if _exact_target_spans(norm_message, norm_word):
         return True
-    verb_before = re.compile(rf"(?:{_FRAME_MUTATION_RE.pattern}|{'|'.join(sorted(DISPLACEMENT_VERBS))})\Z")
-    for found in re.finditer(re.escape(word), message):
-        after = message[found.end():]
-        if verb_before.search(message[:found.start()]) and (
-            not after[:1].isalnum() or after.startswith(_WORD_RIGHT_SUFFIXES)
+    verb_before = re.compile(rf"(?:{_FRAME_MUTATION_RE.pattern}|{'|'.join(sorted(DISPLACEMENT_VERBS))})\s*\Z")
+    for found in re.finditer(re.escape(norm_word), norm_message):
+        after = norm_message[found.end():]
+        trimmed = after.lstrip(_TRAILING_PARTICLES)
+        particle_boundary = len(trimmed) < len(after) and (not trimmed or not trimmed[0].isalnum())
+        if verb_before.search(norm_message[:found.start()]) and (
+            not after[:1].isalnum() or after.startswith(_WORD_RIGHT_SUFFIXES) or particle_boundary
         ):
             return True
     return False
@@ -396,6 +451,7 @@ def validate_against_ticket(ops: Sequence[PlanOp], ticket: Any, message: str) ->
     cited card number, the code the displaced word currently occupies, and for assent or
     confirm the recommended or staged code. Missing evidence never grounds anything.
     """
+    norm_message = _normalize_message(message)
     facts = ticket_facts(ticket)
 
     def fail(reason: str) -> TicketCheck:
@@ -404,21 +460,37 @@ def validate_against_ticket(ops: Sequence[PlanOp], ticket: Any, message: str) ->
     if not ops:
         return fail("no_operations")
     resolved = []
+    literal_words = []
     for item in ops:
-        if not _has_operands(item):
-            return fail("missing_operand")
-        if item.op in TICKET_OPS and facts is None:
+        op = item.op
+        if op in TICKET_OPS and facts is None:
             return fail("no_ticket")
-        cited = item.evidence
+        if (
+            op == "confirm"
+            and item.candidate_index is None
+            and item.code is None
+            and facts is not None
+            and (facts.candidates or facts.recommended)
+        ):
+            op = "select_candidate"
         word = item.word
-        if word is None and item.op in TICKET_OPS and len(facts.words) == 1:
+        if word is None and op in TICKET_OPS and facts is not None and len(facts.words) == 1:
             word = next(iter(facts.words))
-        if item.op in TICKET_OPS and word is not None and word not in facts.words:
+        effective = PlanOp(
+            op, word, item.code, item.candidate_index, item.displace,
+            item.displaced_word, item.submit_after, item.evidence,
+        )
+        if not _has_operands(effective):
+            return fail("missing_operand")
+        cited = item.evidence
+        if op in TICKET_OPS and word is not None and word not in facts.words:
             return fail("word_not_on_ticket")
         if word is not None and not (facts is not None and word in facts.words):
-            reason = _word_check(word, cited.get("word"), message)
+            reason = _word_check(word, cited.get("word"), norm_message)
             if reason:
                 return fail(reason)
+        if word is not None:
+            literal_words.append(unicodedata.normalize("NFKC", word))
         index_code = None
         if item.candidate_index is not None:
             if isinstance(item.candidate_index, bool) or not isinstance(item.candidate_index, int):
@@ -427,7 +499,7 @@ def validate_against_ticket(ops: Sequence[PlanOp], ticket: Any, message: str) ->
                 return fail("index_without_candidates")
             if not 1 <= item.candidate_index <= len(facts.candidates):
                 return fail("index_out_of_range")
-            stated = _cited_card_number(cited.get("candidate_index"), message)
+            stated = _cited_card_number(cited.get("candidate_index"), norm_message)
             if stated is None:
                 return fail("index_not_grounded")
             if stated != item.candidate_index:
@@ -450,19 +522,31 @@ def validate_against_ticket(ops: Sequence[PlanOp], ticket: Any, message: str) ->
                 else:
                     return fail("displaced_word_not_occupant")
             else:
-                reason = _word_check(displaced, cited.get("displaced_word"), message)
+                reason = _word_check(displaced, cited.get("displaced_word"), norm_message)
                 if reason:
                     return fail(reason)
+            literal_words.append(unicodedata.normalize("NFKC", displaced))
+        if (
+            op == "select_candidate"
+            and item.candidate_index is None
+            and code is None
+            and facts is not None
+            and facts.recommended
+        ):
+            code = facts.recommended
         if code is not None and not (
-            _cites_code(code, cited.get("code"), message)
+            _cites_code(code, cited.get("code"), norm_message)
             or code == index_code
             or code == occupant_code
             # Plain assent takes the card's recommendation; confirm takes the staged code.
-            or (item.op in {"select_candidate", "confirm"} and facts is not None and code == facts.recommended)
-            or (item.op == "confirm" and facts is not None and code in facts.codes)
+            or (op in {"select_candidate", "confirm"} and facts is not None and code == facts.recommended)
+            or (op == "confirm" and facts is not None and code in facts.codes)
         ):
             return fail("code_not_grounded")
-        resolved.append(ResolvedOp(item.op, word, code, item.displace, displaced, item.submit_after))
+        resolved.append(ResolvedOp(op, word, code, item.displace, displaced, item.submit_after))
+    if any(item.op in WRITE_OPS for item in resolved):
+        if _has_negative_modal(_strip_cited_literals(norm_message, literal_words)):
+            return fail("negated_message")
     return TicketCheck(True, "", tuple(resolved))
 
 

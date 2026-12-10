@@ -398,10 +398,13 @@ class GroundingFixTests(unittest.TestCase):
 
     def test_write_operations_need_their_operands(self):
         for ops in ([intent_v2.PlanOp("delete")], [intent_v2.PlanOp("add")],
-                    [intent_v2.PlanOp("select_candidate")], [intent_v2.PlanOp("move", word="翔安")]):
+                    [intent_v2.PlanOp("pending_recode")], [intent_v2.PlanOp("move", word="翔安")]):
             with self.subTest(ops=ops):
                 check = intent_v2.validate_against_ticket(ops, ticket(), "翔安 删掉 加入 移到")
                 self.assertEqual((check.ok, check.reason), (False, "missing_operand"))
+        multi_card = SimpleNamespace(args={"items": [{"word": "翔安"}, {"word": "想按"}]})
+        check = intent_v2.validate_against_ticket([intent_v2.PlanOp("select_candidate")], multi_card, "加入")
+        self.assertEqual((check.ok, check.reason), (False, "missing_operand"))
         check = intent_v2.validate_against_ticket([], ticket(), "加入")
         self.assertEqual((check.ok, check.reason), (False, "no_operations"))
 
@@ -543,3 +546,148 @@ class ContentFilterReplyTests(unittest.IsolatedAsyncioTestCase):
             response = await self.metered_reply("你好呀", content_filter_error())
         self.assertEqual(response, CONTENT_FILTER)
         self.assert_untouched(response)
+
+
+# --- B2 batch E1: verifier normalization, particles, 要N, negation guard, s17/f14 ---
+
+class VerifierBatchE1Tests(unittest.TestCase):
+    def select(self, message, index, evidence, *, word="翔安", card=None):
+        op = bare("select_candidate", word=word, candidate_index=index,
+                  evidence={"candidate_index": evidence} if evidence is not None else {})
+        return intent_v2.decide(
+            plan_of([op]), ticket=ticket() if card is None else card, message=message,
+            sender_is_owner=True, reply_bound=True, ticket_released=False,
+        )
+
+    def test_nfkc_and_command_prefix_ground_card_numbers(self):
+        for message, index, evidence, code in (
+            ("１", 1, "１", "xxxf"),
+            ("１", 1, "1", "xxxf"),
+            ("@喵喵 1", 1, "1", "xxxf"),
+            ("＠喵喵 １", 1, "１", "xxxf"),
+            ("喵喵 2", 2, "2", "xxxfo"),
+            ("@机器人 1", 1, "1", "xxxf"),
+        ):
+            with self.subTest(message=message, evidence=evidence):
+                decision = self.select(message, index, evidence)
+                self.assertEqual(decision.category, "write", decision)
+                self.assertEqual([(op.word, op.code) for op in decision.ops], [("翔安", code)])
+
+    def test_trailing_particles_and_punctuation_ground_numbers_and_words(self):
+        for message, index, evidence, code in (
+            ("1吧", 1, "1", "xxxf"),
+            ("1啊", 1, "1", "xxxf"),
+            ("1呀！", 1, "1", "xxxf"),
+            ("1哈。", 1, "1", "xxxf"),
+            ("选1吧", 1, "选1", "xxxf"),
+            ("加入2啊！", 2, "加入2", "xxxfo"),
+            ("第一个呀", 1, "第一个", "xxxf"),
+            ("2号哈", 2, "2号", "xxxfo"),
+        ):
+            with self.subTest(message=message, evidence=evidence):
+                decision = self.select(message, index, evidence)
+                self.assertEqual(decision.category, "write", decision)
+                self.assertEqual([(op.word, op.code) for op in decision.ops], [("翔安", code)])
+
+        for message in ("删除想按吧", "删除想按啊", "删除想按呀", "删除想按哈", "删除想按。", "删除想按！", "删词 想按吧"):
+            with self.subTest(message=message):
+                decision = decide([bare("delete", word="想按", evidence={"word": "想按"})],
+                                  message, card=False, refers_to_pending=False)
+                self.assertEqual(decision.category, "write", decision)
+                self.assertEqual([(op.op, op.word) for op in decision.ops], [("delete", "想按")])
+
+        # Boundaries must remain strictly refused.
+        for message, index, evidence in (("第1次", 1, "第1"), ("选1下", 1, "选1"), ("加入1.5", 1, "加入1"),
+                                         ("选1吧台", 1, "选1")):
+            with self.subTest(boundary=message):
+                decision = self.select(message, index, evidence)
+                self.assertEqual((decision.category, decision.reason), ("reject", "index_not_grounded"))
+        for message, word in (("删除想按", "想"), ("删除想按吧", "想"), ("删除酒吧台", "酒")):
+            with self.subTest(word_boundary=message):
+                decision = decide([bare("delete", word=word, evidence={"word": word})],
+                                  message, card=False, refers_to_pending=False)
+                self.assertEqual((decision.category, decision.reason), ("reject", "word_not_maximal"))
+
+    def test_yao_card_number_grounds_selection(self):
+        for message, index, evidence, code in (
+            ("要1", 1, "要1", "xxxf"),
+            ("要1吧", 1, "要1", "xxxf"),
+            ("要2号", 2, "要2号", "xxxfo"),
+            ("要第2个", 2, "要第2个", "xxxfo"),
+            ("我要1", 1, "要1", "xxxf"),
+        ):
+            with self.subTest(message=message):
+                decision = self.select(message, index, evidence)
+                self.assertEqual(decision.category, "write", decision)
+                self.assertEqual([(op.word, op.code) for op in decision.ops], [("翔安", code)])
+        # Count expression 要2个 is not a card number.
+        decision = self.select("要2个", 2, "要2")
+        self.assertEqual((decision.category, decision.reason), ("reject", "index_not_grounded"))
+
+    def test_negative_modal_blocks_grounding_and_writes(self):
+        for message, evidence in (("别选1", "选1"), ("不要选1", "选1"), ("不要1", "要1"), ("别要1", "要1")):
+            with self.subTest(message=message):
+                self.assertIsNone(intent_v2._cited_card_number(evidence, message))
+                decision = self.select(message, 1, evidence)
+                self.assertEqual(decision.category, "reject", decision)
+        # Even without an index, negated writes on a ticket or off-ticket must be refused.
+        for message, op, card, pending in (
+            ("不要选1", bare("select_candidate"), True, True),
+            ("别加入", bare("select_candidate"), True, True),
+            ("别删除想按", bare("delete", word="想按", evidence={"word": "想按"}), False, False),
+        ):
+            with self.subTest(negated_write=message):
+                decision = decide([op], message, card=card, refers_to_pending=pending)
+                self.assertEqual(decision.category, "reject", decision)
+        # Positive writes whose literal word itself contains a negative morpheme still pass.
+        decision = decide([bare("add", word="不可思议", evidence={"word": "不可思议"})],
+                          "加词 不可思议", card=False, refers_to_pending=False)
+        self.assertEqual(decision.category, "write", decision)
+
+    def test_s17_single_word_card_fills_word_before_operand_check_and_recommended_fallback(self):
+        # s17: word=None, no index/code, displace replace by occupant -> fills word from card & resolves occupant code.
+        card = SimpleNamespace(
+            word="家人们", candidates=[("jrm", True), ("jrmv", False)],
+            server_candidates=[("jrm", True), ("jrmv", False)],
+            server_occupied_words={"jrm": ["将人们"]}, recommended_code="jrmv",
+        )
+        s17_op = bare("select_candidate", word=None, displace="replace", displaced_word="将人们",
+                      evidence={"displaced_word": "将人们"})
+        decision = intent_v2.decide(
+            plan_of([s17_op]), ticket=card, message="加入，顶替 将人们",
+            sender_is_owner=True, reply_bound=True, ticket_released=False,
+        )
+        self.assertEqual(decision.category, "write", decision)
+        self.assertEqual([(op.op, op.word, op.code, op.displaced_word) for op in decision.ops],
+                         [("select_candidate", "家人们", "jrm", "将人们")])
+
+        # Bare select_candidate without index/code/displaced takes facts.recommended.
+        bare_select = bare("select_candidate", word=None)
+        decision = intent_v2.decide(
+            plan_of([bare_select]), ticket=card, message="加入",
+            sender_is_owner=True, reply_bound=True, ticket_released=False,
+        )
+        self.assertEqual(decision.category, "write", decision)
+        self.assertEqual([(op.op, op.word, op.code) for op in decision.ops],
+                         [("select_candidate", "家人们", "jrmv")])
+
+        # Multi-word card still refuses select_candidate with no operands.
+        multi_card = SimpleNamespace(args={"items": [{"word": "翔安"}, {"word": "想按"}]})
+        check = intent_v2.validate_against_ticket([intent_v2.PlanOp("select_candidate")], multi_card, "加入")
+        self.assertEqual((check.ok, check.reason), (False, "missing_operand"))
+
+    def test_f14_confirm_on_candidate_card_normalizes_to_recommended_select_candidate(self):
+        # f14: confirm without index/code on a candidate card normalizes to select_candidate with recommended code.
+        decision = decide([bare("confirm", word=None, submit_after=True)], "加入并提交")
+        self.assertEqual(decision.category, "write", decision)
+        self.assertEqual([(op.op, op.word, op.code, op.submit_after) for op in decision.ops],
+                         [("select_candidate", "翔安", "xxxfoo", True)])
+
+        # On a non-candidate confirmation ticket, confirm stays confirm.
+        confirm_card = SimpleNamespace(word="翔安", candidates=[], server_candidates=[], recommended_code=None)
+        decision = intent_v2.decide(
+            plan_of([bare("confirm", word=None)]), ticket=confirm_card, message="确认",
+            sender_is_owner=True, reply_bound=True, ticket_released=False,
+        )
+        self.assertEqual(decision.category, "write", decision)
+        self.assertEqual([(op.op, op.word, op.code) for op in decision.ops], [("confirm", "翔安", None)])
