@@ -30,6 +30,7 @@ from keytao_bot.harness.state import (
     DraftOperationCoordinator,
     MemoryConversationStateStore,
     PendingAddWord,
+    PendingToolConfirm,
 )
 from keytao_bot.harness import word_discovery as discovery
 
@@ -1027,6 +1028,18 @@ class WordDiscoveryTests(unittest.IsolatedAsyncioTestCase):
         self.store.opt_out(self.actor)
         self.assertIsNone(await self.offer())
         self.tools.assert_not_awaited()
+
+    async def test_live_card_of_the_sender_is_never_replaced_by_an_offer(self):
+        for state in (PendingAddWord("阳光", "yg", [("yg", False)], server_candidates=[("yg", False)]),
+                      PendingToolConfirm("keytao_shift_phrase_code", {"word": "基督徒", "target_code": "jdt"})):
+            with self.subTest(card=type(state).__name__):
+                self.assertTrue(self.pending.set(self.actor, state))
+                record = self.pending.get_record(self.actor)
+                self.assertIs(await self.offer(), record)
+                self.assertFalse(record.execution_id)
+                self.pending.delete(self.actor)
+        self.tools.assert_not_awaited()
+        self.bot.send.assert_not_awaited()
 
     async def test_offer_reply_opt_out_is_permanent_and_releases_only_own_ticket(self):
         await self.offer()

@@ -5837,6 +5837,40 @@ async def _try_reviewed_operand_reply(ctx: TurnContext) -> bool:
     return True
 
 
+def _author_live_card(ctx: TurnContext) -> Optional[PendingStateRecord]:
+    """The author's own unanswered card; the silent recent-write pointer is not a card."""
+    record = conversation_state_store.get_record(ctx.conv_key) if ctx.conv_key is not None else None
+    if (
+        record is None or record.execution_id
+        or not isinstance(record.state, (PendingAddWord, PendingToolConfirm))
+        or _is_recent_write_pointer(record)
+        or record.owner_key != normalize_conversation_key(ctx.conv_key, ctx.space_key)
+        or record.owner_key.platform != ctx.platform or record.owner_key.actor_id != str(ctx.user_id)
+    ):
+        return None
+    return record
+
+
+async def _answer_on_chat_route(
+    ctx: TurnContext, message: str, *, route: str = "chat", card: Optional[PendingStateRecord] = None,
+) -> bool:
+    """Answer on the tool-free conversation route; a live card stays exactly as it is."""
+    ctx.semantic_nonwrite_route = route
+    ctx.released_pending_turn = ctx.semantic_pending_released = True
+    if card is not None:
+        ctx.current_pending_record = card
+    ctx.scoped_pending_state = ctx.scoped_pending_intent = ctx.scoped_pending_response = None
+    ctx.response = None
+    _current_conversational_turn.set(None)
+    await _stage_generate_ai_response(ctx)
+    if isinstance(ctx.response, UnansweredChatReply):
+        ctx.response = enforce_conversational_reply(message, "", ctx.history or [])
+    for stage in RESPONSE_STAGES:
+        if await stage(ctx):
+            return True
+    return True
+
+
 async def _stage_understand_operation_early(ctx: TurnContext) -> bool:
     """Await enabled routing before command stages; retain the legacy shadow slot."""
     if ctx.operation_understood_early:
@@ -6159,18 +6193,7 @@ async def _stage_understand_operation(ctx: TurnContext) -> bool:
         if keyword_only_chat:
             # Only a trigger keyword reached the bot and the model read chat: answer on the
             # tool-free conversation route, never G11 or a word-query recovery (no add card).
-            ctx.semantic_nonwrite_route = "chat"
-            ctx.released_pending_turn = ctx.semantic_pending_released = True
-            ctx.scoped_pending_state = ctx.scoped_pending_intent = ctx.scoped_pending_response = None
-            ctx.response = None
-            _current_conversational_turn.set(None)
-            await _stage_generate_ai_response(ctx)
-            if isinstance(ctx.response, UnansweredChatReply):
-                ctx.response = enforce_conversational_reply(message, "", ctx.history or [])
-            for stage in RESPONSE_STAGES:
-                if await stage(ctx):
-                    return True
-            return True
+            return await _answer_on_chat_route(ctx, message)
         mixed_operations = has_mixed_entry_operations(message)
         mixed_operation_reply = "这条消息包含多个操作，尚未取得完整计划。本次未写入，请分别发送明确的操作指令。"
         if (
@@ -6203,6 +6226,10 @@ async def _stage_understand_operation(ctx: TurnContext) -> bool:
         if (validated.op in {"chat", "other", "help"}
                 and not parse_pending_assent_phrase(message).matched
                 and _extract_explicit_reviewed_add_word(message)):
+            live_card = _author_live_card(ctx)
+            if validated.op != "other" and live_card is not None:
+                # Chat or help on a live card stays chat: the card is kept, never rescued into an add.
+                return await _answer_on_chat_route(ctx, message, route=validated.op, card=live_card)
             response = await _try_handle_simple_single_word_query(
                 message, ctx.platform, ctx.user_id, ctx.conv_key, ctx.space_key, ctx.owner_label,
             )
@@ -6647,6 +6674,10 @@ async def _stage_understand_operation(ctx: TurnContext) -> bool:
                 or resolved.op == "add" and not all(resolved.codes)
             ) and not (validated.op == "delete" and resolved is None and explanation):
                 return False
+            # A question about a write keeps the author's card and is only answered, never replaced.
+            question_card = _author_live_card(ctx) if validated.frame == "question" else None
+            if question_card is not None and (options or resolved is not None and resolved.op != "swap"):
+                return await _answer_on_chat_route(ctx, message, card=question_card)
             if options:
                 response = await _chat_commands.try_handle_model_command_options(
                     options, explanation, ctx.conv_key, ctx.space_key, ctx.owner_label, new_command=True,
@@ -6661,14 +6692,18 @@ async def _stage_understand_operation(ctx: TurnContext) -> bool:
                     ctx.space_key, ctx.owner_label,
                 )
             elif resolved.op == "swap":
+                swappable = bool(len(resolved.operands) == len(set(resolved.operands)) == 2
+                                 and not resolved.codes and not resolved.submit_after)
                 response = (
                     await _chat_commands.try_handle_model_entry_swap(
                         *resolved.operands, ctx.platform, ctx.user_id,
                         ctx.space_key, ctx.owner_label,
+                        **({"keep_card": True} if question_card is not None else {}),
                     )
-                    if len(resolved.operands) == len(set(resolved.operands)) == 2
-                    and not resolved.codes and not resolved.submit_after else None
+                    if swappable else None
                 )
+                if response is None and question_card is not None and swappable:
+                    return await _answer_on_chat_route(ctx, message, card=question_card)
             else:
                 response = await _chat_commands.try_handle_model_command(
                     resolved, ctx.platform, ctx.user_id, ctx.conv_key,

@@ -56,6 +56,7 @@ _DISCOVERY = (
     ('tests.test_operation_request', ()),
     ('tests.test_pending_reply_clarity', ()),
     ('tests.test_card_replace_funnel', ()),
+    ('tests.test_card_replace_behavior', ()),
     ('tests.test_phrase_history', ()),
     ('tests.test_review_gate', ()),
     ('tests.test_add_and_select', ('tests.test_add_and_select.MultiwordRouteTests',)),

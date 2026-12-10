@@ -3813,6 +3813,8 @@ async def _prepare_multi_word_query(
         if current_memory_context.get() is not None
         else ConversationAddress.private(platform, user_id)
     )
+    if explicit_add and not preserve_pending and not previous_scopes and not _void_card_for_new_add(target_key, combined_words):
+        return "原候选无法安全释放，本次未执行。"
     if not conversation_state_store.set(
         target_key, pending, space_key=space_key, owner_label=owner_label,
     ):
@@ -4215,6 +4217,8 @@ async def _try_handle_simple_single_word_query(
                 if current_memory_context.get() is not None
                 else ConversationAddress.private(platform, user_id)
             )
+            if explicit_add_word and not _void_card_for_new_add(target_key, (word,)):
+                return "原候选无法安全释放，本次未执行。"
             # Every displayed candidate selector is an executable contract.
             # Persist the exact shared inventory before rendering any form of
             # it, including a plain lexical lookup.
@@ -9799,8 +9803,14 @@ async def try_handle_model_entry_swap(
     user_id: str,
     space_key: Optional[Tuple[str, str]],
     owner_label: str,
-) -> str:
-    """Resolve a validated pair into the existing author-confirmed swap plan."""
+    *,
+    keep_card: bool = False,
+) -> Optional[str]:
+    """Resolve a validated pair into the existing author-confirmed swap plan.
+
+    keep_card: the caller answers instead of replacing the author's card, so a
+    resolvable pair returns None before anything is voided or staged.
+    """
     expected_words = (first_word, second_word)
     set_turn_flow("draft-op")
     resolved = await _load_merged_word_entries(
@@ -9813,6 +9823,8 @@ async def try_handle_model_entry_swap(
             "服务端无法为这两个词各锁定唯一的词库或草稿记录；"
             "本次未生成换位计划"
         )
+    if keep_card:
+        return None
     conv_key = normalize_conversation_key((platform, user_id), space_key)
     record = conversation_state_store.get_record(conv_key)
     if record is not None and not record.execution_id and not _void_card_for_new_command(record, conv_key):
@@ -10014,6 +10026,7 @@ async def _try_handle_dictionary_delete_command(
             if len({option.codes for option in options}) == len(options):
                 return await try_handle_model_command_options(
                     options, "", normalize_conversation_key((platform, user_id), space_key), space_key, owner_label,
+                    new_command=True,
                 )
         choices = "、".join(
             f"{entry['code']}（{entry['type']}）" for entry in matches
@@ -10822,7 +10835,7 @@ async def _try_handle_standalone_shift(shift, platform, user_id, conv_key, space
     if len(options) > 1:
         return await try_handle_model_command_options(
             options, "", conv_key, space_key, owner_label, shift_options=True,
-            require_shift_confirmation=require_shared_code,
+            require_shift_confirmation=require_shared_code, new_command=True,
         )
     if not options or options[0].op == "move":
         return "目标编码与现有编码相同，本次未执行顺延。"
@@ -10889,7 +10902,7 @@ async def try_handle_bare_word_code(message, platform, user_id, conv_key, space_
     return await try_handle_model_command_options((
         OperationRequest(op="recode", operands=(word,), codes=(old, code)),
         OperationRequest(op="add", operands=(word,), codes=(code,)),
-    ), "", conv_key, space_key, owner_label, word_code_choice=True)
+    ), "", conv_key, space_key, owner_label, word_code_choice=True, new_command=True)
 
 
 async def try_handle_move_to_code_command(
@@ -12422,6 +12435,18 @@ def _void_card_for_new_command(record, conv_key):
         return True  # submit tickets keep their own path: adds keep them, replacements announce it
     from .openai_chat import _current_turn_message, _void_replaced_ticket, get_history
     return _void_replaced_ticket(_current_turn_message.get(""), record, get_history(conv_key))
+
+
+def _void_card_for_new_add(conv_key, words):
+    """An add that does not merge into the author's live card replaces it: void it and say so."""
+    record = conversation_state_store.get_record(conv_key)
+    if (
+        record is None or record.execution_id
+        or not isinstance(record.state, (PendingAddWord, PendingToolConfirm))
+        or isinstance(record.state, PendingAddWord) and record.state.word in words  # the same card, refreshed
+    ):
+        return True
+    return _void_card_for_new_command(record, conv_key)
 
 
 def _announce_replaced_submit(previous, conv_key, response):
