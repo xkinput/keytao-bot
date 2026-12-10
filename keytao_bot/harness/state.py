@@ -5,6 +5,7 @@ import json
 import math
 import os
 import re
+import sys
 import sqlite3
 import time
 import unicodedata
@@ -938,6 +939,27 @@ class PendingStateRecord:
         return self.reconfirmation_code
 
 
+_CARD_REPLACED_HOOKS: Dict[str, Callable[["PendingStateRecord", str], None]] = {}
+
+
+def register_card_replaced_hook(hook: Callable[["PendingStateRecord", str], None]) -> None:
+    """Call ``hook(previous, caller)`` whenever ``set`` overwrites a live, unexecuted card.
+
+    Keyed by the hook's qualified name, so a reloaded module replaces its own hook.
+    """
+    _CARD_REPLACED_HOOKS[f"{hook.__module__}.{hook.__qualname__}"] = hook
+
+
+def card_replace_caller(skip: Tuple[str, ...] = ()) -> str:
+    """``module.function`` of the nearest frame outside this module and the ``skip`` functions."""
+    frame = sys._getframe(1)
+    while frame is not None and (frame.f_code.co_filename == __file__ or frame.f_code.co_name in skip):
+        frame = frame.f_back
+    if frame is None:
+        return "unknown"
+    return f"{str(frame.f_globals.get('__name__', '?')).rsplit('.', 1)[-1]}.{frame.f_code.co_name}"
+
+
 class MemoryConversationStateStore:
     """In-memory pending tickets keyed by the full conversation address."""
 
@@ -1053,6 +1075,17 @@ class MemoryConversationStateStore:
         saved = self._records.get(address) is not None
         if saved and not isinstance(state, PendingTrustedWordRecord):
             mark_turn_outcome("asked-confirmation")
+        if (
+            saved and previous is not None and not previous.execution_id
+            and isinstance(previous.state, (PendingAddWord, PendingToolConfirm))
+        ):
+            # The live card at this address is gone; put_back never comes here.
+            caller = card_replace_caller()
+            for hook in tuple(_CARD_REPLACED_HOOKS.values()):
+                try:
+                    hook(previous, caller)
+                except Exception:
+                    pass  # observation never fails a write
         return saved
 
     def add_advertised_word_set(

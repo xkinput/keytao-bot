@@ -52,6 +52,8 @@ from ..harness.state import (
     PendingTrustedWordRecord,
     PendingToolConfirm,
     SQLiteConversationStateStore,
+    card_replace_caller,
+    register_card_replaced_hook,
 )
 from ..harness.tools import (
     ToolContext,
@@ -2552,7 +2554,41 @@ def _void_replaced_ticket(
             "operationKind": "ticket_replacement",
             "previousNonce": record.nonce, "notice": f"之前那张{_pending_card_kind(record)}（{summary}）已作废。",
         })
+    try:
+        _on_card_replaced(record, card_replace_caller(_VOID_FUNNEL), announced=deliveries is not None)
+    except Exception:
+        pass  # observation never changes the void
     return True
+
+
+# Wrappers that reach _void_replaced_ticket; the caller named in [card_replace] is above them.
+_VOID_FUNNEL = ("_void_replaced_ticket", "_void_author_card_for_new_write", "_void_card_for_new_command", "_on_card_replaced")
+
+
+def _on_card_replaced(previous: PendingStateRecord, caller: str, *, announced: bool = False) -> None:
+    """Record one replacement of the author's live card (B2 batch A: observation only).
+
+    Same exemptions as _void_replaced_ticket: submit tickets (the silent recent-write
+    pointer included); another user's card when the turn's actor is known. Executing
+    records and put_back restores never reach the store hook; the void path may consume
+    a card its own command just began executing, and that still counts.
+    """
+    if (
+        not isinstance(previous.state, (PendingAddWord, PendingToolConfirm))
+        or getattr(previous.state, "function_name", "") == "keytao_submit_batch"
+        or _is_recent_write_pointer(previous)
+    ):
+        return
+    actor = _chat_commands.current_memory_context.get()
+    if actor is not None and (actor.platform, str(actor.user_id)) != (
+        previous.owner_key.platform, previous.owner_key.actor_id,
+    ):
+        return
+    card = getattr(previous.state, "function_name", "") or type(previous.state).__name__
+    logger.info(f"[card_replace] caller={caller} announced={int(announced)} card={card}")
+
+
+register_card_replaced_hook(_on_card_replaced)
 
 
 def _pending_card_kind(record: PendingStateRecord) -> str:
