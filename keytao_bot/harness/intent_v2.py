@@ -1,10 +1,10 @@
-"""Schema v2 operation plans and the ticket-fact validator (B1: shadow mode only).
+"""Schema v2 operation plans and the ticket-fact validator (B1/B2: shadow mode only).
 
 v2 is a superset of the v1 semantic-parse object: one model call returns the v1
-fields existing routing reads plus ``speech_act``, ``operations`` and
-``needs_confirmation``. In B1 nothing executes from v2; ``decide`` only reports
-what v2 + ``validate_against_ticket`` would do so it can be compared with the
-real turn. W1–W8 stay where they are; G8 stays a fixed veto here too.
+fields existing routing reads plus ``speech_act`` and (for write/ticket turns)
+``operations``. Nothing executes from v2 yet; ``decide`` only reports what v2 +
+``validate_against_ticket`` would do so it can be compared with the real turn.
+W1–W8 stay where they are; G8 stays a fixed veto here too.
 """
 
 import re
@@ -25,7 +25,9 @@ WRITE_OPS = frozenset({
     "move", "batch_replace", "draft_submit", "draft_recall", "draft_clear", "draft_keep_only",
 })
 TICKET_OPS = frozenset({"select_candidate", "confirm", "pending_recode", "cancel"})
-V2_KEYS = ("speech_act", "operations", "needs_confirmation")
+V2_KEYS = ("speech_act", "operations")
+_V2_STRIP_KEYS = ("speech_act", "operations", "needs_confirmation")
+_NON_TASK_OPS = frozenset({"query", "chat", "help"})
 _FRAME_OF_SPEECH_ACT = {
     "direct_instruction": "direct", "question": "question", "negated": "negated",
     "reported_or_quoted": "reported", "chat": "none",
@@ -62,32 +64,20 @@ _ORDINAL_EVIDENCE_RE = re.compile(
 _QUOTE_CHARS = "「」“”\"'『』‘’【】《》 \t"
 
 PROMPT_ADDENDUM = """
-Report the object by calling report_interpretation; its arguments are this one JSON object.
-Besides the fields above, always fill speech_act, operations and needs_confirmation. They never change the fields above.
-speech_act: direct_instruction (the sender asks the bot to act now), question, negated,
-reported_or_quoted (the sender relays someone else's words or forwards a command), or chat.
-Quote marks that only delimit a literal word do not make a message reported_or_quoted.
-operations: every requested operation in the user's order, one item per operation, [] for chat or help with no task.
-Each item: op (one of the op values, never other); word (the literal word it acts on, else null);
-code (a lowercase code the user wrote, else null); candidate_index (the 1-based card number the user said, else null;
-never compute it); displace (shift for 顺延/往后挪, replace for 顶替/挤掉, else none); displaced_word (the current
-occupant the user named, else null); submit_after (true only for an explicit 并提交);
-evidence: for word, code, candidate_index and displaced_word, the exact substring of the message that states the
-value, copied verbatim (for candidate_index the whole card-number expression such as 加入1, 第一个, 选2 or 2号, or
-the message itself when it is only a number); null when the value is null or only comes from the ticket.
-For an answer to the sender's OWN live ticket, word may be the ticket word, and code stays null when candidate_index names it.
-For swap, word and displaced_word are the two entries.
-Example on the ticket for 秋雨: 加入2，顺延“春风” -> speech_act direct_instruction, refers_to_pending true, operations
-[{"op":"select_candidate","word":"秋雨","code":null,"candidate_index":2,"displace":"shift","displaced_word":"春风",
-"submit_after":false,"evidence":{"word":null,"code":null,"candidate_index":"加入2","displaced_word":"春风"}}].
-Example: 先删词“甲壳”，然后加词“乙烯” -> operations [{"op":"delete","word":"甲壳",...,"evidence":{"word":"甲壳",...}},
-{"op":"add","word":"乙烯",...,"evidence":{"word":"乙烯",...}}].
-needs_confirmation: true when the plan should be shown to the user before any write.
+Call report_interpretation with one JSON object.
+Keep v1 fields per rules above (query/chat/help: frame="none"; select/confirm: frame="direct").
+Add speech_act (direct_instruction|question|negated|reported_or_quoted|chat; literal word quotes != reported_or_quoted).
+Output operations only for write/ticket ops (omit for query/chat/help).
+Item: op (!=other), non-null word, code, candidate_index (explicit 1-based number; never invent), displace (shift|replace|none), displaced_word, submit_after, evidence (non-null exact message substrings only).
+No-number 加入 -> select_candidate, candidate_index=null, code=null.
+Recode: code=new code; evidence.code=new code token only.
+Swap: word & displaced_word are the two words.
+Ex (ticket 秋雨, "加入2，顺延“春风”"): [{"op":"select_candidate","word":"秋雨","candidate_index":2,"displace":"shift","displaced_word":"春风","evidence":{"candidate_index":"加入2","displaced_word":"春风"}}]
 """
 
 
 def interpretation_schema(op_enum: Sequence[str], frame_enum: Sequence[str]) -> Dict[str, Any]:
-    """JSON schema of the whole v2 object: the v1 fields plus the v2 fields."""
+    """JSON schema of the whole v2 object: the v1 fields plus compact v2 fields."""
     nullable_string = {"type": ["string", "null"]}
     operation = {
         "type": "object",
@@ -101,11 +91,10 @@ def interpretation_schema(op_enum: Sequence[str], frame_enum: Sequence[str]) -> 
             "submit_after": {"type": "boolean"},
             "evidence": {
                 "type": "object", "properties": {key: nullable_string for key in EVIDENCE_KEYS},
-                "required": list(EVIDENCE_KEYS), "additionalProperties": False,
+                "additionalProperties": False,
             },
         },
-        "required": ["op", "word", "code", "candidate_index", "displace", "displaced_word", "submit_after",
-                     "evidence"],
+        "required": ["op"],
         "additionalProperties": False,
     }
     properties = {
@@ -121,11 +110,11 @@ def interpretation_schema(op_enum: Sequence[str], frame_enum: Sequence[str]) -> 
         "relation": {"type": "string"},
         "speech_act": {"type": "string", "enum": list(SPEECH_ACTS)},
         "operations": {"type": "array", "items": operation, "maxItems": MAX_OPERATIONS},
-        "needs_confirmation": {"type": "boolean"},
     }
+    required = [key for key in properties if key != "operations"]
     return {
         "type": "object", "properties": properties,
-        "required": list(properties), "additionalProperties": False,
+        "required": required, "additionalProperties": False,
     }
 
 
@@ -146,7 +135,6 @@ class PlanOp:
 class IntentPlan:
     speech_act: str
     refers_to_pending: bool
-    needs_confirmation: bool
     operations: Tuple[PlanOp, ...]
 
 
@@ -162,14 +150,24 @@ def plan_from_raw(raw: Any) -> Tuple[Optional[IntentPlan], str]:
     """Strictly read the v2 fields; any shape error rejects the whole plan."""
     if not isinstance(raw, Mapping):
         return None, "not_object"
-    missing = [key for key in (*V2_KEYS, "refers_to_pending") if key not in raw]
+    missing = [key for key in ("speech_act", "refers_to_pending") if key not in raw]
+    non_task_omission = raw.get("op") in _NON_TASK_OPS and raw.get("refers_to_pending") is False
+    if "operations" not in raw and not non_task_omission:
+        missing.append("operations")
     if missing:
         return None, "missing:" + ",".join(missing)
     if raw["speech_act"] not in SPEECH_ACTS:
         return None, "invalid_speech_act"
-    if not isinstance(raw["refers_to_pending"], bool) or not isinstance(raw["needs_confirmation"], bool):
+    if not isinstance(raw["refers_to_pending"], bool):
         return None, "invalid_boolean"
-    items = raw["operations"]
+    if "needs_confirmation" in raw and not isinstance(raw["needs_confirmation"], bool):
+        return None, "invalid_boolean"
+    items = raw.get("operations", [])
+    if items is None:
+        if non_task_omission:
+            items = []
+        else:
+            return None, "invalid_operations"
     if not isinstance(items, list) or len(items) > MAX_OPERATIONS:
         return None, "invalid_operations"
     operations = []
@@ -199,7 +197,7 @@ def plan_from_raw(raw: Any) -> Tuple[Optional[IntentPlan], str]:
             return None, "invalid_evidence"
         evidence = {key: cited[key] for key in EVIDENCE_KEYS if isinstance(cited.get(key), str) and cited[key].strip()}
         operations.append(PlanOp(item["op"], word, code, index, displace, displaced, submit_after, evidence))
-    return IntentPlan(raw["speech_act"], raw["refers_to_pending"], raw["needs_confirmation"], tuple(operations)), ""
+    return IntentPlan(raw["speech_act"], raw["refers_to_pending"], tuple(operations)), ""
 
 
 def v1_from_plan(plan: IntentPlan) -> Dict[str, Any]:
@@ -229,9 +227,9 @@ def split_v2_object(full: Mapping[str, Any]) -> Tuple[Dict[str, Any], Optional[I
     """
     inner = full.get("answer") if set(full) - {"_model"} == {"answer"} else full
     plan, error = plan_from_raw(inner)
-    v1 = {key: value for key, value in full.items() if key not in V2_KEYS}
+    v1 = {key: value for key, value in full.items() if key not in _V2_STRIP_KEYS}
     if isinstance(inner, Mapping) and inner is not full:
-        v1["answer"] = {key: value for key, value in inner.items() if key not in V2_KEYS}
+        v1["answer"] = {key: value for key, value in inner.items() if key not in _V2_STRIP_KEYS}
     elif "op" not in v1 and plan is not None:
         v1.update(v1_from_plan(plan))
     return v1, plan, error

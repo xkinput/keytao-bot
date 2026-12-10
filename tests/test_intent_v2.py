@@ -4,6 +4,7 @@ Every message and ticket here is synthetic (the 翔安 fixture from batch A).
 """
 
 import functools
+import hashlib
 import json
 import os
 import unittest
@@ -142,7 +143,11 @@ class PlanSchemaTests(unittest.TestCase):
     def test_plan_ops_are_the_v1_ops_without_other(self):
         self.assertEqual(set(intent_v2.PLAN_OPS), OP_ENUM - {"other"})
         schema = intent_v2.interpretation_schema(OP_ENUM, {"direct"})
-        self.assertEqual(set(schema["required"]), set(schema["properties"]))
+        self.assertNotIn("needs_confirmation", schema["properties"])
+        self.assertEqual(set(schema["required"]), set(schema["properties"]) - {"operations"})
+        op_schema = schema["properties"]["operations"]["items"]
+        self.assertEqual(op_schema["required"], ["op"])
+        self.assertNotIn("required", op_schema["properties"]["evidence"])
 
     def test_malformed_plans_are_rejected_whole(self):
         bad = (
@@ -156,6 +161,7 @@ class PlanSchemaTests(unittest.TestCase):
             {"operations": [{**SELECT, "evidence": "加入1"}]},
             {"operations": [{**SELECT, "evidence": {"candidate_index": 1}}]},
             {"refers_to_pending": "yes"},
+            {"needs_confirmation": "yes"},
         )
         for change in bad:
             with self.subTest(change=change):
@@ -163,7 +169,7 @@ class PlanSchemaTests(unittest.TestCase):
                 self.assertIsNone(plan)
                 self.assertTrue(error)
         self.assertEqual(intent_v2.plan_from_raw(raw_operation())[1],
-                         "missing:speech_act,operations,needs_confirmation")
+                         "missing:speech_act,operations")
 
     def test_v1_projection_hides_v2_fields_and_keeps_the_answer_wrapper(self):
         full = v2_object([SELECT])
@@ -691,3 +697,90 @@ class VerifierBatchE1Tests(unittest.TestCase):
         )
         self.assertEqual(decision.category, "write", decision)
         self.assertEqual([(op.op, op.word, op.code) for op in decision.ops], [("confirm", "翔安", None)])
+
+
+# --- B2 batch E2: SYSTEM_PROMPT lock, compact PROMPT_ADDENDUM & schema, shadow-off byte parity ---
+
+class PromptAndSchemaBatchE2Tests(unittest.IsolatedAsyncioTestCase):
+    def test_system_prompt_sha256_and_addendum_budget(self):
+        digest = hashlib.sha256(SYSTEM_PROMPT.encode("utf-8")).hexdigest()
+        self.assertTrue(digest.startswith("5ef41f85"), digest)
+        self.assertLess(len(intent_v2.PROMPT_ADDENDUM), 1000)
+        self.assertNotIn("needs_confirmation", intent_v2.PROMPT_ADDENDUM)
+        self.assertIn("candidate_index=null", intent_v2.PROMPT_ADDENDUM)
+        self.assertIn("Recode", intent_v2.PROMPT_ADDENDUM)
+
+    def test_compact_schema_and_omitted_fields_parsing(self):
+        schema = intent_v2.interpretation_schema(OP_ENUM, {"direct", "question", "negated", "reported", "none"})
+        self.assertEqual(schema["type"], "object")
+        self.assertFalse(schema["additionalProperties"])
+        self.assertNotIn("needs_confirmation", schema["properties"])
+        self.assertIn("speech_act", schema["required"])
+        self.assertNotIn("operations", schema["required"])
+        op_schema = schema["properties"]["operations"]["items"]
+        self.assertEqual(op_schema["required"], ["op"])
+        self.assertFalse(op_schema["additionalProperties"])
+        ev_schema = op_schema["properties"]["evidence"]
+        self.assertNotIn("required", ev_schema)
+        self.assertFalse(ev_schema["additionalProperties"])
+
+        # Pure chat/query/help may omit operations cleanly.
+        for op_name, act in (("chat", "chat"), ("query", "chat"), ("help", "question")):
+            raw = {**raw_operation(op=op_name, frame="none", refers_to_pending=False), "speech_act": act}
+            v1, plan, error = intent_v2.split_v2_object(raw)
+            self.assertEqual(error, "")
+            self.assertEqual((plan.speech_act, plan.operations), (act, ()))
+            self.assertEqual(v1, raw_operation(op=op_name, frame="none", refers_to_pending=False))
+
+        # Write or pending-ticket ops omitting operations remain safely unparsed.
+        for raw in (
+            {**raw_operation(op="add", frame="direct", refers_to_pending=False), "speech_act": "direct_instruction"},
+            {**raw_operation(op="select_candidate", frame="direct", refers_to_pending=True),
+             "speech_act": "direct_instruction"},
+        ):
+            _, plan, error = intent_v2.split_v2_object(raw)
+            self.assertIsNone(plan)
+            self.assertEqual(error, "missing:operations")
+
+        # Sparse operation item and sparse evidence parse cleanly and pass validation.
+        sparse_raw = {
+            **raw_operation(op="recode", operands=["和马"], codes=["hemsu"], frame="direct"),
+            "speech_act": "direct_instruction",
+            "operations": [{"op": "recode", "word": "和马", "code": "hemsu",
+                            "evidence": {"word": "和马", "code": "hemsu"}}],
+        }
+        _, plan, error = intent_v2.split_v2_object(sparse_raw)
+        self.assertEqual(error, "")
+        decision = intent_v2.decide(
+            plan, ticket=None, message="调频：和马 hems → hemsu",
+            sender_is_owner=True, reply_bound=True, ticket_released=False,
+        )
+        self.assertEqual(decision.category, "write", decision)
+        self.assertEqual([(op.op, op.word, op.code) for op in decision.ops], [("recode", "和马", "hemsu")])
+
+        # Legacy payloads carrying needs_confirmation still strip it from v1 projection.
+        legacy = {**v2_object([SELECT]), "needs_confirmation": True}
+        v1, plan, error = intent_v2.split_v2_object(legacy)
+        self.assertEqual(error, "")
+        self.assertNotIn("needs_confirmation", v1)
+        self.assertIsNotNone(plan)
+
+    async def test_shadow_off_request_body_matches_v1_baseline_byte_for_byte(self):
+        client = FakeClient(json.dumps(raw_operation()))
+        await parse_operation("加词 奈飞 nhfw", "none", client=client, model="glm-test", v2=False)
+        actual = client.create.await_args.kwargs
+        expected = {
+            "model": "glm-test",
+            "messages": [
+                {"role": "system", "content": SYSTEM_PROMPT},
+                {"role": "user", "content": "message: 加词 奈飞 nhfw\npending_context: none"},
+            ],
+            "temperature": 0,
+            "max_tokens": 400,
+            "response_format": {"type": "json_object"},
+            "extra_body": {"thinking": {"type": "disabled"}},
+        }
+        self.assertEqual(
+            json.dumps(actual, sort_keys=True, ensure_ascii=False).encode("utf-8"),
+            json.dumps(expected, sort_keys=True, ensure_ascii=False).encode("utf-8"),
+        )
