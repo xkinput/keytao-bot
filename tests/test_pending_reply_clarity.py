@@ -1,5 +1,6 @@
 """Pending-card refusals name the card; draft writes say they are not submitted yet."""
 
+import functools
 import json
 import os
 import socket
@@ -627,3 +628,144 @@ class UncommittedDraftNoteTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+from tests import test_intent_batch_a as batch_a  # module import: its TestCases are not re-collected here
+
+# 12-06 06:07: the author quoted a bot message that is not the live card (QQ id 999) and said 「提交」.
+OTHER_BOT_MESSAGE = "草稿里有 1 条待提交：\n- 新增「义举」@ ykjl\n要提交就发「提交」。"
+
+
+class QuotedSubmitTests(unittest.IsolatedAsyncioTestCase):
+    """Quoting another bot message and saying 「提交」 submits the author's own draft.
+
+    Real keytao-draft, lookup and review tools; only HTTP and the semantic parse are fake.
+    """
+    setUp = batch_a.XiangAnReplyTests.setUp
+    seed = batch_a.XiangAnReplyTests.seed
+    tearDown = batch_a.B18RealToolTests_tearDown
+
+    def own_row(self):
+        self.http.rows.append({"action": "Create", "word": "义举", "code": "ykjl", "type": "Phrase",
+                               "id": 1, "status": "Pending", "weight": 100, "needsManualReview": False})
+        self.http.version = 1
+
+    async def quoted(self, message, *, message_id="999", quote=OTHER_BOT_MESSAGE, mentioned=()):
+        chat, sent = self.replay.chat, []
+        before = set(chat.background_draft_tasks)
+
+        async def deliver(bot, event, user_id, memory, text, *args, **kwargs):
+            sent.append(chat._prepare_user_facing_reply(text, memory))
+            return True
+
+        reference = functools.partial(harness.ReplyReferenceInfo, message_id=message_id, mentioned_user_ids=mentioned)
+        with (
+            patch.object(harness, "ReplyReferenceInfo", reference),
+            patch.object(chat, "_send_event_response", side_effect=deliver),
+            # The background submit remembers with a generation token and sends only when that succeeds.
+            patch.object(chat, "remember_conversation",
+                         side_effect=lambda *args, **_kwargs: self.replay.remember(*args) or True),
+        ):
+            await self.replay.turn({"message": message, "to_me": True, "quote_target": quote},
+                                   raw_operation(op="draft_submit", operands=[], codes=[]))
+            for task in chat.background_draft_tasks - before:
+                await task
+        return "\n".join([self.replay.last_response, *sent])
+
+    def assert_card_kept(self, response):
+        record = self.replay.store.get_record(self.replay.author)
+        self.assertIs(record, self.ticket_record, response)
+        self.assertFalse(record.execution_id, response)
+        self.assertNotIn("已作废", response)
+
+    async def test_incident_quoted_submit_submits_own_draft_and_keeps_add_card(self):
+        self.own_row()
+        response = await self.quoted("提交")
+        print(f"\n[qq] quoted 提交:\n{response}")
+        self.assertNotIn("未对应", response)
+        self.assertEqual(self.http.submissions, 1, response)
+        self.assertEqual([path for path, _body in self.http.writes], ["/api/bot/batches/offline-batch/submit"], response)
+        self.assert_card_kept(response)
+        self.assertIn("翔安 的选码卡仍待确认", response)
+        self.replay.client.create.assert_not_awaited()  # a closed command: no model call, as in production
+
+    def pointer(self):
+        return PendingToolConfirm("keytao_submit_batch", {
+            "batch_id": "offline-batch", "_recent_own_write": True, "_recent_batch_ids": ["offline-batch"],
+            "_recent_written_items": [{"id": 1, "action": "Create", "word": "义举", "code": "ykjl", "type": "Phrase"}],
+            "_recent_content_version": 1,
+        }, confirmation_source="local_preview")
+
+    async def unquoted(self, message):
+        before = set(self.replay.chat.background_draft_tasks)
+        await self.replay.turn({"message": message, "to_me": True}, raw_operation(op="draft_submit", operands=[], codes=[]))
+        for task in self.replay.chat.background_draft_tasks - before:
+            await task
+        return self.replay.last_response
+
+    async def test_current_card_outsider_and_unquoted_submit_are_unchanged(self):
+        """Pinned on 3461189: only the quote of a message other than the author's card changed."""
+        submit_card = lambda: PendingToolConfirm("keytao_submit_batch", {"batch_id": "offline-batch"})
+        for kind, make, how, submitted, kept in (
+            ("add", None, "current", 1, False),     # the card's own quote: replaced as a new command
+            ("add", None, "unquoted", 1, False),
+            ("pointer", self.pointer, "current", 1, False),
+            ("pointer", self.pointer, "unquoted", 1, False),
+            ("pointer", self.pointer, "outsider", 0, True),
+            ("submit card", submit_card, "current", 1, True),
+            ("submit card", submit_card, "unquoted", 1, True),
+            ("submit card", submit_card, "outsider", 0, True),
+        ):
+            with self.subTest(record=kind, quote=how):
+                self.http.rows.clear()
+                self.http.writes.clear()
+                self.http.submissions = 0
+                self.own_row()
+                if make is None:
+                    self.replay.store.delete(self.replay.author)
+                    self.seed()
+                else:
+                    self.reseed(make())
+                card = self.ticket_record
+                if how == "current":
+                    response = await self.quoted("提交", message_id=batch_a.CARD_MESSAGE_ID,
+                                                 quote=self.card if make is None else "提交草稿")
+                elif how == "outsider":  # the quoted bot message names another user's card
+                    response = await self.quoted("提交", mentioned=("other-user",))
+                else:
+                    response = await self.unquoted("提交")
+                self.assertEqual(self.http.submissions, submitted, response)
+                self.assertEqual(self.replay.store.get_record(self.replay.author) is card, kept, response)
+                self.assertNotIn("仍待确认", response)
+                if how == "outsider":
+                    self.assertIn("这条回复未对应当前待确认操作", response)
+                if kind == "add":
+                    self.assertIn("已作废", response)
+
+    def reseed(self, state):
+        store = self.replay.store
+        store.delete(self.replay.author)
+        self.assertTrue(store.set(self.replay.author, state, owner_label="Offline owner"))
+        record = self.ticket_record = store.get_record(self.replay.author)
+        self.assertTrue(store.bind_origin_message_ids(record, [batch_a.CARD_MESSAGE_ID]))
+        return record
+
+    async def test_incident_quoted_submit_with_live_submit_ticket(self):
+        for name, state in (
+            ("recent write pointer", self.pointer()),
+            ("submit card", PendingToolConfirm("keytao_submit_batch", {"batch_id": "offline-batch"})),
+        ):
+            with self.subTest(record=name):
+                self.http.rows.clear()
+                self.http.writes.clear()
+                self.http.submissions = 0
+                self.own_row()
+                self.reseed(state)
+                response = await self.quoted("提交")
+                print(f"\n[qq] quoted 提交 with {name}:\n{response}")
+                self.assertNotIn("未对应", response)
+                self.assertEqual(self.http.submissions, 1, response)
+                # As an unquoted 「提交」 leaves it: the pointer is consumed, a submit card stays.
+                self.assertEqual(self.replay.store.get_record(self.replay.author) is self.ticket_record,
+                                 name == "submit card", response)
+                self.assertNotIn("仍待确认", response)

@@ -4237,6 +4237,8 @@ class TurnContext:
     # answer read-only, never touch the card, and admit an unavailable service plainly.
     semantic_failure_chat_only: bool = False
     semantic_failure: str = ""
+    # Appended to this turn's background submit reply: the author's card that stays open.
+    submit_reminder: str = ""
     # B1 shadow (KEYTAO_INTENT_V2_SHADOW=1): what the v2 plan saw at parse time.
     intent_v2_shadow: Optional[Dict[str, Any]] = None
     semantic_nonwrite_route: str = ""
@@ -5336,6 +5338,29 @@ def _bound_pending_reply_prompt(record: PendingStateRecord) -> str:
 _BARE_CANCEL_CONTROLS = ("取消", "撤销")
 
 
+async def _submit_own_draft_beside_card(ctx: TurnContext, record: PendingStateRecord) -> bool:
+    """B2 batch F: 「提交」 quoting a message other than the live card submits the author's own draft.
+
+    The unanswered card stays and the reply says so; a submit ticket ends as an unquoted
+    「提交」 leaves it (the recent-write pointer is consumed, a submit card stays).
+    """
+    if getattr(record.state, "function_name", "") != "keytao_submit_batch":
+        ctx.submit_reminder = (
+            f"{record.state.word} 的选码卡仍待确认。" if isinstance(record.state, PendingAddWord)
+            else f"{_pending_card_kind(record)}仍待确认。"
+        )
+    ctx.generic_command_intent = MessageCommandIntent(intent="draft_submit", confidence=1.0)
+    if await _stage_submit_current_draft(ctx):
+        if _is_recent_write_pointer(record):
+            conversation_state_store.delete(ctx.conv_key)
+        return True
+    if ctx.response is None:
+        return False
+    remember_conversation(ctx.conv_key, ctx.memory_context, ctx.normalized_message_text, ctx.response)
+    await _finish_ai_chat_response(ctx.bot, ctx.event, ctx.user_id, ctx.memory_context, ctx.response, ctx.QQMessageSegment)
+    return True
+
+
 async def _try_bound_pending_reply(ctx: TurnContext) -> bool:
     """Resolve the author's closed ticket answers before model routing."""
     message = ctx.normalized_message_text
@@ -5439,6 +5464,12 @@ async def _try_bound_pending_reply(ctx: TurnContext) -> bool:
 
     if ctx.reply_reference.is_reply:
         if not _verified_pending_reply(ctx, record):
+            if (
+                _is_explicit_draft_submit_request(ctx.normalized_message_text)
+                and _referenced_owner_key_from_reply_reference(ctx.reply_reference, ctx.platform)
+                in {None, (ctx.platform, str(ctx.user_id))}
+            ):
+                return await _submit_own_draft_beside_card(ctx, record)
             if assent is not None and (
                 assent.intent in {"pending_confirm", "pending_add_and_submit", "pending_cancel"}
                 or message.strip() == "都加入"
@@ -8417,14 +8448,20 @@ async def _stage_submit_current_draft(ctx: TurnContext) -> bool:
                     "当前草稿操作刚刚开始；为避免重复写入，本次未再次执行"
                 )
             else:
-                scheduled = _schedule_background_draft_operation(
-                    operation,
-                    lambda: _perform_submit_current_draft(
+                reminder = ctx.submit_reminder
+
+                async def submit() -> DraftActionResult:
+                    result = await _perform_submit_current_draft(
                         ctx.platform,
                         ctx.user_id,
                         auto_confirm=True,
                         authorize_current_draft=True,
-                    ),
+                    )
+                    return replace(result, text=f"{result.text}\n{reminder}") if reminder else result
+
+                scheduled = _schedule_background_draft_operation(
+                    operation,
+                    submit,
                     ctx.bot,
                     ctx.event,
                     ctx.user_id,
