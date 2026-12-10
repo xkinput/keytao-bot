@@ -28,6 +28,7 @@ from ..harness.orchestrator import (
     AgentOrchestrator,
     AgentRequestContext,
     AgentRuntimeConfig,
+    _binding_remediation_reply,
     _command_suggestions_match_pending_batch,
     build_system_prompt,
     matches_binding_remediation_reply,
@@ -5345,6 +5346,117 @@ def _bound_pending_reply_prompt(record: PendingStateRecord) -> str:
 _BARE_CANCEL_CONTROLS = ("取消", "撤销")
 
 
+def _nonempty_prompt_digests(*texts: str, platform: str = "") -> set[str]:
+    """Return canonical prompt digests for non-empty candidate prompt variants."""
+    digests: set[str] = set()
+    for raw in texts:
+        if not raw or not str(raw).strip():
+            continue
+        text = str(raw)
+        bases = [text, _without_binding_precheck_notice(text)]
+        for item in tuple(bases):
+            stripped_warn = strip_warning_count_copy(item)
+            bases.append(stripped_warn)
+            if platform:
+                bases.append(strip_bare_batch_ids(render_platform_public_links(stripped_warn, platform)))
+        for base in dict.fromkeys(bases):
+            for variant in (base, _strip_markdown(base)):
+                body = _chat_routing.strip_pending_refusal_header(
+                    re.sub(r"^\s*@\S+\s*", "", variant, count=1)
+                ).strip()
+                if body:
+                    digests.add(_prompt_capability_digest(variant))
+    return digests
+
+
+def _pending_states_share_display_identity(
+    live_state: PendingState,
+    parsed_state: PendingState,
+) -> bool:
+    """Match a text-parsed card against a live ticket without requiring unrendered metadata."""
+    if live_state is None or parsed_state is None:
+        return False
+    if conversation_state_store.states_equivalent(live_state, parsed_state):
+        return True
+    if isinstance(live_state, PendingAddWord) and isinstance(parsed_state, PendingAddWord):
+        if not live_state.word or live_state.word != parsed_state.word:
+            return False
+        live_codes = tuple(
+            str(code or "").strip().lower()
+            for code, _occupied in (live_state.candidates or live_state.server_candidates)
+            if str(code or "").strip()
+        )
+        parsed_codes = tuple(
+            str(code or "").strip().lower()
+            for code, _occupied in parsed_state.candidates
+            if str(code or "").strip()
+        )
+        if live_codes and parsed_codes and (
+            live_codes == parsed_codes or set(live_codes) == set(parsed_codes)
+        ):
+            return True
+        live_recommended = str(live_state.recommended_code or "").strip().lower()
+        parsed_recommended = str(parsed_state.recommended_code or "").strip().lower()
+        return bool(live_recommended and live_recommended == parsed_recommended)
+    if (
+        isinstance(live_state, PendingToolConfirm)
+        and isinstance(parsed_state, PendingToolConfirm)
+        and live_state.function_name == parsed_state.function_name == "keytao_batch_add_to_draft"
+    ):
+        live_pairs = _state.pending_batch_display_pairs(live_state)
+        parsed_pairs = _state.pending_batch_display_pairs(parsed_state)
+        if live_pairs and parsed_pairs and (
+            live_pairs == parsed_pairs or set(live_pairs) == set(parsed_pairs)
+        ):
+            return True
+        live_words = tuple(
+            str(scope.get("word") or "").strip()
+            for scope in (live_state.args or {}).get("_candidate_scopes") or []
+            if isinstance(scope, dict) and str(scope.get("word") or "").strip()
+        )
+        parsed_words = tuple(word for word, _code in parsed_pairs if word)
+        if live_words and parsed_words and set(parsed_words).issubset(set(live_words)):
+            return True
+    return False
+
+
+def _reply_matches_other_owner_record(
+    reply: ReplyReferenceInfo,
+    other: PendingStateRecord,
+    *,
+    normalized_mid: str,
+    digests: set[str],
+    referenced_state: PendingState,
+    extra_texts: Tuple[str, ...] = (),
+    platform: str = "",
+) -> bool:
+    """Check whether a quoted bot message matches another user's live card in the same space."""
+    if normalized_mid and normalized_mid in other.origin_message_ids:
+        return True
+    if other.origin_prompt_digest and other.origin_prompt_digest in digests:
+        return True
+    if digests and (digests & _nonempty_prompt_digests(*extra_texts, platform=platform)):
+        return True
+    if _is_recent_write_pointer(other):
+        return False
+    if referenced_state is not None and _pending_states_share_display_identity(
+        other.state, referenced_state,
+    ):
+        return True
+    if reply.text and _reply_carries_live_candidate_state(reply.text, other):
+        return True
+    if digests:
+        other_history = get_history(other.owner_key)
+        rendered_digests = _nonempty_prompt_digests(
+            _pending_card_text(other, other_history),
+            _bound_pending_reply_prompt(other),
+            platform=platform,
+        )
+        if digests & rendered_digests:
+            return True
+    return False
+
+
 def _quote_allows_own_draft_submit(ctx: TurnContext) -> bool:
     """Fail-closed check for quoting an unrelated bot message (never another user's card or message)."""
     reply = ctx.reply_reference
@@ -5354,44 +5466,90 @@ def _quote_allows_own_draft_submit(ctx: TurnContext) -> bool:
         None, (ctx.platform, str(ctx.user_id)),
     }:
         return False
+    owner_address = (
+        normalize_conversation_key(ctx.conv_key, ctx.space_key)
+        if ctx.conv_key is not None else None
+    )
+    space_key = ctx.space_key if ctx.space_key is not None else (
+        owner_address.space_key if owner_address is not None else None
+    )
+    if space_key is None:
+        return True
     if reply.message_id and conversation_state_store.find_pending_for_other_owner(
-        ctx.space_key, ctx.conv_key, reply_message_id=reply.message_id,
+        space_key, ctx.conv_key, reply_message_id=reply.message_id,
     ) is not None:
         return False
     referenced_state = getattr(ctx, "referenced_pending", None) or (
         _parse_pending_state_from_response(reply.text, None) if reply.text else None
     )
     if referenced_state is not None and conversation_state_store.find_matching_pending_for_other_owner(
-        ctx.space_key, ctx.conv_key, referenced_state,
+        space_key, ctx.conv_key, referenced_state,
     ) is not None:
         return False
+    normalized_mid = _state._normalize_message_id(reply.message_id)
+    digests = _nonempty_prompt_digests(reply.text, platform=ctx.platform) if reply.text else set()
     records = getattr(conversation_state_store, "_records", None)
     if isinstance(records, dict):
         purge = getattr(conversation_state_store, "_purge_expired", None)
         if callable(purge):
             purge()
-        owner_address = (
-            normalize_conversation_key(ctx.conv_key, ctx.space_key)
-            if ctx.conv_key is not None else None
-        )
-        normalized_mid = _state._normalize_message_id(reply.message_id)
-        digests = (
-            {
-                _prompt_capability_digest(reply.text),
-                _prompt_capability_digest(_strip_markdown(reply.text)),
-            } - {""}
-            if reply.text else set()
-        )
         for other in records.values():
             if isinstance(other.state, PendingTrustedWordRecord):
+                continue
+            if (other.space_key or other.owner_key.space_key) != space_key:
                 continue
             if owner_address is not None and other.owner_key == owner_address:
                 continue
             if (other.owner_key.platform, other.owner_key.actor_id) == (ctx.platform, str(ctx.user_id)):
                 continue
-            if normalized_mid and other.owner_key.platform == ctx.platform and normalized_mid in other.origin_message_ids:
+            if _reply_matches_other_owner_record(
+                reply,
+                other,
+                normalized_mid=normalized_mid,
+                digests=digests,
+                referenced_state=referenced_state,
+                platform=ctx.platform,
+            ):
                 return False
-            if ctx.space_key is not None and other.space_key == ctx.space_key and other.origin_prompt_digest in digests:
+    active_ops = getattr(draft_operation_coordinator, "_active", None)
+    if isinstance(active_ops, dict):
+        for address in list(active_ops):
+            operation = draft_operation_coordinator.get(address)
+            if operation is None or operation.status != "awaiting_confirmation":
+                continue
+            op_owner = operation.owner_key
+            if op_owner.space_key != space_key:
+                continue
+            if owner_address is not None and op_owner == owner_address:
+                continue
+            if (op_owner.platform, op_owner.actor_id) == (ctx.platform, str(ctx.user_id)):
+                continue
+            op_origin_ids = getattr(operation, "origin_message_ids", ()) or (
+                (_state._normalize_message_id(getattr(operation, "origin_message_id", "")),)
+                if _state._normalize_message_id(getattr(operation, "origin_message_id", ""))
+                else ()
+            )
+            if normalized_mid and normalized_mid in op_origin_ids:
+                return False
+            if operation.pending_state is not None:
+                op_record = PendingStateRecord(
+                    state=operation.pending_state,
+                    owner_key=op_owner,
+                    space_key=op_owner.space_key,
+                )
+                if _reply_matches_other_owner_record(
+                    reply,
+                    op_record,
+                    normalized_mid=normalized_mid,
+                    digests=digests,
+                    referenced_state=referenced_state,
+                    extra_texts=(operation.prompt_text,),
+                    platform=ctx.platform,
+                ):
+                    return False
+            elif digests and (
+                digests & _nonempty_prompt_digests(operation.prompt_text, platform=ctx.platform)
+            ):
                 return False
     return True
 
@@ -5422,25 +5580,27 @@ async def _submit_own_draft_beside_card(ctx: TurnContext, record: PendingStateRe
         return False
     delivery_token = None
     claim_entry = None
-    if reminder:
-        claims = current_draft_delivery_claims.get()
-        if claims is None:
-            claims = []
-            delivery_token = current_draft_delivery_claims.set(claims)
-        claim_entry = {
-            "platform": ctx.platform,
-            "platformId": ctx.user_id,
-            "operationKind": "ticket_kept",
-            "notice": reminder,
-        }
-        claims.append(claim_entry)
-        if reminder not in ctx.response:
-            ctx.response = f"{ctx.response}\n{reminder}"
-    ctx.response = trust_gate_reply(ctx.response, _current_turn_message.get(""))
+    previous_remediation = _binding_remediation_reply.get()
     try:
+        if reminder:
+            claims = current_draft_delivery_claims.get()
+            if claims is None:
+                claims = []
+                delivery_token = current_draft_delivery_claims.set(claims)
+            claim_entry = {
+                "platform": ctx.platform,
+                "platformId": ctx.user_id,
+                "operationKind": "ticket_kept",
+                "notice": reminder,
+            }
+            claims.append(claim_entry)
+            if reminder not in ctx.response:
+                ctx.response = f"{ctx.response}\n{reminder}"
+        ctx.response = trust_gate_reply(ctx.response, _current_turn_message.get(""))
         remember_conversation(ctx.conv_key, ctx.memory_context, ctx.normalized_message_text, ctx.response)
         await _finish_ai_chat_response(ctx.bot, ctx.event, ctx.user_id, ctx.memory_context, ctx.response, ctx.QQMessageSegment)
     finally:
+        _binding_remediation_reply.set(previous_remediation)
         if delivery_token is not None:
             current_draft_delivery_claims.reset(delivery_token)
         elif claim_entry is not None and (claims := current_draft_delivery_claims.get()) is not None and claim_entry in claims:

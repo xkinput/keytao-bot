@@ -677,7 +677,10 @@ class QuotedSubmitTests(unittest.IsolatedAsyncioTestCase):
                                    raw_operation(op="draft_submit", operands=[], codes=[]))
             for task in chat.background_draft_tasks - before:
                 await task
-        return "\n".join([str(self.replay.last_response), *sent])
+        if sent:
+            self.replay.last_response = sent[-1]
+            return "\n".join(sent)
+        return str(self.replay.last_response)
 
     def assert_card_kept(self, response):
         record = self.replay.store.get_record(self.replay.author)
@@ -904,3 +907,209 @@ class QuotedSubmitTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(await chat._submit_own_draft_beside_card(ctx, self.ticket_record))
         self.assertEqual(ctx.submit_reminder, "")
         self.assertEqual(ctx.generic_command_intent, original_intent)
+
+    async def test_quoted_other_users_background_awaiting_confirmation_submit_is_refused(self):
+        other = harness.ConversationAddress.group(
+            self.replay.author.platform, self.replay.author.space_id, "other-user",
+        )
+        coordinator = self.replay.chat.draft_operation_coordinator
+        cases = (
+            (
+                "submit_warning",
+                "submit",
+                PendingToolConfirm(
+                    "keytao_submit_batch", {"batch_id": "other-batch"},
+                    confirmation_source="server_warning",
+                ),
+                "提交草稿存在 1 项待人工确认警告：词条「盖亚」（ghys）需要人工复核。确认继续提交吗？",
+            ),
+            (
+                "add_and_submit_warning",
+                "add_and_submit",
+                PendingToolConfirm(
+                    "keytao_create_phrase", {"word": "盖亚", "code": "ghys"},
+                    confirmation_source="server_warning",
+                ),
+                "词条「盖亚」（ghys）存在重码警告，确认继续加入并提交吗？",
+            ),
+        )
+        try:
+            for op_case, op_kind, other_pending, warning_prompt in cases:
+                for name, make in (("add card", None), ("recent write pointer", self.pointer)):
+                    with self.subTest(op_case=op_case, record=name):
+                        self.http.rows.clear()
+                        self.http.writes.clear()
+                        self.http.submissions = 0
+                        self.own_row()
+                        self.replay.store.delete(other)
+                        coordinator.clear(other)
+                        op = coordinator.begin(other, op_kind)
+                        self.assertIsNotNone(op)
+                        self.assertTrue(coordinator.mark_awaiting_confirmation(
+                            other, op.operation_id, other_pending, warning_prompt,
+                        ))
+                        if make is None:
+                            self.replay.store.delete(self.replay.author)
+                            self.seed()
+                        else:
+                            self.reseed(make())
+                        own_card = self.ticket_record
+                        response = await self.quoted(
+                            "提交", message_id="", quote=op.prompt_text,
+                            is_to_bot=True, mentioned=(),
+                        )
+                        self.assertEqual(self.http.submissions, 0, response)
+                        self.assertEqual(self.http.writes, [], response)
+                        self.assertIs(self.replay.store.get_record(self.replay.author), own_card, response)
+                        self.assertFalse(own_card.execution_id, response)
+                        live_op = coordinator.get(other)
+                        self.assertIs(live_op, op, response)
+                        self.assertEqual(live_op.status, "awaiting_confirmation", response)
+                        self.assertEqual(live_op.pending_state, other_pending, response)
+                        self.assertIn("这条回复未对应当前待确认操作", response)
+        finally:
+            coordinator.clear(other)
+
+    async def test_quoted_other_users_reviewed_add_card_text_without_digest_or_id_is_refused(self):
+        other = harness.ConversationAddress.group(
+            self.replay.author.platform, self.replay.author.space_id, "other-user",
+        )
+        gaia_payload = dict(batch_a.TICKET, word="盖亚")
+        gaia_ticket = batch_a._pending_add_word_from_payload(batch_a.copy.deepcopy(gaia_payload))
+        legacy_quote = (
+            "是否以编码 xxxfoo 将「翔安」加入草稿？\n"
+            "1. xxxf — 已占用（想按）\n"
+            "2. xxxfo — 已占用（心胸狭窄）\n"
+            "3. xxxfoo — 空位（推荐）"
+        )
+        try:
+            for variant, other_ticket, custom_quote in (
+                ("rendered_same_word", batch_a.ticket(), ""),
+                ("rendered_other_word", gaia_ticket, ""),
+                ("text_parsed_legacy_card", batch_a.ticket(), legacy_quote),
+            ):
+                for name, make in (("add card", None), ("recent write pointer", self.pointer)):
+                    with self.subTest(variant=variant, record=name):
+                        self.http.rows.clear()
+                        self.http.writes.clear()
+                        self.http.submissions = 0
+                        self.own_row()
+                        self.replay.store.delete(other)
+                        self.assertTrue(self.replay.store.set(
+                            other, other_ticket, space_key=self.replay.author.space_key, owner_label="Other user",
+                        ))
+                        other_record = self.replay.store.get_record(other)
+                        self.assertEqual(other_record.origin_message_id, "")
+                        self.assertEqual(other_record.origin_prompt_digest, "")
+                        other_card = custom_quote or self.replay.chat._render_live_single_candidate_record(other_record)
+                        self.assertTrue(other_card)
+                        if make is None:
+                            self.replay.store.delete(self.replay.author)
+                            self.seed()
+                        else:
+                            self.reseed(make())
+                        own_card = self.ticket_record
+                        response = await self.quoted(
+                            "提交", message_id="", quote=other_card,
+                            is_to_bot=True, mentioned=(),
+                        )
+                        self.assertEqual(self.http.submissions, 0, response)
+                        self.assertEqual(self.http.writes, [], response)
+                        self.assertIs(self.replay.store.get_record(self.replay.author), own_card, response)
+                        self.assertFalse(own_card.execution_id, response)
+                        self.assertIs(self.replay.store.get_record(other), other_record, response)
+                        self.assertFalse(other_record.execution_id, response)
+                        self.assertIn("这条回复未对应当前待确认操作", response)
+        finally:
+            self.replay.store.delete(other)
+
+    async def test_cross_space_message_id_collision_does_not_block_own_quoted_submit(self):
+        other_group_user = harness.ConversationAddress.group(
+            self.replay.author.platform, "different-group-9999", "other-user",
+        )
+        other_state = PendingAddWord(
+            "盖亚", "ghys", [("ghys", False)], server_candidates=[("ghys", False)],
+        )
+        original_memory = self.replay.memory
+        original_author = self.replay.author
+        dm_memory = harness.ChatMemoryContext(
+            platform=original_memory.platform,
+            user_id=original_memory.user_id,
+            space_type="private",
+            space_id=original_memory.user_id,
+            speaker_name=original_memory.speaker_name,
+        )
+        try:
+            self.replay.store.delete(other_group_user)
+            self.assertTrue(self.replay.store.set(
+                other_group_user, other_state, space_key=other_group_user.space_key, owner_label="Other group user",
+            ))
+            other_record = self.replay.store.get_record(other_group_user)
+            self.assertTrue(self.replay.store.bind_origin_message_ids(other_record, ["999"]))
+
+            for scope_name, memory in (("group_vs_other_group", original_memory), ("private_dm_vs_other_group", dm_memory)):
+                self.replay.memory = memory
+                self.replay.author = memory.conversation_address
+                for name, make in (("add card", None), ("recent write pointer", self.pointer)):
+                    with self.subTest(scope=scope_name, record=name):
+                        self.http.rows.clear()
+                        self.http.writes.clear()
+                        self.http.submissions = 0
+                        self.own_row()
+                        if make is None:
+                            self.replay.store.delete(self.replay.author)
+                            self.seed()
+                        else:
+                            self.reseed(make())
+                        response = await self.quoted(
+                            "提交", message_id="999", quote=OTHER_BOT_MESSAGE,
+                            is_to_bot=True, mentioned=(),
+                        )
+                        self.assertEqual(self.http.submissions, 1, response)
+                        self.assertNotIn("未对应", response)
+                        if make is None:
+                            self.assert_card_kept(response)
+                            self.assertIn("翔安 的选码卡仍待确认。", response)
+                        else:
+                            self.assertIsNone(self.replay.store.get_record(self.replay.author), response)
+                        self.assertIs(self.replay.store.get_record(other_group_user), other_record, response)
+        finally:
+            self.replay.store.delete(dm_memory.conversation_address)
+            self.replay.store.delete(other_group_user)
+            self.replay.memory = original_memory
+            self.replay.author = original_author
+
+    async def test_foreground_queue_failure_exception_cleans_up_claims_and_remediation_context(self):
+        from keytao_bot.harness import orchestrator
+
+        chat = self.replay.chat
+        self.own_row()
+        self.replay.store.delete(self.replay.author)
+        self.seed()
+        ctx = chat.TurnContext(
+            bot=None, event=None, platform="qq", user_id=self.replay.author.actor_id,
+            normalized_message_text="提交", conv_key=self.replay.author,
+            space_key=self.replay.author.space_key, memory_context=self.replay.memory,
+        )
+        msg_token = chat._current_turn_message.set("提交")
+        claims_token = chat.current_draft_delivery_claims.set([])
+        prev_remediation = orchestrator._binding_remediation_reply.get()
+        orchestrator._binding_remediation_reply.set(None)
+        try:
+            with (
+                patch.object(chat, "_schedule_background_draft_operation", return_value=False),
+                patch.object(chat, "remember_conversation", return_value=True),
+                patch.object(
+                    chat, "_finish_ai_chat_response",
+                    batch_a.AsyncMock(side_effect=RuntimeError("simulated send crash")),
+                ),
+            ):
+                with self.assertRaisesRegex(RuntimeError, "simulated send crash"):
+                    await chat._submit_own_draft_beside_card(ctx, self.ticket_record)
+            self.assertEqual(chat.current_draft_delivery_claims.get(), [])
+            self.assertIsNone(orchestrator._binding_remediation_reply.get())
+            self.assertFalse(chat.matches_binding_remediation_reply(ctx.response, "提交"))
+        finally:
+            orchestrator._binding_remediation_reply.set(prev_remediation)
+            chat.current_draft_delivery_claims.reset(claims_token)
+            chat._current_turn_message.reset(msg_token)
