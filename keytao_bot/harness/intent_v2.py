@@ -255,6 +255,9 @@ class TicketFacts:
     candidates: Tuple[str, ...] = ()
     occupants: Mapping[str, Tuple[str, ...]] = field(default_factory=dict)
     recommended: Optional[str] = None
+    is_candidate_card: bool = False
+    authorizes_write: bool = False
+    snapshot_consistent: bool = True
 
 
 def ticket_facts(state: Any) -> Optional[TicketFacts]:
@@ -262,6 +265,14 @@ def ticket_facts(state: Any) -> Optional[TicketFacts]:
     if state is None:
         return None
     from .semantic_parser import _pending_values
+    from .state import (
+        PendingAddWord,
+        PendingAdvertisedWordSets,
+        PendingToolConfirm,
+        PendingTrustedWordRecord,
+        pending_duplicate_confirmation_is_complete,
+        server_warning_ticket_is_complete,
+    )
 
     words, codes = _pending_values(state)
 
@@ -272,22 +283,90 @@ def ticket_facts(state: Any) -> Optional[TicketFacts]:
             and isinstance(value[0], str) and _CODE_RE.fullmatch(value[0])
         ]
 
-    # Card numbers are positions in the displayed list; they are a fact only when the
-    # structured server snapshot backs that exact list (same rule as positional adds).
-    candidates = codes_of(getattr(state, "server_candidates", None))
-    if candidates != codes_of(getattr(state, "candidates", None)):
-        candidates = []
+    is_non_authorizing = (
+        isinstance(state, (PendingTrustedWordRecord, PendingAdvertisedWordSets))
+        or hasattr(state, "record_digest")
+        or hasattr(state, "snapshots")
+    )
+    fn_name = getattr(state, "function_name", None)
+    state_args = getattr(state, "args", None)
+    is_tool_confirm = (
+        not is_non_authorizing
+        and (
+            isinstance(state, PendingToolConfirm)
+            or (isinstance(fn_name, str) and bool(fn_name.strip()) and isinstance(state_args, dict))
+        )
+    )
+    is_candidate_card = (
+        not is_non_authorizing
+        and not is_tool_confirm
+        and (
+            isinstance(state, PendingAddWord)
+            or any(hasattr(state, attr) for attr in ("candidates", "server_candidates", "recommended_code"))
+        )
+    )
+
+    candidates: Tuple[str, ...] = ()
+    recommended: Optional[str] = None
+    snapshot_consistent = True
+    authorizes_write = False
+
+    if is_candidate_card:
+        # Card numbers are positions in the displayed list; they are valid only when the
+        # structured server snapshot matches that exact displayed list.
+        raw_displayed = getattr(state, "candidates", None) or ()
+        raw_server = getattr(state, "server_candidates", None) or ()
+        displayed = codes_of(raw_displayed)
+        server = codes_of(raw_server)
+        snapshot_consistent = (
+            isinstance(raw_displayed, (list, tuple))
+            and isinstance(raw_server, (list, tuple))
+            and len(displayed) == len(raw_displayed)
+            and len(server) == len(raw_server)
+            and displayed == server
+        )
+        candidates = tuple(server) if snapshot_consistent else ()
+        raw_recommended = getattr(state, "recommended_code", None)
+        if (
+            snapshot_consistent
+            and isinstance(raw_recommended, str)
+            and _CODE_RE.fullmatch(raw_recommended)
+            and raw_recommended in candidates
+        ):
+            recommended = raw_recommended
+        authorizes_write = snapshot_consistent
+    elif is_tool_confirm:
+        source = getattr(state, "confirmation_source", "local_preview")
+        if (
+            not isinstance(fn_name, str)
+            or not fn_name.strip()
+            or not isinstance(state_args, dict)
+            or source not in {"local_preview", "server_warning"}
+        ):
+            snapshot_consistent = False
+            authorizes_write = False
+        elif source == "server_warning":
+            snapshot_consistent = server_warning_ticket_is_complete(state)
+            authorizes_write = snapshot_consistent
+        elif state_args.get("_pending_submitted_confirmed") is True:
+            snapshot_consistent = pending_duplicate_confirmation_is_complete(state)
+            authorizes_write = snapshot_consistent
+        else:
+            snapshot_consistent = True
+            authorizes_write = True
+
     raw_occupants = getattr(state, "server_occupied_words", None) or {}
     occupants = {
         code: tuple(word for word in holders if isinstance(word, str))
         for code, holders in raw_occupants.items()
         if isinstance(code, str) and isinstance(holders, (list, tuple))
     } if isinstance(raw_occupants, Mapping) else {}
-    recommended = getattr(state, "recommended_code", None)
     return TicketFacts(
         words=frozenset(words), codes=frozenset(codes),
-        candidates=tuple(candidates), occupants=occupants,
-        recommended=recommended if isinstance(recommended, str) and _CODE_RE.fullmatch(recommended) else None,
+        candidates=candidates, occupants=occupants, recommended=recommended,
+        is_candidate_card=is_candidate_card,
+        authorizes_write=authorizes_write,
+        snapshot_consistent=snapshot_consistent,
     )
 
 
@@ -311,7 +390,7 @@ class TicketCheck:
 _FULLWIDTH_TABLE = str.maketrans(
     {code: chr(code - 0xFEE0) for code in range(0xFF01, 0xFF5F)} | {0x3000: " "}
 )
-_OTHER_MENTION_RE = re.compile(r"^\s*@\S+")
+_OTHER_MENTION_RE = re.compile(r"^\s*@\s*\S+")
 _EXTRA_NEGATION_RE = re.compile(r"(?:甭|勿|没|未|跳过|排除|放弃)")
 _ABORT_EXTRA_RE = re.compile(r"(?:放弃)")
 _CLAUSE_SPLIT_RE = re.compile(r"[，,。.!！?？;；\n]+")
@@ -330,16 +409,30 @@ def _normalize_fullwidth(text: str) -> str:
     return text.translate(_FULLWIDTH_TABLE)
 
 
-def _normalize_message(message: str) -> str:
-    """Fullwidth-normalize and strip only bot self-mentions / bot self-address prefixes."""
+def _bot_self_mention_names() -> Tuple[str, ...]:
+    """Complete bot trigger/nickname strings reused from chat_routing config."""
     from ..plugins.chat_routing import (
         GROUP_TRIGGER_KEYWORD_ANY,
-        _strip_leading_self_mentions,
+        GROUP_TRIGGER_KEYWORD_START,
+        config,
     )
 
+    nicknames = getattr(config, "nickname", ()) or ()
+    if isinstance(nicknames, str):
+        nicknames = (nicknames,)
+    names = {GROUP_TRIGGER_KEYWORD_ANY, GROUP_TRIGGER_KEYWORD_START}
+    names.update(_normalize_fullwidth(str(name)).strip() for name in nicknames if str(name).strip())
+    return tuple(sorted(names, key=len, reverse=True))
+
+
+def _normalize_message(message: str) -> str:
+    """Fullwidth-normalize and strip only complete bot self-mentions with explicit boundaries."""
+    from ..plugins.chat_routing import GROUP_TRIGGER_KEYWORD_ANY
+
     text = _normalize_fullwidth(message)
-    text = _strip_leading_self_mentions(text)
-    text = re.sub(rf"^(?:\s*{re.escape(GROUP_TRIGGER_KEYWORD_ANY)}[\s,:]+)+", "", text).strip()
+    pattern = "|".join(re.escape(name) for name in _bot_self_mention_names())
+    text = re.sub(rf"^(?:\s*@\s*(?:{pattern})(?:[\s:,，：]+|$))+", "", text).strip()
+    text = re.sub(rf"^(?:\s*{re.escape(GROUP_TRIGGER_KEYWORD_ANY)}[\s:,，：]+)+", "", text).strip()
     return text
 
 
@@ -574,8 +667,9 @@ def validate_against_ticket(ops: Sequence[PlanOp], ticket: Any, message: str) ->
     """
     norm_message = _normalize_message(message)
     facts = ticket_facts(ticket)
-    is_candidate_card = facts is not None and bool(facts.candidates)
-    has_recommended = is_candidate_card and bool(facts.recommended)
+    is_candidate_card = facts is not None and facts.is_candidate_card
+    has_candidates = is_candidate_card and bool(facts.candidates)
+    has_recommended = has_candidates and bool(facts.recommended)
 
     def fail(reason: str) -> TicketCheck:
         return TicketCheck(False, reason)
@@ -590,11 +684,18 @@ def validate_against_ticket(ops: Sequence[PlanOp], ticket: Any, message: str) ->
         op = item.op
         if op in TICKET_OPS and facts is None:
             return fail("no_ticket")
+        if op in TICKET_OPS and op in WRITE_OPS:
+            if not facts.snapshot_consistent:
+                return fail("ticket_snapshot_mismatch")
+            if op == "select_candidate" and not has_candidates:
+                return fail("missing_operand")
+            if not facts.authorizes_write:
+                return fail("ticket_not_authorizing")
         if op == "confirm" and item.candidate_index is None and item.code is None and is_candidate_card:
             if not has_recommended:
                 return fail("missing_operand")
             op = "select_candidate"
-        if op == "select_candidate" and not is_candidate_card:
+        if op == "select_candidate" and not has_candidates:
             return fail("missing_operand")
         word = item.word
         if word is None and op in TICKET_OPS and facts is not None and len(facts.words) == 1:
@@ -619,7 +720,7 @@ def validate_against_ticket(ops: Sequence[PlanOp], ticket: Any, message: str) ->
         if item.candidate_index is not None:
             if isinstance(item.candidate_index, bool) or not isinstance(item.candidate_index, int):
                 return fail("invalid_candidate_index")
-            if not is_candidate_card:
+            if not has_candidates:
                 return fail("index_without_candidates")
             if not 1 <= item.candidate_index <= len(facts.candidates):
                 return fail("index_out_of_range")

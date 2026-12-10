@@ -688,8 +688,9 @@ class VerifierBatchE1Tests(unittest.TestCase):
         self.assertEqual([(op.op, op.word, op.code, op.submit_after) for op in decision.ops],
                          [("select_candidate", "翔安", "xxxfoo", True)])
 
-        # On a non-candidate confirmation ticket, confirm stays confirm.
-        confirm_card = SimpleNamespace(word="翔安", candidates=[], server_candidates=[], recommended_code=None)
+        # On a real PendingToolConfirm ticket, confirm stays confirm.
+        from keytao_bot.harness.state import PendingToolConfirm
+        confirm_card = PendingToolConfirm(function_name="keytao_delete_phrase", args={"word": "翔安"})
         decision = intent_v2.decide(
             plan_of([bare("confirm", word=None)]), ticket=confirm_card, message="确认",
             sender_is_owner=True, reply_bound=True, ticket_released=False,
@@ -1037,3 +1038,140 @@ class ReviewRound2NegationTighteningTests(unittest.TestCase):
         unmatched = decide([bare("delete", word="别", evidence={"word": "「别"})],
                            "删除「别", card=False, refers_to_pending=False)
         self.assertEqual((unmatched.category, unmatched.reason), ("reject", "word_not_grounded"))
+
+
+class ReviewRound2WriteEligibilityTests(unittest.TestCase):
+    def select(self, message, index, evidence, card=None):
+        op = bare("select_candidate", word="翔安", candidate_index=index, evidence={"candidate_index": evidence})
+        return intent_v2.decide(
+            plan_of([op]), ticket=ticket() if card is None else card, message=message,
+            sender_is_owner=True, reply_bound=True, ticket_released=False,
+        )
+
+    def test_bot_self_mention_requires_complete_name_and_explicit_boundary(self):
+        # Other users whose handles start with a bot nickname must NOT be stripped or grounded.
+        for message, evidence in (
+            ("@喵喵1", "1"),
+            ("@喵喵的粉丝 选1", "选1"),
+            ("＠喵喵的粉丝 选1", "选1"),
+            ("@喵喵喵 选1", "选1"),
+            ("@键道大师 选1", "选1"),
+        ):
+            with self.subTest(indexed=message):
+                decision = self.select(message, 1, evidence)
+                self.assertEqual(decision.category, "reject", decision)
+
+        for message in ("@喵喵的粉丝 加入", "@喵喵喵 加入", "@键道大师 加入"):
+            with self.subTest(bare_select=message):
+                decision = decide([bare("select_candidate")], message)
+                self.assertEqual(decision.category, "reject", decision)
+
+        off_ticket = decide([bare("delete", word="想按", evidence={"word": "想按"})],
+                            "@喵喵的粉丝 删除想按", card=False, refers_to_pending=False)
+        self.assertEqual((off_ticket.category, off_ticket.reason), ("reject", "other_user_mention"))
+
+        # Complete bot names with explicit boundaries still ground card selections.
+        for message, evidence in (
+            ("@喵喵 1", "1"),
+            ("@键道 1", "1"),
+            ("＠喵喵　１", "１"),
+            ("@喵喵：选1", "选1"),
+            ("@喵喵，选1", "选1"),
+            ("喵喵 1", "1"),
+        ):
+            with self.subTest(valid_self_mention=message):
+                decision = self.select(message, 1, evidence)
+                self.assertEqual(decision.category, "write", decision)
+
+    def test_non_authorizing_and_snapshot_mismatched_tickets_refuse_confirmation(self):
+        from keytao_bot.harness.state import (
+            PendingAddWord,
+            PendingAdvertisedWordSets,
+            PendingToolConfirm,
+            PendingTrustedWordRecord,
+        )
+
+        # 1) PendingTrustedWordRecord and PendingAdvertisedWordSets carry no write authority.
+        trusted = PendingTrustedWordRecord(
+            word="翔安", code="xxxf", phrase_type="Phrase", record_digest="d1",
+        )
+        for op, message in (
+            (bare("confirm"), "确认"),
+            (bare("confirm", word="翔安"), "加入"),
+            (bare("select_candidate"), "加入"),
+            (bare("pending_recode", word="翔安", code="xxxfo", evidence={"code": "xxxfo"}), "改 xxxfo"),
+        ):
+            with self.subTest(trusted_op=op["op"], message=message):
+                decision = intent_v2.decide(
+                    plan_of([op]), ticket=trusted, message=message,
+                    sender_is_owner=True, reply_bound=True, ticket_released=False,
+                )
+                self.assertEqual(decision.category, "reject", decision)
+
+        advertised = PendingAdvertisedWordSets(snapshots=[])
+        decision = intent_v2.decide(
+            plan_of([bare("confirm")]), ticket=advertised, message="确认",
+            sender_is_owner=True, reply_bound=True, ticket_released=False,
+        )
+        self.assertEqual(decision.category, "reject", decision)
+
+        # 2) Candidate card with mismatched server_candidates refuses confirm and select_candidate.
+        mismatched_card = PendingAddWord(
+            word="翔安",
+            recommended_code="xxxfoo",
+            candidates=[("xxxf", True)],
+            server_candidates=[("xxxfo", True)],
+        )
+        for op, message in (
+            (bare("confirm"), "确认"),
+            (bare("confirm", word="翔安", code="xxxf"), "加入"),
+            (bare("confirm", word="翔安", code="xxxf", evidence={"code": "xxxf"}), "xxxf"),
+            (bare("select_candidate", word="翔安", candidate_index=1, evidence={"candidate_index": "选1"}), "选1"),
+        ):
+            with self.subTest(mismatched_op=op["op"], code=op["code"]):
+                decision = intent_v2.decide(
+                    plan_of([op]), ticket=mismatched_card, message=message,
+                    sender_is_owner=True, reply_bound=True, ticket_released=False,
+                )
+                self.assertEqual((decision.category, decision.reason), ("reject", "ticket_snapshot_mismatch"))
+
+        # 3) Candidate card with empty candidates or recommended_code outside candidates refuses bare confirm.
+        for label, bad_card in (
+            ("empty_candidates", PendingAddWord(word="翔安", recommended_code="xxxfoo", candidates=[], server_candidates=[])),
+            ("rec_not_in_candidates", PendingAddWord(
+                word="翔安", recommended_code="xxxfoo",
+                candidates=[("xxxf", True)], server_candidates=[("xxxf", True)],
+            )),
+        ):
+            with self.subTest(card=label):
+                decision = intent_v2.decide(
+                    plan_of([bare("confirm")]), ticket=bad_card, message="确认",
+                    sender_is_owner=True, reply_bound=True, ticket_released=False,
+                )
+                self.assertEqual(decision.category, "reject", decision)
+
+        # 4) PendingToolConfirm with incomplete server_warning or tampered duplicate snapshot refuses confirm.
+        incomplete_warning = PendingToolConfirm(
+            function_name="keytao_submit_batch",
+            args={"batch_id": "b1", "expected_content_version": 1},
+            confirmation_source="server_warning",
+        )
+        tampered_duplicate = PendingToolConfirm(
+            function_name="keytao_create_phrase",
+            args={
+                "word": "翔安", "code": "xxxf", "type": "Phrase",
+                "_pending_submitted_confirmed": True,
+                "_pending_display": {
+                    "pendingItems": [{"word": "翔安", "code": "xxxf"}],
+                    "duplicateArguments": {"word": "其他词", "code": "xxxf", "type": "Phrase"},
+                },
+            },
+            confirmation_source="local_preview",
+        )
+        for label, bad_confirm in (("incomplete_warning", incomplete_warning), ("tampered_duplicate", tampered_duplicate)):
+            with self.subTest(confirm=label):
+                decision = intent_v2.decide(
+                    plan_of([bare("confirm")]), ticket=bad_confirm, message="确认",
+                    sender_is_owner=True, reply_bound=True, ticket_released=False,
+                )
+                self.assertEqual((decision.category, decision.reason), ("reject", "ticket_snapshot_mismatch"))
