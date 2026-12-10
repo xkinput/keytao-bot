@@ -2562,7 +2562,7 @@ def _void_replaced_ticket(
 
 
 # Wrappers that reach _void_replaced_ticket; the caller named in [card_replace] is above them.
-_VOID_FUNNEL = ("_void_replaced_ticket", "_void_author_card_for_new_write", "_void_card_for_new_command", "_on_card_replaced")
+_VOID_FUNNEL = ("_void_replaced_ticket", "_void_card_for_new_command", "_on_card_replaced")
 
 
 def _on_card_replaced(previous: PendingStateRecord, caller: str, *, announced: bool = False) -> None:

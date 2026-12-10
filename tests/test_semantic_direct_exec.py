@@ -194,6 +194,10 @@ class SemanticDirectExecTests(unittest.IsolatedAsyncioTestCase):
             bot=None, event=None, platform="qq", user_id=self.author.actor_id,
             normalized_message_text=message, conv_key=self.author,
             space_key=self.author.space_key, owner_label="Offline owner",
+            memory_context=harness.ChatMemoryContext(
+                platform="qq", user_id=self.author.actor_id, space_type="group",
+                space_id=self.author.space_id, speaker_name="Offline owner",
+            ),
         )
         handled = await self.chat._stage_understand_operation(ctx)
         return handled, ctx
@@ -312,13 +316,20 @@ class SemanticDirectExecTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(self.writes), 1)
 
     async def test_question_frame_preserves_preview_without_direct_write(self):
-        for frame in ("question", "direct"):
-            with self.subTest(model_frame=frame):
-                handled, ctx = await self.stage("能把吃饱了撑换成我本来就吗", frame=frame)
-                self.assertTrue(handled)
-                self.assertEqual(self.writes, [])
-                self.assertIn("吃饱了撑", ctx.response)
-                self.assertIsNotNone(self.store.get_record(self.author), ctx.response)
+        handled, ctx = await self.stage("能把吃饱了撑换成我本来就吗", frame="question")
+        self.assertTrue(handled)
+        self.assertEqual(self.writes, [])
+        self.assertIn("吃饱了撑", ctx.response)
+        preview = self.store.get_record(self.author)
+        self.assertIsNotNone(preview, ctx.response)
+        # Owner ruling 5d: a question-framed command while the author's card is live
+        # keeps that card and only answers; no write, no void, no replacement card.
+        handled, ctx = await self.stage("能把吃饱了撑换成我本来就吗", frame="direct")
+        self.assertTrue(handled)
+        self.assertEqual(self.writes, [])
+        self.assertIs(self.store.get_record(self.author), preview, ctx.response)
+        self.assertNotIn("已作废", ctx.response)
+        self.assertNotIn("我理解为", ctx.response)
 
     async def test_complete_replace_ignores_model_pending_reference(self):
         pending = PendingAddWord("我本来就", "wblj", [("wblj", True)])
