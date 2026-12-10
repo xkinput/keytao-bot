@@ -118,7 +118,7 @@ class FailureReplyTests(unittest.IsolatedAsyncioTestCase):
 GROUNDED = "加入1，顺延“想按”"
 SELECT = {"op": "select_candidate", "word": "翔安", "code": None, "candidate_index": 1,
           "displace": "shift", "displaced_word": "想按", "submit_after": False,
-          "evidence": {"candidate_index": "加入1"}}
+          "evidence": {"candidate_index": "加入1", "displaced_word": "想按"}}
 
 
 def v2_object(operations, speech_act="direct_instruction", refers_to_pending=True, **v1):
@@ -211,7 +211,7 @@ class TicketValidatorTests(unittest.TestCase):
                                            "displaced_word": None, "code": "zzzq"}], "加入")),
             ("word_not_on_ticket", decide([{**SELECT, "word": "无中生有"}])),
             ("displaced_word_not_occupant", decide([{**SELECT, "candidate_index": 2,
-                                                     "evidence": {"candidate_index": "加入2"}}],
+                                                     "evidence": {"candidate_index": "加入2", "displaced_word": "想按"}}],
                                                    "加入2，顺延“想按”")),
             ("index_not_grounded", decide([SELECT], "加入，顺延“想按”")),
             ("released_ticket", decide([SELECT], released=True)),
@@ -504,8 +504,7 @@ class EvidenceBoundaryTests(unittest.TestCase):
         self.assertEqual((decision.category, decision.reason), ("reject", "word_not_maximal"))
         card = SimpleNamespace(word="豪横", candidates=[], server_occupied_words={"hzhr": ["好坏"]})
         check = intent_v2.validate_against_ticket([intent_v2.PlanOp(
-            "pending_recode", "豪横", code="hzhr", displace="shift", displaced_word="好坏",
-            evidence={"code": "hzhr"},
+            "pending_recode", "豪横", code="hzhr", evidence={"code": "hzhr"},
         )], card, "顶替 hzhr为豪横")
         self.assertEqual((check.ok, [(item.word, item.code) for item in check.ops]), (True, [("豪横", "hzhr")]))
 
@@ -572,7 +571,7 @@ class VerifierBatchE1Tests(unittest.TestCase):
             ("@喵喵 1", 1, "1", "xxxf"),
             ("＠喵喵 １", 1, "１", "xxxf"),
             ("喵喵 2", 2, "2", "xxxfo"),
-            ("@机器人 1", 1, "1", "xxxf"),
+            ("@键道 1", 1, "1", "xxxf"),
         ):
             with self.subTest(message=message, evidence=evidence):
                 decision = self.select(message, index, evidence)
@@ -784,3 +783,183 @@ class PromptAndSchemaBatchE2Tests(unittest.IsolatedAsyncioTestCase):
             json.dumps(actual, sort_keys=True, ensure_ascii=False).encode("utf-8"),
             json.dumps(expected, sort_keys=True, ensure_ascii=False).encode("utf-8"),
         )
+
+
+# --- B2 batch E review round 1 fixes (4 HIGH blockers + 5 non-blocking items) ---
+
+class ReviewRound1FixTests(unittest.TestCase):
+    def select(self, message, index, evidence, *, word="翔安", card=None):
+        op = bare("select_candidate", word=word, candidate_index=index,
+                  evidence={"candidate_index": evidence} if evidence is not None else {})
+        return intent_v2.decide(
+            plan_of([op]), ticket=ticket() if card is None else card, message=message,
+            sender_is_owner=True, reply_bound=True, ticket_released=False,
+        )
+
+    def test_blocker1_no_recommended_and_non_candidate_tickets_never_write_none_code(self):
+        # 1) Candidate card with empty/None recommended_code must refuse bare select_candidate & confirm.
+        for rec in ("", None):
+            card = SimpleNamespace(
+                word="翔安", candidates=[("xxxf", True), ("xxxfo", True)],
+                server_candidates=[("xxxf", True), ("xxxfo", True)],
+                server_occupied_words={"xxxf": ["想按"]}, recommended_code=rec,
+            )
+            for op_name, message in (("select_candidate", "加入"), ("confirm", "加入"), ("confirm", "确认")):
+                with self.subTest(rec=rec, op=op_name, message=message):
+                    decision = intent_v2.decide(
+                        plan_of([bare(op_name)]), ticket=card, message=message,
+                        sender_is_owner=True, reply_bound=True, ticket_released=False,
+                    )
+                    self.assertEqual(decision.category, "reject", decision)
+            # Confirm on a candidate card without recommended_code cannot silently pick an uncited candidate.
+            with self.subTest(rec=rec, op="confirm_uncited_code"):
+                decision = intent_v2.decide(
+                    plan_of([bare("confirm", word="翔安", code="xxxf")]), ticket=card, message="加入",
+                    sender_is_owner=True, reply_bound=True, ticket_released=False,
+                )
+                self.assertEqual((decision.category, decision.reason), ("reject", "code_not_grounded"))
+        # 2) Non-candidate single-word tickets (PendingToolConfirm / PendingTrustedWordRecord) must refuse bare select.
+        for non_cand in (
+            SimpleNamespace(function_name="keytao_delete_phrase", args={"word": "翔安"}),
+            SimpleNamespace(word="翔安", code="xxxf"),
+        ):
+            with self.subTest(non_cand=non_cand):
+                decision = intent_v2.decide(
+                    plan_of([bare("select_candidate")]), ticket=non_cand, message="加入",
+                    sender_is_owner=True, reply_bound=True, ticket_released=False,
+                )
+                self.assertEqual(decision.category, "reject", decision)
+
+    def test_blocker2_other_user_mentions_are_never_stripped_or_grounded(self):
+        for message, evidence in (
+            ("@别人 1", "1"),
+            ("@路人 选1", "选1"),
+            ("@不 1", "1"),
+            ("＠路人　１", "１"),
+            ("@张三 加入1", "加入1"),
+        ):
+            with self.subTest(message=message):
+                self.assertIsNone(intent_v2._cited_card_number(evidence, message))
+                decision = self.select(message, 1, evidence)
+                self.assertEqual((decision.category, decision.reason), ("reject", "index_not_grounded"))
+        # Off-ticket write addressed to someone else is also rejected.
+        decision = decide([bare("delete", word="想按", evidence={"word": "想按"})],
+                          "@别人 删除想按", card=False, refers_to_pending=False)
+        self.assertEqual(decision.category, "reject", decision)
+
+    def test_blocker3_abort_cues_and_quoted_negations_are_refused(self):
+        # 1) Bare select/confirm with abort cues.
+        for message in ("取消1", "取消加入", "取消", "算了", "「别加入」", "“不要加入”", "「算了」"):
+            for op_name in ("select_candidate", "confirm"):
+                with self.subTest(message=message, op=op_name):
+                    decision = decide([bare(op_name)], message)
+                    self.assertEqual(decision.category, "reject", decision)
+        # 2) Indexed selections with abort/rejection cues.
+        for message, evidence in (
+            ("取消选1", "选1"),
+            ("算了，选1", "选1"),
+            ("加入1吧，但是算了", "加入1"),
+            ("选1，算了", "选1"),
+            ("甭选1", "选1"),
+            ("勿选1", "选1"),
+            ("没选1", "选1"),
+            ("未选1", "选1"),
+            ("跳过第1个", "第1个"),
+            ("排除第1个", "第1个"),
+            ("放弃第1个", "第1个"),
+        ):
+            with self.subTest(message=message):
+                decision = self.select(message, 1, evidence)
+                self.assertEqual(decision.category, "reject", decision)
+        # 3) Off-ticket aborted delete and negated delete of single-char word.
+        for message, word in (("取消删除想按", "想按"), ("别删除 别", "别"), ("不加词 不", "不")):
+            with self.subTest(off_ticket=message):
+                op_name = "add" if "加词" in message else "delete"
+                decision = decide([bare(op_name, word=word, evidence={"word": word})],
+                                  message, card=False, refers_to_pending=False)
+                self.assertEqual(decision.category, "reject", decision)
+
+    def test_blocker4_displaced_word_always_needs_message_and_evidence_grounding(self):
+        card = SimpleNamespace(
+            word="家人们", candidates=[("jrm", True), ("jrmv", False)],
+            server_candidates=[("jrm", True), ("jrmv", False)],
+            server_occupied_words={"jrm": ["将人们"]}, recommended_code="jrmv",
+        )
+        for evidence in ({}, {"displaced_word": "将人们"}):
+            with self.subTest(evidence=evidence):
+                op = bare("select_candidate", word=None, displace="replace", displaced_word="将人们", evidence=evidence)
+                decision = intent_v2.decide(
+                    plan_of([op]), ticket=card, message="加入",
+                    sender_is_owner=True, reply_bound=True, ticket_released=False,
+                )
+                self.assertEqual((decision.category, decision.reason), ("reject", "word_not_grounded"))
+
+    def test_non_blocking_read_only_omitted_operations_and_pending_query(self):
+        for op_name, pending, act in (
+            ("query", True, "question"),
+            ("chat", True, "chat"),
+            ("help", True, "question"),
+            ("draft_view", False, "direct_instruction"),
+            ("operation_recall", False, "direct_instruction"),
+            ("clear_history", False, "direct_instruction"),
+        ):
+            with self.subTest(op=op_name, pending=pending):
+                raw = {**raw_operation(op=op_name, frame="none", refers_to_pending=pending), "speech_act": act}
+                _, plan, error = intent_v2.split_v2_object(raw)
+                self.assertEqual(error, "")
+                self.assertIsNotNone(plan)
+                decision = intent_v2.decide(
+                    plan, ticket=ticket() if pending else None, message="查一下",
+                    sender_is_owner=True, reply_bound=True, ticket_released=False,
+                )
+                self.assertEqual(decision.category, "answer")
+
+    def test_non_blocking_uppercase_code_citation_and_no_superscript_folding(self):
+        # Uppercase ASCII code citation in recode must pass.
+        op = bare("recode", word="和马", code="hems", evidence={"word": "和马", "code": "HEMS"})
+        decision = decide([op], "改 和马 HEMS", card=False, refers_to_pending=False)
+        self.assertEqual(decision.category, "write", decision)
+        self.assertEqual([(item.op, item.word, item.code) for item in decision.ops], [("recode", "和马", "hems")])
+
+        # Superscripts must NOT fold into card numbers.
+        card12 = SimpleNamespace(
+            word="翔安",
+            candidates=[(f"aa{chr(97 + i)}", False) for i in range(12)],
+            server_candidates=[(f"aa{chr(97 + i)}", False) for i in range(12)],
+            recommended_code="aaa",
+        )
+        for message, index, evidence in (("选¹", 1, "选¹"), ("选1²", 12, "选1²")):
+            with self.subTest(message=message):
+                decision = self.select(message, index, evidence, card=card12)
+                self.assertEqual((decision.category, decision.reason), ("reject", "index_not_grounded"))
+
+    def test_non_blocking_single_char_particle_truncation_blocked(self):
+        for message, cut in (("删除酒吧", "酒"), ("删除网吧", "网"), ("删除贴吧", "贴")):
+            with self.subTest(message=message, cut=cut):
+                decision = decide([bare("delete", word=cut, evidence={"word": cut})],
+                                  message, card=False, refers_to_pending=False)
+                self.assertEqual((decision.category, decision.reason), ("reject", "word_not_maximal"))
+
+    def test_non_blocking_protective_clauses_and_single_char_negative_words(self):
+        # Single-char dictionary words 不 / 别 with explicit command verbs pass.
+        for message, op_name, word in (("加词 不", "add", "不"), ("删除 别", "delete", "别")):
+            with self.subTest(message=message):
+                decision = decide([bare(op_name, word=word, evidence={"word": word})],
+                                  message, card=False, refers_to_pending=False)
+                self.assertEqual(decision.category, "write", decision)
+        # Protective no-shift clause, rejected-alternative clause, and non-action praise pass when grounded.
+        for message, index, evidence, code in (
+            ("不用顺延，直接选1", 1, "选1", "xxxf"),
+            ("选1，不要顺延其他词", 1, "选1", "xxxf"),
+            ("不要1，选2", 2, "选2", "xxxfo"),
+            ("别选1，选2", 2, "选2", "xxxfo"),
+            ("不错，选1", 1, "选1", "xxxf"),
+        ):
+            with self.subTest(message=message):
+                decision = self.select(message, index, evidence)
+                self.assertEqual(decision.category, "write", decision)
+                self.assertEqual([(item.word, item.code) for item in decision.ops], [("翔安", code)])
+        # Protective no-shift clause must STILL reject if the model hallucinates displace="shift".
+        bad_shift = bare("select_candidate", word="翔安", candidate_index=1, displace="shift",
+                         displaced_word="想按", evidence={"candidate_index": "选1", "displaced_word": "想按"})
+        self.assertEqual(decide([bad_shift], "不用顺延想按，直接选1").category, "reject")
