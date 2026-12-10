@@ -3394,6 +3394,13 @@ def _prepare_user_facing_reply(
     prepared = community_vote.prepare_delivery(prepared, memory_context)
     if platform == "qq":
         prepared = render_platform_public_links(prepared, platform)
+    kept_notices = [
+        receipt.get("notice") for receipt in own_deliveries
+        if receipt.get("operationKind") == "ticket_kept" and receipt.get("notice")
+    ]
+    for notice in dict.fromkeys(kept_notices):
+        if notice not in prepared:
+            prepared = f"{prepared}\n{notice}" if prepared else notice
     notices = [
         receipt.get("notice") for receipt in own_deliveries
         if receipt.get("operationKind") == "ticket_replacement" and receipt.get("notice")
@@ -5356,6 +5363,8 @@ async def _submit_own_draft_beside_card(ctx: TurnContext, record: PendingStateRe
         return True
     if ctx.response is None:
         return False
+    if ctx.submit_reminder and ctx.submit_reminder not in ctx.response:
+        ctx.response = f"{ctx.response}\n{ctx.submit_reminder}"
     remember_conversation(ctx.conv_key, ctx.memory_context, ctx.normalized_message_text, ctx.response)
     await _finish_ai_chat_response(ctx.bot, ctx.event, ctx.user_id, ctx.memory_context, ctx.response, ctx.QQMessageSegment)
     return True
@@ -8451,6 +8460,13 @@ async def _stage_submit_current_draft(ctx: TurnContext) -> bool:
                 reminder = ctx.submit_reminder
 
                 async def submit() -> DraftActionResult:
+                    if reminder and (claims := current_draft_delivery_claims.get()) is not None:
+                        claims.append({
+                            "platform": ctx.platform,
+                            "platformId": ctx.user_id,
+                            "operationKind": "ticket_kept",
+                            "notice": reminder,
+                        })
                     result = await _perform_submit_current_draft(
                         ctx.platform,
                         ctx.user_id,

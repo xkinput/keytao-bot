@@ -86,8 +86,9 @@ class LegacyPendingReplayTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((record.requires_reconfirmation, record.confirmation_armed, record.reconfirmation_message), (True, True, "确认"))
         return record
 
-    def remember(self, key, memory, message, response):
+    def remember(self, key, memory, message, response, *, generation_token=None):
         self.history.extend([{"role": "user", "content": message}, {"role": "assistant", "content": response}])
+        return True
 
     async def tool(self, name, args, platform, user_id, **kwargs):
         self.tool_calls.append((name, args.copy()))
@@ -127,11 +128,17 @@ class LegacyPendingReplayTests(unittest.IsolatedAsyncioTestCase):
         self.chat._current_conversational_turn.set(None)
         stages = self.chat.STAGES
         start = next(i for i, stage in enumerate(stages) if stage.__name__ == "_stage_understand_operation_early")
-        for stage in stages[start:]:
-            handled = await stage(ctx)
-            self.trace.append((message, stage.__name__, bool(getattr(ctx, "semantic_pending_released", False)), ctx.response))
-            if handled:
-                break
+        before = set(self.chat.background_draft_tasks)
+        with patch.object(self.chat, "_send_event_response", AsyncMock(return_value=True)):
+            for stage in stages[start:]:
+                handled = await stage(ctx)
+                self.trace.append((message, stage.__name__, bool(getattr(ctx, "semantic_pending_released", False)), ctx.response))
+                if handled:
+                    break
+            for task in self.chat.background_draft_tasks - before:
+                await task
+        if ctx.response is None and self.history and self.history[-1].get("role") == "assistant":
+            ctx.response = self.history[-1]["content"]
         self.assertTrue(handled, self.trace)
         return ctx
 
@@ -370,14 +377,28 @@ class LegacyPendingReplayTests(unittest.IsolatedAsyncioTestCase):
         canonical.assert_not_called()
 
     async def test_unrelated_quote_never_executes_legacy_receipt(self):
+        # Owner ruling (B2 batch F): quoting another message and saying 「提交」 submits the
+        # author's current draft directly (preview_only probe without the legacy pointer's
+        # batch_id) rather than executing the legacy receipt or issuing a preview card.
         record = self.store.get_record(self.author)
         ctx = await self.turn("提交", reply_reference=harness.ReplyReferenceInfo(
             is_reply=True, is_to_bot=True, text="另一条不相关消息",
         ))
-        self.assertEqual(self.submissions, [], ctx.response)
+        self.assertEqual(self.submissions, [{"preview_only": True}], ctx.response)
+        self.assertNotIn("batch_id", self.submissions[0])
         self.assertIsNot(self.store.get_record(self.author), record)
-        self.assertEqual(self.store.get(self.author).function_name, "keytao_understood_command")
-        self.assertIn("我理解为", ctx.response)
+        self.assertIsNone(self.store.get_record(self.author))
+        self.assertIn("已提交审核", ctx.response)
+
+    async def test_outsider_quoted_submit_never_submits_or_consumes_pointer(self):
+        self.store.bind_origin_prompt_digest(self.author, chat_routing._prompt_capability_digest(RECEIPT))
+        record = self.store.get_record(self.author)
+        ctx = await self.turn("提交", reply_reference=harness.ReplyReferenceInfo(
+            is_reply=True, is_to_bot=True, text="另一条不相关消息", mentioned_user_ids=("other-user",),
+        ))
+        self.assertEqual(self.submissions, [], ctx.response)
+        self.assertIs(self.store.get_record(self.author), record)
+        self.assertIn("这条回复未对应当前待确认操作", ctx.response)
 
     async def test_unrelated_quoted_assent_preserves_legacy_receipt(self):
         record = self.store.get_record(self.author)

@@ -679,15 +679,31 @@ class QuotedSubmitTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("已作废", response)
 
     async def test_incident_quoted_submit_submits_own_draft_and_keeps_add_card(self):
-        self.own_row()
-        response = await self.quoted("提交")
-        print(f"\n[qq] quoted 提交:\n{response}")
-        self.assertNotIn("未对应", response)
-        self.assertEqual(self.http.submissions, 1, response)
-        self.assertEqual([path for path, _body in self.http.writes], ["/api/bot/batches/offline-batch/submit"], response)
-        self.assert_card_kept(response)
-        self.assertIn("翔安 的选码卡仍待确认", response)
-        self.replay.client.create.assert_not_awaited()  # a closed command: no model call, as in production
+        from keytao_bot.utils.reply_copy import community_vote_receipt_matches
+
+        for vote in ("0", "1"):
+            with self.subTest(community_vote=vote), patch.dict(os.environ, {"KEYTAO_COMMUNITY_VOTE": vote}):
+                self.http.rows.clear()
+                self.http.writes.clear()
+                self.http.submissions = 0
+                self.replay.store.delete(self.replay.author)
+                self.seed()
+                self.own_row()
+                response = await self.quoted("提交")
+                print(f"\n[qq] quoted 提交 (vote={vote}):\n{response}")
+                self.assertNotIn("未对应", response)
+                self.assertEqual(self.http.submissions, 1, response)
+                self.assertEqual([path for path, _body in self.http.writes], ["/api/bot/batches/offline-batch/submit"], response)
+                self.assert_card_kept(response)
+                self.assertEqual(response.count("翔安 的选码卡仍待确认。"), 1, response)
+                if vote == "1":
+                    self.assertTrue(
+                        community_vote_receipt_matches(response, "https://keytao.rea.ink/batch/offline-batch"),
+                        response,
+                    )
+                self.replay.client.create.assert_not_awaited()  # a closed command: no model call, as in production
+                follow_up = self.replay.chat._prepare_user_facing_reply("普通回复。", self.replay.memory)
+                self.assertNotIn("仍待确认", follow_up)
 
     def pointer(self):
         return PendingToolConfirm("keytao_submit_batch", {
