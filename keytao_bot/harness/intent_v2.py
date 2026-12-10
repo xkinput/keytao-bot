@@ -511,6 +511,17 @@ def _mask_grounded_spans(message: str, spans: Sequence[Tuple[int, int]]) -> str:
     return "".join(chars)
 
 
+def _clause_spans(text: str) -> Tuple[Tuple[int, int], ...]:
+    """Return clause (start, end) offsets split by _CLAUSE_SPLIT_RE, including the trailing segment."""
+    spans = []
+    pos = 0
+    for match in _CLAUSE_SPLIT_RE.finditer(text):
+        spans.append((pos, match.start()))
+        pos = match.end()
+    spans.append((pos, len(text)))
+    return tuple(spans)
+
+
 def _is_benign_negated_clause(
     clause: str, resolved: Sequence[ResolvedOp], grounded_indexes: Sequence[int],
 ) -> bool:
@@ -820,7 +831,9 @@ def validate_against_ticket(ops: Sequence[PlanOp], ticket: Any, message: str) ->
         masked = _mask_grounded_spans(norm_message, mask_spans)
         if _has_abort(masked):
             return fail("negated_message")
-        for raw_clause, masked_clause in zip(_CLAUSE_SPLIT_RE.split(norm_message), _CLAUSE_SPLIT_RE.split(masked)):
+        for start, end in _clause_spans(masked):
+            raw_clause = norm_message[start:end]
+            masked_clause = masked[start:end]
             if not masked_clause.strip() or not _has_negative_modal(masked_clause):
                 continue
             if all_writes_explicitly_grounded and _is_benign_negated_clause(raw_clause, resolved, grounded_indexes):

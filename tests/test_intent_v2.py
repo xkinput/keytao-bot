@@ -1309,3 +1309,30 @@ class ReleaseBlockerStructuralTests(unittest.TestCase):
         )
         self.assertEqual(standalone.category, "write", standalone)
         self.assertEqual([(item.op, item.word) for item in standalone.ops], [("delete", "翔安")])
+
+    def test_masked_clause_spans_keep_raw_and_masked_aligned_for_punctuated_quoted_words(self):
+        # Equal-length masking keeps offsets aligned even when a quoted word contains clause punctuation.
+        raw = "删除「甲，乙」，不用顺延"
+        spans = intent_v2._maskable_word_spans("甲，乙", "「甲，乙」", raw)
+        masked = intent_v2._mask_grounded_spans(raw, spans)
+        self.assertEqual(len(masked), len(raw))
+        clause_spans = intent_v2._clause_spans(masked)
+        self.assertEqual([raw[s:e] for s, e in clause_spans], ["删除「甲，乙」", "不用顺延"])
+        self.assertEqual([masked[s:e] for s, e in clause_spans], ["删除「   」", "不用顺延"])
+
+        # Legitimate punctuated quoted word followed by a bounded trailing protective clause passes.
+        ok = decide(
+            [bare("delete", word="甲，乙", evidence={"word": "「甲，乙」"})],
+            raw, card=False, refers_to_pending=False,
+        )
+        self.assertEqual(ok.category, "write", ok)
+        self.assertEqual([(item.op, item.word) for item in ok.ops], [("delete", "甲，乙")])
+
+        # Punctuated quoted word followed by a trailing negation or negated protective clause still rejects.
+        for bad_msg in ("删除「甲，乙」，别删除", "删除「甲，乙」，不用顺延 别"):
+            with self.subTest(message=bad_msg):
+                bad = decide(
+                    [bare("delete", word="甲，乙", evidence={"word": "「甲，乙」"})],
+                    bad_msg, card=False, refers_to_pending=False,
+                )
+                self.assertEqual((bad.category, bad.reason), ("reject", "negated_message"))
