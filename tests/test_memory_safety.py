@@ -1599,6 +1599,234 @@ class WebRequestLimitTests(unittest.IsolatedAsyncioTestCase):
                 KeyTaoPronunciationRequest(**values)
 
 
+class WebApiChatReceiptTests(unittest.IsolatedAsyncioTestCase):
+    secret = "shared-web-secret"
+    api_key = "test-web-api-key"
+
+    async def test_chat_endpoint_preserves_verified_tool_receipts_and_isolates_requests(self) -> None:
+        import importlib.util
+        from pathlib import Path
+        import secrets
+        import sys
+        import time
+        from types import SimpleNamespace
+        from fastapi import FastAPI
+        from keytao_bot.plugins import chat_commands as commands_module
+        from keytao_bot.plugins import openai_chat as chat_module
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            isolated_history = HistoryStore(db_path=str(tmp_path / "history.db"))
+            isolated_memory = ScopedMemoryStore(db_path=str(tmp_path / "memory.db"))
+            isolated_state = MemoryConversationStateStore()
+
+            app = FastAPI()
+            spec = importlib.util.find_spec("keytao_bot.plugins.web_api")
+            self.assertIsNotNone(spec)
+            web_api = importlib.util.module_from_spec(spec)
+            driver = SimpleNamespace(
+                config=SimpleNamespace(
+                    web_api_key=self.api_key,
+                    bot_identity_secret=self.secret,
+                )
+            )
+            with (
+                patch.object(sys.modules["nonebot"], "get_driver", return_value=driver),
+                patch.object(sys.modules["nonebot"], "get_app", return_value=app, create=True),
+            ):
+                spec.loader.exec_module(web_api)
+
+            async def signed_post(message: str, user_id: str = "42") -> tuple[int, dict]:
+                nonce = secrets.token_hex(16)
+                ts = str(int(time.time()))
+                raw_body = json.dumps(
+                    {"message": message, "session_id": "sess-42", "user_id": user_id},
+                    ensure_ascii=False,
+                ).encode("utf-8")
+                sig = build_web_identity_signature(
+                    self.secret,
+                    method="POST",
+                    path="/api/chat",
+                    user_id=user_id,
+                    timestamp=ts,
+                    nonce=nonce,
+                    raw_body=raw_body,
+                )
+                headers = [
+                    (b"authorization", f"Bearer {self.api_key}".encode("ascii")),
+                    (b"content-type", b"application/json"),
+                    (b"content-length", str(len(raw_body)).encode("ascii")),
+                    (b"x-web-user-id", user_id.encode("utf-8")),
+                    (b"x-web-user-ts", ts.encode("ascii")),
+                    (b"x-web-user-nonce", nonce.encode("ascii")),
+                    (b"x-web-user-sig", sig.encode("ascii")),
+                ]
+                events = [{"type": "http.request", "body": raw_body, "more_body": False}]
+                sent: list[dict] = []
+
+                async def receive():
+                    return events.pop(0) if events else {"type": "http.disconnect"}
+
+                async def send(event):
+                    sent.append(event)
+
+                try:
+                    await app(
+                        {
+                            "type": "http",
+                            "asgi": {"version": "3.0"},
+                            "http_version": "1.1",
+                            "method": "POST",
+                            "scheme": "http",
+                            "path": "/api/chat",
+                            "raw_path": b"/api/chat",
+                            "query_string": b"",
+                            "headers": headers,
+                            "client": ("127.0.0.1", 12345),
+                            "server": ("testserver", 80),
+                        },
+                        receive,
+                        send,
+                    )
+                except Exception:
+                    return 500, {}
+                status = next(item["status"] for item in sent if item["type"] == "http.response.start")
+                body_bytes = b"".join(item.get("body", b"") for item in sent if item["type"] == "http.response.body")
+                return status, (json.loads(body_bytes.decode("utf-8")) if body_bytes else {})
+
+            async def stub_tool_call(tool_name, arguments, _tool_ctx):
+                if tool_name == "keytao_create_phrase":
+                    return json.dumps({
+                        "success": True,
+                        "batchId": "web-b1",
+                        "batchUrl": "https://keytao.rea.ink/batch/web-b1",
+                        "contentVersion": 1,
+                        "writtenItems": [{
+                            "id": 1,
+                            "word": arguments["word"],
+                            "code": arguments["code"],
+                            "type": arguments.get("type", "Phrase"),
+                            "action": "Create",
+                        }],
+                    }, ensure_ascii=False)
+                if tool_name == "keytao_shift_phrase_code":
+                    return json.dumps({
+                        "success": True,
+                        "batchId": "web-b2",
+                        "batchUrl": "https://keytao.rea.ink/batch/web-b2",
+                        "contentVersion": 2,
+                        "writtenItems": [
+                            {"id": 2, "word": "翔安", "code": "xxxf", "type": "Phrase", "action": "Create"},
+                            {"id": 3, "word": "想按", "code": "xxxfv", "type": "Phrase", "action": "Create"},
+                        ],
+                    }, ensure_ascii=False)
+                if tool_name == "keytao_submit_batch":
+                    return json.dumps({
+                        "success": True,
+                        "batchId": "web-b2",
+                        "batchUrl": "https://keytao.rea.ink/batch/web-b2",
+                        "contentVersion": 2,
+                    }, ensure_ascii=False)
+                if tool_name in {"keytao_list_draft_items", "keytao_get_batch_preview"}:
+                    return json.dumps({
+                        "success": True,
+                        "batchId": arguments.get("batch_id") or "web-b1",
+                        "batchUrl": f"https://keytao.rea.ink/batch/{arguments.get('batch_id') or 'web-b1'}",
+                        "items": [{"id": 1, "word": "翔安", "code": "xxxf", "type": "Phrase", "action": "Create"}],
+                    }, ensure_ascii=False)
+                raise AssertionError(f"Unexpected tool call: {tool_name}")
+
+            conv_key = ConversationAddress.private("web", "42")
+            honest_unverified = chat_module._reply_copy.UNVERIFIED_OPERATION_RECEIPT_COPY
+
+            with (
+                patch.object(web_api, "history_store", isolated_history),
+                patch.object(web_api, "memory_store", isolated_memory),
+                patch.object(web_api, "schedule_memory_compaction", lambda *_a, **_kw: None),
+                patch.object(chat_module, "history_store", isolated_history),
+                patch.object(chat_module, "memory_store", isolated_memory),
+                patch.object(chat_module, "schedule_memory_compaction", lambda *_a, **_kw: None),
+                patch.object(commands_module, "memory_store", isolated_memory),
+                patch.object(chat_module, "conversation_state_store", isolated_state),
+                patch.object(commands_module, "conversation_state_store", isolated_state),
+                patch.object(commands_module.tool_executor, "call", AsyncMock(side_effect=stub_tool_call)),
+            ):
+                self.assertIsNone(chat_module.current_draft_delivery_claims.get())
+
+                # 1. Deterministic pending confirmation via stubbed tool preserves receipt and persists it.
+                self.assertTrue(
+                    isolated_state.set(
+                        conv_key,
+                        PendingToolConfirm(
+                            "keytao_create_phrase",
+                            {"word": "翔安", "code": "xxxf", "type": "Phrase", "confirmed": True},
+                        ),
+                    )
+                )
+                status1, body1 = await signed_post("确认")
+                self.assertEqual(status1, 200, body1)
+                reply1 = body1["reply"]
+                self.assertNotIn("没有可核验", reply1)
+                self.assertIn("✅ 已确认添加到草稿：翔安 xxxf", reply1)
+                self.assertIn("/batch/web-b1", reply1)
+                self.assertIsNone(chat_module.current_draft_delivery_claims.get())
+                persisted = isolated_history.get_history(conv_key, limit=4)
+                self.assertEqual(persisted[-1]["content"], reply1)
+
+                # 2. Request isolation: next request with no tool execution cannot inherit Request 1's receipt.
+                isolated_state.delete(conv_key)
+                with patch.object(web_api, "get_ai_response_core", AsyncMock(return_value="好的，已经顺延了。")):
+                    status2, body2 = await signed_post("顺延一下")
+                self.assertEqual(status2, 200)
+                self.assertEqual(body2["reply"], honest_unverified)
+                self.assertIsNone(chat_module.current_draft_delivery_claims.get())
+
+                # 3. AI-routed tool success preserves newly guarded category (shift), and exception still resets token.
+                async def ai_shift(**kwargs):
+                    await commands_module.call_tool_function(
+                        "keytao_shift_phrase_code",
+                        {"word": "翔安", "code": "xxxf"},
+                        kwargs["platform"],
+                        kwargs["user_id"],
+                    )
+                    return "「想按」已顺延到 xxxfv。"
+
+                with patch.object(web_api, "get_ai_response_core", AsyncMock(side_effect=ai_shift)):
+                    status3, body3 = await signed_post("翔安占 xxxf 顺延")
+                self.assertEqual(status3, 200)
+                self.assertNotIn("没有可核验", body3["reply"])
+                self.assertIn("/batch/web-b2", body3["reply"])
+                self.assertIsNone(chat_module.current_draft_delivery_claims.get())
+
+                isolated_state.delete(conv_key)
+
+                async def ai_submit_then_crash(**kwargs):
+                    await commands_module.call_tool_function(
+                        "keytao_submit_batch",
+                        {"batch_id": "web-b2"},
+                        kwargs["platform"],
+                        kwargs["user_id"],
+                    )
+                    raise RuntimeError("mid-turn failure")
+
+                with patch.object(web_api, "get_ai_response_core", AsyncMock(side_effect=ai_submit_then_crash)):
+                    status_err, _ = await signed_post("提交")
+                self.assertEqual(status_err, 500)
+                self.assertIsNone(chat_module.current_draft_delivery_claims.get())
+
+                with patch.object(web_api, "get_ai_response_core", AsyncMock(return_value="✅ 批次已提交审核。")):
+                    status4, body4 = await signed_post("提交状态")
+                self.assertEqual(status4, 200)
+                self.assertEqual(body4["reply"], honest_unverified)
+
+                # 4. Ordinary no-evidence text and questions stay untouched.
+                for ordinary in ("已经提交了吗?", "「知更鸟」已加入词库，编码 zgn。"):
+                    with patch.object(web_api, "get_ai_response_core", AsyncMock(return_value=ordinary)):
+                        status_ok, body_ok = await signed_post("问一下")
+                    self.assertEqual(status_ok, 200)
+                    self.assertEqual(body_ok["reply"], ordinary)
+
+
 class PlatformNeutralPendingTests(unittest.IsolatedAsyncioTestCase):
     def test_warning_renderer_and_reply_guard_reject_raw_python_repr(self) -> None:
         from keytao_bot.harness import orchestrator as orchestrator_module

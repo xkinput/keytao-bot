@@ -21,6 +21,7 @@ from pydantic import BaseModel, ConfigDict, Field, StrictInt, ValidationError, f
 from nonebot import get_driver
 from nonebot.log import logger
 
+from . import openai_chat as _openai_chat
 from .openai_chat import (
     MAX_HISTORY_MESSAGES,
     _clear_conversation_state,
@@ -204,6 +205,13 @@ class KeyTaoPronunciationRequest(BaseModel):
     )
 
 
+def _delivery_claims_var():
+    claims_var = getattr(_openai_chat, "current_draft_delivery_claims", None)
+    if claims_var is None:
+        from .chat_commands import current_draft_delivery_claims as claims_var
+    return claims_var
+
+
 def _check_auth(authorization: Optional[str]) -> None:
     if not WEB_API_KEY:
         raise HTTPException(status_code=503, detail="Web API authentication is not configured")
@@ -311,6 +319,8 @@ try:
                 memory_token = current_memory_generation.set(
                     memory_store.capture_generation(memory_context)
                 )
+                delivery_claims_var = _delivery_claims_var()
+                delivery_token = delivery_claims_var.set([])
                 memory_context_token = current_memory_context.set(memory_context)
                 try:
                     history = history_store.get_history(
@@ -343,13 +353,17 @@ try:
                             reply,
                         )
                         schedule_memory_compaction(memory_context)
+                    final_reply = _prepare_user_facing_reply(
+                        reply or render_remediation_reply("AI 暂时无法响应"),
+                        memory_context,
+                    )
                 finally:
                     current_memory_context.reset(memory_context_token)
+                    delivery_claims_var.reset(delivery_token)
                     current_history_generation.reset(history_token)
                     current_memory_generation.reset(memory_token)
             emit_turn_metrics(logger)
-            fallback = reply or render_remediation_reply("AI 暂时无法响应")
-            return {"reply": _prepare_user_facing_reply(fallback, memory_context)}
+            return {"reply": final_reply}
         except BaseException:
             if not turn_metrics_emitted():
                 mark_turn_outcome("error")
