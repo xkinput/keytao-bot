@@ -784,6 +784,56 @@ class B5ReplySafetyTests(unittest.IsolatedAsyncioTestCase):
                     "本次没有可核验的对应操作成功回执，无法确认操作已完成；请查看草稿核对。",
                 )
 
+    def test_expanded_operation_fake_success_claims_require_matching_delivery_receipt(self):
+        honest = "本次没有可核验的对应操作成功回执，无法确认操作已完成；请查看草稿核对。"
+        fake_claims = (
+            "好的，已确认添加。",
+            "已为你选择编码 xxxf。",
+            "收到，已经帮你提交审核了。",
+            "好的，已经顺延了。",
+            "「想按」已顺延到 xxxfv。",
+            "好的，已顶替原词。",
+            "「翔安」已顶替「想按」。",
+            "已为你将「翔安」编码改为 xxxf。",
+            "「翔安」已改码。",
+            "好的，已完成调序。",
+            "「翔安」与「想按」已调序。",
+        )
+        for reply in fake_claims:
+            with self.subTest(no_receipt=reply):
+                self.chat.current_draft_delivery_claims.set([])
+                self.assertEqual(self.chat._prepare_user_facing_reply(reply, self.memory), honest)
+        # A submit-only or delete-only or noWrite receipt must not authorize shift/replace/recode/reorder claims.
+        for wrong_receipt in (
+            {"platform": "qq", "platformId": "abang", "operationKind": "draft_submit", "batchId": "b1", "toolName": "keytao_submit_batch"},
+            {"platform": "qq", "platformId": "abang", "operationKind": "delete", "toolName": "keytao_remove_draft_item"},
+            {"platform": "qq", "platformId": "abang", "operationKind": "draft_write", "batchId": "b1", "toolName": "keytao_create_phrase", "writeReceipt": {"noWrite": True, "writtenItems": []}},
+        ):
+            self.chat.current_draft_delivery_claims.set([wrong_receipt])
+            for reply in ("好的，已经顺延了。", "「翔安」已改码。", "好的，已顶替原词。", "好的，已完成调序。"):
+                with self.subTest(wrong=wrong_receipt["toolName"], reply=reply):
+                    self.assertEqual(self.chat._prepare_user_facing_reply(reply, self.memory), honest)
+        # Matching real draft_write receipt preserves genuine operation copy.
+        real_write = {
+            "platform": "qq", "platformId": "abang", "operationKind": "draft_write",
+            "batchId": "offline-batch", "toolName": "keytao_batch_add_to_draft",
+            "writeReceipt": {"writtenItems": [{"id": 1, "word": "翔安", "code": "xxxf", "action": "Create"}]},
+        }
+        self.chat.current_draft_delivery_claims.set([real_write])
+        for reply in ("好的，已经顺延了。", "「翔安」已改码。", "好的，已完成调序。"):
+            with self.subTest(real=reply):
+                self.assertNotIn("没有可核验", self.chat._prepare_user_facing_reply(reply, self.memory))
+        # Quotes, historical descriptions, questions, and ordinary chat stay untouched without receipts.
+        self.chat.current_draft_delivery_claims.set([])
+        for safe in (
+            "文档里写着“已顺延”代表原词挪到下一空位。",
+            "之前已顺延过一次，这次还没改。",
+            "你刚才问“已改码”是指哪条记录吗？",
+            "「知更鸟」已加入词库，编码 zgn。",
+        ):
+            with self.subTest(safe=safe):
+                self.assertEqual(self.chat._prepare_user_facing_reply(safe, self.memory), safe)
+
     def test_real_submit_receipt_keeps_claim_and_other_actor_receipt_does_not(self):
         receipt = {
             "platform": "qq", "platformId": "abang", "operationKind": "draft_submit",

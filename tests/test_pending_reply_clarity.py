@@ -625,6 +625,32 @@ class UncommittedDraftNoteTests(unittest.TestCase):
                 self.assertNotIn(NOTE, reply)
                 self.assertNotIn("已写入草稿", reply)
 
+    def test_unverified_claim_with_live_card_states_pending_reminder_idempotently(self):
+        address = self.chat.ConversationAddress.group("qq", "10001", "342076716")
+        add_card = self.chat.PendingAddWord(
+            word="翔安", recommended_code="xxxfoo", candidates=[("xxxf", True), ("xxxfoo", False)],
+        )
+        try:
+            for state, expected_reminder in (
+                (add_card, "翔安 的选码卡仍待确认。"),
+                (shift_state(), "顺延调码确认仍待确认。"),
+            ):
+                self.chat.conversation_state_store.delete(address)
+                self.chat.conversation_state_store.set(
+                    address, state, space_key=address.space_key, owner_label="测试用户",
+                )
+                record = self.chat.conversation_state_store.get_record(address)
+                for fake in ("好的，已为你提交。", "好的，已经顺延了。", "已为你将「翔安」编码改为 xxxf。"):
+                    with self.subTest(reminder=expected_reminder, fake=fake):
+                        reply = self.deliver(fake, [], "提交")
+                        self.assertEqual(
+                            reply,
+                            f"本次没有可核验的对应操作成功回执，无法确认操作已完成；请查看草稿核对。\n{expected_reminder}",
+                        )
+                        self.assertIs(self.chat.conversation_state_store.get_record(address), record)
+        finally:
+            self.chat.conversation_state_store.delete(address)
+
 
 if __name__ == "__main__":
     unittest.main()

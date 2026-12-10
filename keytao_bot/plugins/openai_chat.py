@@ -3181,22 +3181,39 @@ def _draft_write_changed(delta: Dict[str, Any]) -> bool:
     )
 
 
-def _append_unreported_submit_status(
+def _unverified_operation_receipt_for_record(record: Optional[PendingStateRecord]) -> str:
+    honest = _reply_copy.UNVERIFIED_OPERATION_RECEIPT_COPY
+    if (
+        record is not None
+        and not record.execution_id
+        and isinstance(record.state, (PendingAddWord, PendingToolConfirm))
+        and not _is_recent_write_pointer(record)
+    ):
+        reminder = (
+            f"{record.state.word} 的选码卡仍待确认。" if isinstance(record.state, PendingAddWord)
+            else f"{_pending_card_kind(record)}仍待确认。"
+        )
+        return f"{honest}\n{reminder}"
+    return honest
+
+
+def _guard_unverified_operation_claim(
     prepared: str,
     deliveries: List[Dict[str, Any]],
     conv_key: Optional[ConversationKey],
     *,
     platform: Optional[str] = None,
-) -> str:
-    """Never end a draft-write turn silent about whether the draft was submitted.
-
-    A write receipt is followed by exactly one of three facts: the batch was
-    submitted, a live ticket is still asking about it, or that it is not yet
-    submitted and how to submit it.
-    """
+) -> Optional[str]:
+    """Return an honest status receipt if generated copy claims an unexecuted current-turn operation."""
+    if not prepared or prepared.startswith(_reply_copy.UNVERIFIED_OPERATION_RECEIPT_COPY):
+        return None
     platform = platform or (normalize_conversation_key(conv_key).platform if conv_key is not None else "web")
     claim_text = prepared
-    record = conversation_state_store.get_record(conv_key) if conv_key is not None else None
+    record = (
+        conversation_state_store.get_record(conv_key)
+        if conv_key is not None
+        else None
+    ) or _active_operation_state_record(conv_key)
     if (
         record is not None and isinstance(record.state, PendingToolConfirm)
         and _state.pending_duplicate_confirmation_is_complete(record.state)
@@ -3212,32 +3229,108 @@ def _append_unreported_submit_status(
                 if reminder:
                     claim_text = claim_text.replace(reminder, "")
                     claim_text = claim_text.replace(render_platform_public_links(reminder, platform), "")
+    delete_tools = {"keytao_remove_draft_item", "keytao_batch_remove_draft_items"}
     submit_receipts = [receipt for receipt in deliveries if receipt.get("operationKind") == "draft_submit"]
+    write_receipts = [
+        receipt for receipt in deliveries
+        if receipt.get("operationKind") == "draft_write"
+        and _draft_write_changed(receipt.get("writeReceipt") or {})
+    ]
+    non_delete_writes = [
+        receipt for receipt in write_receipts
+        if receipt.get("toolName") not in delete_tools
+    ]
+    delete_receipts = [
+        receipt for receipt in deliveries
+        if receipt.get("operationKind") == "delete" or receipt.get("toolName") in delete_tools
+    ]
+    recall_receipts = [
+        receipt for receipt in deliveries
+        if receipt.get("operationKind") == "recall" or receipt.get("toolName") == "keytao_recall_batch"
+    ]
+    dictionary_approved = any(
+        receipt.get("operationKind") == "dictionary_approval" for receipt in deliveries
+    ) or any(
+        receipt.get("autoApproved") is True
+        or receipt.get("writeReceipt", {}).get("autoApproved") is True
+        for receipt in submit_receipts
+    )
     claim_receipts = {
         "submit": bool(submit_receipts),
-        "dictionary": any(receipt.get("operationKind") == "dictionary_approval" for receipt in deliveries) or any(
-            receipt.get("autoApproved") is True
-            or receipt.get("writeReceipt", {}).get("autoApproved") is True
-            for receipt in submit_receipts
+        "dictionary": dictionary_approved,
+        "write": bool(non_delete_writes),
+        "confirm": bool(write_receipts or submit_receipts or delete_receipts or recall_receipts or dictionary_approved),
+        "shift": any(
+            receipt.get("toolName") in {None, "", "keytao_shift_phrase_code", "keytao_batch_add_to_draft"}
+            for receipt in non_delete_writes
         ),
-        "write": any(receipt.get("operationKind") == "draft_write" for receipt in deliveries),
-        "delete": any(
-            receipt.get("operationKind") == "delete"
-            or receipt.get("toolName") in {"keytao_remove_draft_item", "keytao_batch_remove_draft_items"}
-            for receipt in deliveries
+        "replace": any(
+            receipt.get("toolName") in {
+                None, "", "keytao_create_phrase", "keytao_batch_add_to_draft", "keytao_shift_phrase_code",
+            }
+            for receipt in non_delete_writes
+        ),
+        "recode": any(
+            receipt.get("toolName") in {
+                None, "", "keytao_create_phrase", "keytao_batch_add_to_draft", "keytao_shift_phrase_code",
+            }
+            for receipt in non_delete_writes
+        ),
+        "reorder": any(
+            receipt.get("toolName") in {
+                None, "", "keytao_update_draft_item_weight", "keytao_batch_add_to_draft",
+                "keytao_create_phrase", "keytao_shift_phrase_code",
+            }
+            for receipt in non_delete_writes
+        ),
+        "delete": bool(delete_receipts) or any(
+            isinstance(item, dict) and item.get("action") == "Delete"
+            for receipt in write_receipts
+            for field in ("writtenItems", "updatedItems")
+            for item in (receipt.get("writeReceipt") or {}).get(field) or ()
         ),
     }
     for kind, pattern in _reply_copy.SUCCESS_CLAIM_RES:
         if claim_receipts[kind]:
             continue
         for match in pattern.finditer(claim_text):
-            prefix = re.split(r"[\n。！？；]", claim_text[:match.start()])[-1].strip()
-            prefix = _reply_copy.ACTION_CLAIM_LEAD_RE.sub("", prefix)
+            if _reply_copy.is_inside_inline_quotes(claim_text, match.start(), match.end()):
+                continue
+            clause = re.split(r"[\n。！？；]", claim_text[:match.start()])[-1]
+            tail = re.split(r"[\n。！？；]", claim_text[match.end():])[0]
+            if _reply_copy.NEGATED_OR_QUESTION_CLAIM_CLAUSE_RE.search(clause + match.group() + tail):
+                continue
+            prefix = _reply_copy.ACTION_CLAIM_LEAD_RE.sub("", clause.strip()).strip()
+            if _reply_copy.HISTORICAL_CLAIM_PREFIX_RE.search(prefix):
+                continue
             # Describing an existing batch or word is not a receipt for this turn.
-            current_action = _reply_copy.CURRENT_ACTION_PREFIX_RE.match(prefix)
+            current_action = _reply_copy.CURRENT_ACTION_PREFIX_RE.match(prefix) is not None
             bare_result = prefix in _reply_copy.BARE_ACTION_CLAIM_PREFIXES and match.group() != _reply_copy.PENDING_REVIEW_CLAIM
-            if current_action or bare_result:
-                return "本次没有可核验的对应操作成功回执，无法确认操作已完成；请查看草稿核对。"
+            entry_mutation = (
+                kind in {"write", "confirm", "shift", "replace", "recode", "reorder"}
+                and _reply_copy.ENTRY_SUBJECT_CLAIM_PREFIX_RE.fullmatch(prefix) is not None
+            )
+            if current_action or bare_result or entry_mutation:
+                return _unverified_operation_receipt_for_record(record)
+    return None
+
+
+def _append_unreported_submit_status(
+    prepared: str,
+    deliveries: List[Dict[str, Any]],
+    conv_key: Optional[ConversationKey],
+    *,
+    platform: Optional[str] = None,
+) -> str:
+    """Never end a draft-write turn silent about whether the draft was submitted.
+
+    A write receipt is followed by exactly one of three facts: the batch was
+    submitted, a live ticket is still asking about it, or that it is not yet
+    submitted and how to submit it.
+    """
+    guarded = _guard_unverified_operation_claim(prepared, deliveries, conv_key, platform=platform)
+    if guarded is not None:
+        return guarded
     if not any(
         receipt.get("operationKind") == "draft_write" and _draft_write_changed(receipt.get("writeReceipt") or {})
         for receipt in deliveries
@@ -5288,6 +5381,28 @@ SEMANTIC_UNAVAILABLE_REPLY = "服务暂时不可用，本次未写入。"
 SEMANTIC_CONTENT_FILTER_REPLY = "这条消息没能通过模型服务的内容检查，本次未写入。"
 
 
+def _has_word_followed_by_code_shape(message: str) -> bool:
+    """Detect a Han word immediately followed by a lowercase code token (e.g. '词 码', '词 编码为 码', 'A x → y')."""
+    if _has_explicit_lookup_prefix(message):
+        return False
+    from ..harness import intent_v2 as _iv2
+    from ..utils import explicit_code as _ec
+
+    quotes = re.escape(_iv2._QUOTE_CHARS.strip())
+    source = unicodedata.normalize("NFKC", _strip_command_message_prefixes(message))
+    source = re.sub(r"https?://\S+", " ", source)
+    pattern = (
+        rf"(?:{_ec._HAN_WORD})"
+        rf"[{quotes}]*"
+        rf"(?:\s*(?:的)?(?:编码|代码|码)(?:改为|设为|[为是])?)?"
+        rf"[{quotes}]*"
+        rf"(?:\s*(?:[:：=]|→|->)\s*|\s+)?"
+        rf"[{quotes}]*"
+        rf"(?<![A-Za-z0-9_])(?:{_iv2._CODE_RE.pattern})(?![A-Za-z0-9_])"
+    )
+    return re.search(pattern, source) is not None
+
+
 def _semantic_failure_route(
     ctx: TurnContext,
     fast_request: Any,
@@ -5314,16 +5429,20 @@ def _semantic_failure_route(
         or _chat_routing.parse_literal_phrase_query(message) is not None
     ):
         return "closed"
+    if _has_explicit_lookup_prefix(message):
+        return "read_only"
     if _authorization_grammar.looks_like_mutation_grammar_gap(message):
         return "busy"
-    # On a live card an unparsed answer that names a mutation verb is still a write attempt;
-    # chat and questions go to the read-only path. Reuses existing detectors, no new lexicon.
+    # On a live card an unparsed answer that names a mutation verb or a word+code shape
+    # is still a write attempt; chat and questions go to the read-only path. Reuses existing detectors, no new lexicon.
     from ..harness.semantic_parser import _FRAME_MUTATION_RE
 
-    if (
-        pending_snapshot is not None
-        and _FRAME_MUTATION_RE.search(message) is not None
-        and not _authorization_grammar.is_interrogative_message(message)
+    if pending_snapshot is not None and (
+        _has_word_followed_by_code_shape(message)
+        or (
+            _FRAME_MUTATION_RE.search(message) is not None
+            and not _authorization_grammar.is_interrogative_message(message)
+        )
     ):
         return "busy"
     return "read_only"
@@ -9367,6 +9486,30 @@ async def _stage_enforce_advertised_reply_contract(ctx: TurnContext) -> bool:
         ctx.conv_key,
         query_words=ctx.simple_word_query_words,
     )
+    raw_claims = current_draft_delivery_claims.get()
+    if (
+        not isinstance(ctx.response, (ServerBackedQueryReply, UsageHelpReply))
+        and (
+            raw_claims is not None
+            or ctx.semantic_pending_released
+            or ctx.semantic_failure_chat_only
+            or ctx.semantic_nonwrite_route
+        )
+    ):
+        own_deliveries = [
+            receipt for receipt in (raw_claims or [])
+            if ctx.memory_context is not None
+            and receipt.get("platform") == ctx.platform
+            and receipt.get("platformId") == ctx.memory_context.user_id
+        ]
+        guarded = _guard_unverified_operation_claim(
+            str(ctx.response or ""),
+            own_deliveries,
+            ctx.conv_key,
+            platform=ctx.platform,
+        )
+        if guarded is not None:
+            ctx.response = guarded
     return False
 
 

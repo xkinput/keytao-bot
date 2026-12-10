@@ -124,6 +124,54 @@ class FailureReplyTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(response, "这是离线解释。")
                 self.assert_untouched(response)
 
+    async def test_word_followed_by_code_on_live_card_fails_closed_across_failure_kinds(self):
+        shapes = (
+            "荷马 hems",
+            "「翔安」编码为 xxxf",
+            "调频：想按 xxxf → xxxfv",
+            "翔安 xxxf 吗？",
+            "\U00030000\U00030001 xxxf",
+        )
+        for message in shapes:
+            for error, expected in (
+                (RateLimitError("429"), BUSY),
+                (TimeoutError("timeout"), BUSY),
+                (status_error("AuthenticationError", 401), CONFIG),
+                (content_filter_error(), "这条消息没能通过模型服务的内容检查，本次未写入。"),
+            ):
+                with self.subTest(message=message, error=type(error).__name__):
+                    self.replay.store.delete(self.replay.author)
+                    self.card = self.seed()
+                    response = await self.reply(message, model_error=error)
+                    self.assertEqual(response, expected)
+                    self.assert_untouched(response)
+        # Explicit lookup remains read-only and preserves the live card during an outage.
+        self.replay.store.delete(self.replay.author)
+        self.card = self.seed()
+        lookup_reply = await self.metered_reply("查词 想按 心胸狭窄", RateLimitError("429"))
+        self.assertIn("想按", lookup_reply)
+        self.assertIn("xxxf", lookup_reply)
+        self.assertNotEqual(lookup_reply, BUSY)
+        self.assert_untouched(lookup_reply)
+
+    async def test_unverified_success_claim_on_released_live_card_turn_reports_actual_status(self):
+        for fake_reply in (
+            "好的，已为你提交。",
+            "好的，已经顺延了。",
+            "已为你将「翔安」编码改为 xxxf。",
+            "好的，已完成调序。",
+        ):
+            with self.subTest(fake_reply=fake_reply):
+                self.replay.store.delete(self.replay.author)
+                self.card = self.seed()
+                with patch.object(self.replay.chat, "get_ai_response_core", AsyncMock(return_value=fake_reply)):
+                    response = await self.metered_reply("帮我看看这个", TimeoutError("timeout"))
+                self.assertEqual(
+                    response,
+                    "本次没有可核验的对应操作成功回执，无法确认操作已完成；请查看草稿核对。\n翔安 的选码卡仍待确认。",
+                )
+                self.assert_untouched(response)
+
 
 # --- schema v2, ticket validator and shadow decision (synthetic text only) -----------
 
