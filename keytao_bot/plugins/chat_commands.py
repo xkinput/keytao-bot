@@ -3248,10 +3248,10 @@ async def _generate_usage_comparison_note(
 
 _CODE_APPENDIX_WORD_PATTERNS = (
     re.compile(
-        r"^(?P<word>[\u3400-\u9fff]{1,20}?)(?:怎么|如何)(?:查)?(?:键道)?编码$"
+        rf"^(?P<word>[{HAN_CHAR_CLASS}]{{1,20}}?)(?:怎么|如何)(?:查)?(?:键道)?编码$"
     ),
     re.compile(
-        r"^(?P<word>[\u3400-\u9fff]{1,20}?)(?:的)?(?:键道)?"
+        rf"^(?P<word>[{HAN_CHAR_CLASS}]{{1,20}}?)(?:的)?(?:键道)?"
         r"(?:编码|码位|候选)(?:是什么|有哪些|情况)?$"
     ),
 )
@@ -4341,7 +4341,7 @@ async def _try_handle_simple_single_word_query(
         return review_message
     if (
         not explicit_add_word
-        and _prepared_scopes is None
+        and not (_prepared_scopes is not None and word in review_message)
         and lookup_data.get("success") is True
         and "未在词库" not in review_message
         and "未收录" not in review_message

@@ -17,25 +17,43 @@ _DATA_DIR = Path(__file__).resolve().parents[2] / "data"
 STATUS_FILE = _DATA_DIR / "qq_status.json"
 DEFAULT_MAX_HEARTBEAT_AGE_SECONDS = 180
 
+_LEADING_ADDRESS_RE = re.compile(r"^(?:@\S+|喵喵)[\s:：，,、]+")
 _QQ_MARKER_RE = re.compile(r"(?:qq|q群|扣扣)", re.IGNORECASE)
-_BOT_OR_GROUP_MARKER_RE = re.compile(r"(?:喵喵|机器人|bot|群)", re.IGNORECASE)
+_QQ_BOT_TARGET_RE = re.compile(
+    r"(?:(?:qq|q群|扣扣)[^\n]{0,8}(?:喵喵|机器人|bot)"
+    r"|(?:喵喵|机器人|bot)[^\n]{0,8}(?:qq|q群|扣扣)"
+    r"|(?:qq|q)群(?:里|内|中)?(?:的)?(?:喵喵|机器人|bot)?(?:是不是|是否|怎么|咋|还|现在|目前|好像|貌似|又|也|没|不|有)?)",
+    re.IGNORECASE,
+)
+_QQ_GROUP_OR_BOT_EXPLICIT_RE = re.compile(r"(?:喵喵|机器人|bot|(?:qq|q)群)", re.IGNORECASE)
 _HEALTH_STATUS_MARKER_RE = re.compile(
     r"(?:异常|坏了|没坏|掉线|离线|在线|挂了|死了|正常|好用|能用|"
     r"没反应|不回|活[着著]|出问题|故障|状态|怎么了|咋了)"
 )
 _EXCLUDED_CONTEXT_RE = re.compile(
-    r"[「『“\"]|查词|查询|加词|添加|删词|删除|改码|编码|怎么打|如何打|拆分|提交|草稿"
+    r"[「『“\"]|查词|查询|加词|添加|删词|删除|改码|编码|怎么打|如何打|拆分|提交|草稿|"
+    r"绑定|解绑|/bind|怎么办|怎么解决|怎么修|怎么用|怎么设置|"
+    r"(?:我|自己|个人|他|她)的?qq|"
+    r"qq(?:音乐|邮箱|空间|浏览器|飞车|游戏|视频|阅读|秀|钱包|安全|群管)",
+    re.IGNORECASE,
 )
 
 
 def parse_qq_health_question(message: str) -> Optional[Dict[str, bool]]:
     """Recognize standalone questions about QQ bot / QQ group availability."""
-    text = re.sub(r"\s+", "", str(message or "")).strip().rstrip("。！!？?～~")
+    raw = str(message or "").strip()
+    while True:
+        stripped = _LEADING_ADDRESS_RE.sub("", raw, count=1).strip()
+        if stripped == raw:
+            break
+        raw = stripped
+    text = re.sub(r"\s+", "", raw).strip().rstrip("。！!？?～~")
     if not text or _EXCLUDED_CONTEXT_RE.search(text):
         return None
     if not (
         _QQ_MARKER_RE.search(text)
-        and _BOT_OR_GROUP_MARKER_RE.search(text)
+        and _QQ_GROUP_OR_BOT_EXPLICIT_RE.search(text)
+        and _QQ_BOT_TARGET_RE.search(text)
         and _HEALTH_STATUS_MARKER_RE.search(text)
     ):
         return None
