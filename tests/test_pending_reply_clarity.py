@@ -1113,3 +1113,59 @@ class QuotedSubmitTests(unittest.IsolatedAsyncioTestCase):
             orchestrator._binding_remediation_reply.set(prev_remediation)
             chat.current_draft_delivery_claims.reset(claims_token)
             chat._current_turn_message.reset(msg_token)
+
+    async def test_live_card_queries_keep_original_card_without_issuing_new_card(self):
+        """B2 Batch C: querying words while holding a live card returns only lookup info and keeps the card."""
+        from contextlib import ExitStack
+        from eval.routing.replay_prod_cases import Replay
+        from tests.test_semantic_parser import FakeClient
+
+        tickets = (
+            ("add_card", {"type": "add", "word": "翔安", "codes": ["xxxf", "xxxfo", "xxxfoo"], "recommended": "xxxfoo"}),
+            ("shift_card", {
+                "type": "confirm", "function_name": "keytao_shift_phrase_code",
+                "args": {"word": "基督徒", "target_code": "jdt"},
+                "prompt": "将执行：「基督徒」jdtv → jdt。\n回复「确认」执行，或「取消」。",
+            }),
+        )
+        for ticket_name, ticket_spec in tickets:
+            for case_name, message, raw, off in (
+                ("single_missing_query", "发薪", raw_operation(op="query", operands=["发薪"], codes=[], frame="none"), False),
+                ("multi_missing_query", "荷马 和马", raw_operation(op="query", operands=["荷马", "和马"], codes=[], frame="none"), False),
+                ("swap_not_split_by_g10", "交换 荷马 和马", raw_operation(op="swap", operands=["荷马", "和马"], codes=[], frame="direct"), False),
+                ("semantic_off_multi_fallback", "荷马 和马", raw_operation(op="chat", operands=[], codes=[], frame="none"), True),
+            ):
+                with self.subTest(ticket=ticket_name, case=case_name):
+                    replay = Replay({
+                        "id": f"c-{ticket_name}-{case_name}", "sender": "owner",
+                        "dictionary": [
+                            {"word": "荷马", "code": "hems", "type": "Phrase"},
+                            {"word": "和马", "code": "hemsv", "type": "Phrase"},
+                        ] if case_name == "swap_not_split_by_g10" else [
+                            {"word": "荷马", "code": "hems", "type": "Phrase"},
+                        ],
+                        "candidate_facts": {
+                            "发薪": {"codes": ["fsxb", "fsxba"], "recommended": "fsxb", "pinyin": "fa xin"},
+                            "和马": {"codes": ["hems", "hemsv"], "recommended": "hemsv", "pinyin": "he ma"},
+                        },
+                        "live_ticket": ticket_spec,
+                    }, harness, FakeClient)
+                    with ExitStack() as stack:
+                        for ctx_mgr in replay.patches():
+                            stack.enter_context(ctx_mgr)
+                        if off:
+                            stack.enter_context(patch.dict(os.environ, {"KEYTAO_SEMANTIC_ROUTE_OPS": ""}))
+                        await replay.seed()
+                        original_record = replay.store.get_record(replay.author)
+                        self.assertIsNotNone(original_record)
+                        outcome = await replay.turn({"message": message, "to_me": True}, raw)
+                        if case_name == "swap_not_split_by_g10":
+                            self.assertNotIn("2 个词的候选", replay.last_response)
+                            self.assertNotIn("3 个词的候选", replay.last_response)
+                        else:
+                            self.assertEqual(outcome["write_count"], 0)
+                            self.assertIs(replay.store.get_record(replay.author), original_record, replay.last_response)
+                            self.assertFalse(original_record.execution_id)
+                            self.assertNotIn("已作废", replay.last_response)
+                            for expected_word in ("发薪",) if "single" in case_name else ("荷马", "和马"):
+                                self.assertIn(expected_word, replay.last_response)

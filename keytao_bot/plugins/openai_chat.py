@@ -6229,44 +6229,9 @@ async def _stage_understand_operation_early(ctx: TurnContext) -> bool:
     ):
         if await _stage_handle_explicit_entry_operation(ctx):
             return True
-    pending_state = record.state if record is not None else None
-    candidate_ticket = isinstance(pending_state, PendingAddWord) or (
-        isinstance(pending_state, PendingToolConfirm) and bool(pending_state.args.get("_candidate_scopes"))
-    )
-    alternative_words = _alternative_query_words(ctx.normalized_message_text, pending_state)
-    bare_words = _chat_commands._bare_multi_word_query_words(ctx.normalized_message_text)
-    # A standalone list of words from a local preview requests a fresh card.
-    if bare_words and candidate_ticket and not (
-        record is not None and not record.execution_id
-        and isinstance(pending_state, PendingToolConfirm)
-        and pending_state.args.get("_reviewed_multi_word") is True
-        and pending_state.confirmation_source == "local_preview"
-        and not ctx.reply_reference.is_reply
-        and len(_extract_pure_chinese_words(entry_source)) > 1
-        and set(bare_words).issubset(pending_state.args.get("_query_words", ()))
-        and draft_operation_coordinator.find_for_actor((ctx.platform, ctx.user_id)) is None
+    if not enabled_semantic_routes(ctx.normalized_message_text) and await _try_g10_split_word_query_fallback(
+        ctx, record,
     ):
-        bare_words = ()
-    if (alternative_words or bare_words) and _intent_gate.intent_gate(
-        ctx.normalized_message_text, record, None, rule="G10.split_word_query", outcome="rewrite",
-    ).rewritten:
-        from ..harness.operation_request import OperationRequest
-
-        words = alternative_words or bare_words
-        ctx.operation_request = OperationRequest(
-            op="query", operands=words, frame="none", source="fast_path:lexical_query",
-        )
-        ctx.simple_word_query_words = words
-        ctx.semantic_nonwrite_route = "query"
-        ctx.operation_understood_early = True
-        ctx.response = await _chat_commands._prepare_multi_word_query(
-            words, ctx.platform, ctx.user_id, ctx.conv_key, ctx.space_key, ctx.owner_label,
-            preserve_pending=bool(alternative_words), exclude_existing_words=True,
-        )
-        remember_conversation(ctx.conv_key, ctx.memory_context, ctx.normalized_message_text, ctx.response)
-        await _finish_ai_chat_response(
-            ctx.bot, ctx.event, ctx.user_id, ctx.memory_context, ctx.response, ctx.QQMessageSegment,
-        )
         return True
     if await _try_reviewed_operand_reply(ctx):
         return True
@@ -6353,6 +6318,45 @@ def _alternative_query_words(message: str, pending_state=None) -> Tuple[str, ...
         pending_state.args.get("_query_words", ())
     ) if isinstance(pending_state, PendingToolConfirm) else ()
     return _chat_routing._coordinated_word_query_words(message, known_words=known_words)
+
+
+async def _try_g10_split_word_query_fallback(
+    ctx: TurnContext,
+    record: Optional[PendingStateRecord],
+    llm_result: Any = None,
+) -> bool:
+    """Fallback multi-word split query used only when semantic routing is off or unavailable."""
+    pending_state = record.state if record is not None else None
+    candidate_ticket = isinstance(pending_state, PendingAddWord) or (
+        isinstance(pending_state, PendingToolConfirm) and bool(pending_state.args.get("_candidate_scopes"))
+    )
+    alternative_words = _alternative_query_words(ctx.normalized_message_text, pending_state)
+    bare_words = _chat_commands._bare_multi_word_query_words(ctx.normalized_message_text)
+    if bare_words and candidate_ticket:
+        bare_words = ()
+    if not (alternative_words or bare_words) or not _intent_gate.intent_gate(
+        ctx.normalized_message_text, record, llm_result, rule="G10.split_word_query", outcome="rewrite",
+    ).rewritten:
+        return False
+    from ..harness.operation_request import OperationRequest
+
+    words = alternative_words or bare_words
+    ctx.operation_request = OperationRequest(
+        op="query", operands=words, frame="none", source="fast_path:lexical_query",
+    )
+    ctx.simple_word_query_words = words
+    ctx.semantic_nonwrite_route = "query"
+    ctx.operation_understood_early = True
+    ctx.response = await _chat_commands._prepare_multi_word_query(
+        words, ctx.platform, ctx.user_id, ctx.conv_key, ctx.space_key, ctx.owner_label,
+        preserve_pending=bool(alternative_words or _author_live_card(ctx) is not None),
+        exclude_existing_words=True,
+    )
+    remember_conversation(ctx.conv_key, ctx.memory_context, ctx.normalized_message_text, ctx.response)
+    await _finish_ai_chat_response(
+        ctx.bot, ctx.event, ctx.user_id, ctx.memory_context, ctx.response, ctx.QQMessageSegment,
+    )
+    return True
 
 
 async def _stage_understand_operation(ctx: TurnContext) -> bool:
@@ -6443,6 +6447,7 @@ async def _stage_understand_operation(ctx: TurnContext) -> bool:
         except Exception as error:
             logger.warning(f"[semantic_shadow] failed={type(error).__name__}")
             return False
+        failure_route = ""
         if parsed.unavailable:
             ctx.semantic_failure = parsed.failure or ""
             failure_route = _semantic_failure_route(ctx, fast_request, pending_snapshot, message)
@@ -6455,6 +6460,16 @@ async def _stage_understand_operation(ctx: TurnContext) -> bool:
             # Closed deterministic stages below still own their grammar; only a
             # turn that would fall through to free-form generation says so.
             ctx.semantic_failure_visible = visible
+            if failure_route == "read_only" and await _try_g10_split_word_query_fallback(
+                ctx, current_record, validated,
+            ):
+                return True
+        elif (
+            "query" not in route_ops and fast_op == "none"
+            and validated.op in {"none", "query"} and not validated.codes and not validated.refers_to_pending
+            and await _try_g10_split_word_query_fallback(ctx, current_record, validated)
+        ):
+            return True
         if (validated.op == "chat" and validated.frame == "reported"
                 and ctx.memory_context is not None and ctx.memory_context.space_type == "group"
                 and not await to_me()(ctx.bot, ctx.event, {})):
@@ -6510,8 +6525,8 @@ async def _stage_understand_operation(ctx: TurnContext) -> bool:
                 and not parse_pending_assent_phrase(message).matched
                 and _extract_explicit_reviewed_add_word(message)):
             live_card = _author_live_card(ctx)
-            if validated.op != "other" and live_card is not None:
-                # Chat or help on a live card stays chat: the card is kept, never rescued into an add.
+            if validated.op != "other":
+                # Chat or help stays chat/help: never rescued into an add card.
                 return await _answer_on_chat_route(ctx, message, route=validated.op, card=live_card)
             response = await _try_handle_simple_single_word_query(
                 message, ctx.platform, ctx.user_id, ctx.conv_key, ctx.space_key, ctx.owner_label,
@@ -6523,12 +6538,16 @@ async def _stage_understand_operation(ctx: TurnContext) -> bool:
                     ctx.bot, ctx.event, ctx.user_id, ctx.memory_context, response, ctx.QQMessageSegment,
                 )
                 return True
-        # Preserve complete commands and live-ticket follow-ups before recovering a bare lexical query.
+        # Fall back to bare lexical lookup only when the semantic parse is unavailable or query routing is off.
+        bare_fallback_allowed = (
+            parsed.unavailable and failure_route == "read_only"
+            or not parsed.unavailable and "query" not in route_ops
+        )
         bare_words = _bare_lexical_query_words(message) if (
-            fast_op == "none" and not validated.codes
+            bare_fallback_allowed
+            and fast_op == "none" and not validated.codes
             and not validated.refers_to_pending
-            and not (validated.op == "reorder" and validated.relation == "explicit_order")
-            and validated.op in {"chat", "none", "other", "recode", "move", "delete", "swap", "reorder", "batch_replace"}
+            and validated.op in {"none", "other"}
         ) else ()
         # A live card owns bare replies (都要/好嘞/明白), so only look up words without one.
         if candidate_ticket:
@@ -6542,7 +6561,7 @@ async def _stage_understand_operation(ctx: TurnContext) -> bool:
             ctx.simple_word_query_words = words
             ctx.response = await _chat_commands._prepare_multi_word_query(
                 words, ctx.platform, ctx.user_id, ctx.conv_key, ctx.space_key, ctx.owner_label,
-                preserve_pending=candidate_ticket,
+                preserve_pending=bool(candidate_ticket or _author_live_card(ctx) is not None),
             )
             record = conversation_state_store.get_record(ctx.conv_key)
             if len(words) == 1 and isinstance(getattr(record, "state", None), PendingTrustedWordRecord):
@@ -6726,7 +6745,8 @@ async def _stage_understand_operation(ctx: TurnContext) -> bool:
                 missing_words = list(dict.fromkeys(missing_words))
                 ctx.semantic_query_reply = "\n\n".join(reply for reply in replies if reply)
                 if missing_words:
-                    if candidate_ticket and len(validated.operands) > 1:
+                    keep_live_card = _author_live_card(ctx) is not None
+                    if keep_live_card and len(validated.operands) > 1:
                         ctx.response = await _chat_commands._prepare_multi_word_query(
                             reviewable_words,
                             ctx.platform, ctx.user_id, ctx.conv_key, ctx.space_key, ctx.owner_label,
@@ -6757,6 +6777,7 @@ async def _stage_understand_operation(ctx: TurnContext) -> bool:
                             missing_words[0], ctx.platform, ctx.user_id, ctx.conv_key,
                             ctx.space_key, ctx.owner_label, _literal_word=True,
                             _include_char_split=len(operands) == 1,
+                            **({"preserve_pending": True} if keep_live_card else {}),
                         )
                         replies.append(candidates)
                         ctx.semantic_query_reply = "\n\n".join(reply for reply in replies if reply)
@@ -6765,6 +6786,7 @@ async def _stage_understand_operation(ctx: TurnContext) -> bool:
                             tuple(missing_words), ctx.platform, ctx.user_id, ctx.conv_key,
                             ctx.space_key, ctx.owner_label,
                             query_other_blocks=tuple(reply for reply in replies if reply),
+                            **({"preserve_pending": True} if keep_live_card else {}),
                         )
                     ctx.semantic_query_candidates_prepared = True
                 query_source = re.sub(
@@ -8808,9 +8830,21 @@ async def _stage_handle_simple_word_query(ctx: TurnContext) -> bool:
         # ticket" verdict, so lookups keep the card and G8 vetoes every write tool.
         ctx.released_pending_turn = ctx.semantic_pending_released = True
         ctx.current_pending_record = record
+    model_chat_or_help = bool(
+        not ctx.semantic_failure
+        and getattr(ctx.operation_request, "op", "") in {"chat", "help"}
+    )
     if getattr(ctx, "semantic_pending_released", False):
-        if ctx.response is None and not _is_scheme_concept_question(ctx.normalized_message_text):
-            words = _bare_lexical_query_words(ctx.normalized_message_text)
+        if (
+            ctx.response is None
+            and not model_chat_or_help
+            and not _is_scheme_concept_question(ctx.normalized_message_text)
+        ):
+            bare_fallback_allowed = (
+                bool(ctx.semantic_failure)
+                or "query" not in enabled_semantic_routes(ctx.normalized_message_text)
+            )
+            words = _bare_lexical_query_words(ctx.normalized_message_text) if bare_fallback_allowed else ()
             if words and _intent_gate.intent_gate(
                 ctx.normalized_message_text, None, ctx.operation_request,
                 rule="G11.bare_lexical_query", outcome="rewrite",
@@ -8906,6 +8940,7 @@ async def _stage_handle_simple_word_query(ctx: TurnContext) -> bool:
             return True
     if (
         ctx.response is None and not ctx.semantic_failure_visible
+        and not model_chat_or_help
         and not _is_scheme_concept_question(ctx.normalized_message_text)
     ):
         # Without the semantic parse, a whole sentence must not be guessed into a word lookup.
@@ -8917,6 +8952,15 @@ async def _stage_handle_simple_word_query(ctx: TurnContext) -> bool:
             ctx.space_key,
             ctx.owner_label,
             actionable_lookup=ctx.message_is_prefixed_fresh_word_query,
+            **(
+                {"preserve_pending": True}
+                if (
+                    _author_live_card(ctx) is not None
+                    and not _extract_explicit_reviewed_add_word(ctx.normalized_message_text)
+                    and not _chat_commands._explicit_add_candidate_words(ctx.normalized_message_text)
+                )
+                else {}
+            ),
         )
     return False
 
