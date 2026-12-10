@@ -111,6 +111,19 @@ class FailureReplyTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(generation.await_args.kwargs.get("preserve_pending"))
         self.assert_untouched(response)
 
+    async def test_live_card_pending_chat_without_question_frame_still_replies(self):
+        for message in ("这个词怎么读", "我再想想"):
+            with self.subTest(message=message):
+                self.replay.store.delete(self.replay.author)
+                self.card = self.seed()
+                await self.replay.turn(
+                    {"message": message, "to_me": True},
+                    raw_operation(op="chat", operands=[], codes=[], refers_to_pending=True, frame="none"),
+                )
+                response = self.replay.last_response
+                self.assertEqual(response, "这是离线解释。")
+                self.assert_untouched(response)
+
 
 # --- schema v2, ticket validator and shadow decision (synthetic text only) -----------
 

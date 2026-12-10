@@ -5323,7 +5323,7 @@ def _semantic_failure_route(
     if (
         pending_snapshot is not None
         and _FRAME_MUTATION_RE.search(message) is not None
-        and not _authorization_grammar._chat_routing.is_interrogative_message(message)
+        and not _authorization_grammar.is_interrogative_message(message)
     ):
         return "busy"
     return "read_only"
@@ -7043,7 +7043,7 @@ async def _stage_understand_operation(ctx: TurnContext) -> bool:
             if (
                 "pending_answer" in route_ops and validated.refers_to_pending is True
                 and validated.op in {"query", "chat", "help"}
-                and (validated.frame == "question" or _authorization_grammar._chat_routing.is_interrogative_message(message))
+                and (validated.frame == "question" or _authorization_grammar.is_interrogative_message(message))
                 and not closed_answer
                 and (not validated.operands or set(validated.operands).issubset(card_words))
             ):
