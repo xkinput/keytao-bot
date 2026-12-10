@@ -650,27 +650,34 @@ class QuotedSubmitTests(unittest.IsolatedAsyncioTestCase):
                                "id": 1, "status": "Pending", "weight": 100, "needsManualReview": False})
         self.http.version = 1
 
-    async def quoted(self, message, *, message_id="999", quote=OTHER_BOT_MESSAGE, mentioned=()):
+    async def quoted(self, message, *, message_id="999", quote=OTHER_BOT_MESSAGE, mentioned=(), is_to_bot=True, sender_id=""):
         chat, sent = self.replay.chat, []
         before = set(chat.background_draft_tasks)
+        real_ref = harness.ReplyReferenceInfo
 
         async def deliver(bot, event, user_id, memory, text, *args, **kwargs):
             sent.append(chat._prepare_user_facing_reply(text, memory))
             return True
 
-        reference = functools.partial(harness.ReplyReferenceInfo, message_id=message_id, mentioned_user_ids=mentioned)
+        def reference(*_args, **_kwargs):
+            return real_ref(
+                is_reply=True, is_to_bot=is_to_bot, text=quote,
+                message_id=message_id, mentioned_user_ids=mentioned, sender_id=sender_id,
+            )
+
         with (
-            patch.object(harness, "ReplyReferenceInfo", reference),
+            patch.object(harness, "ReplyReferenceInfo", side_effect=reference),
             patch.object(chat, "_send_event_response", side_effect=deliver),
+            patch.object(chat, "_finish_ai_chat_response", side_effect=deliver),
             # The background submit remembers with a generation token and sends only when that succeeds.
             patch.object(chat, "remember_conversation",
                          side_effect=lambda *args, **_kwargs: self.replay.remember(*args) or True),
         ):
-            await self.replay.turn({"message": message, "to_me": True, "quote_target": quote},
+            await self.replay.turn({"message": message, "to_me": True, "quote_target": quote or " "},
                                    raw_operation(op="draft_submit", operands=[], codes=[]))
             for task in chat.background_draft_tasks - before:
                 await task
-        return "\n".join([self.replay.last_response, *sent])
+        return "\n".join([str(self.replay.last_response), *sent])
 
     def assert_card_kept(self, response):
         record = self.replay.store.get_record(self.replay.author)
@@ -785,3 +792,115 @@ class QuotedSubmitTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(self.replay.store.get_record(self.replay.author) is self.ticket_record,
                                  name == "submit card", response)
                 self.assertNotIn("仍待确认", response)
+
+    async def test_quoted_other_human_message_submit_is_refused(self):
+        for name, make in (("add card", None), ("recent write pointer", self.pointer)):
+            with self.subTest(record=name):
+                self.http.rows.clear()
+                self.http.writes.clear()
+                self.http.submissions = 0
+                self.own_row()
+                if make is None:
+                    self.replay.store.delete(self.replay.author)
+                    self.seed()
+                else:
+                    self.reseed(make())
+                card = self.ticket_record
+                response = await self.quoted(
+                    "提交", message_id="776", quote="路人甲发的一条普通群消息",
+                    is_to_bot=False, sender_id="other-human",
+                )
+                self.assertEqual(self.http.submissions, 0, response)
+                self.assertEqual(self.http.writes, [], response)
+                self.assertIs(self.replay.store.get_record(self.replay.author), card, response)
+                self.assertFalse(card.execution_id, response)
+                self.assertIn("这条回复未对应当前待确认操作", response)
+
+    async def test_quoted_qq_get_msg_failure_submit_fails_closed(self):
+        for name, make in (("add card", None), ("recent write pointer", self.pointer)):
+            with self.subTest(record=name):
+                self.http.rows.clear()
+                self.http.writes.clear()
+                self.http.submissions = 0
+                self.own_row()
+                if make is None:
+                    self.replay.store.delete(self.replay.author)
+                    self.seed()
+                else:
+                    self.reseed(make())
+                card = self.ticket_record
+                response = await self.quoted("提交", message_id="777", quote="", is_to_bot=False, mentioned=())
+                self.assertEqual(self.http.submissions, 0, response)
+                self.assertEqual(self.http.writes, [], response)
+                self.assertIs(self.replay.store.get_record(self.replay.author), card, response)
+                self.assertFalse(card.execution_id, response)
+                self.assertIn("这条回复未对应当前待确认操作", response)
+
+    async def test_quoted_other_users_live_bot_card_without_mentions_is_refused(self):
+        other = harness.ConversationAddress.group(
+            self.replay.author.platform, self.replay.author.space_id, "other-user",
+        )
+        other_state = PendingAddWord(
+            "盖亚", "ghys", [("ghys", False)], server_candidates=[("ghys", False)],
+        )
+        for binding in ("message_id", "digest_only"):
+            for name, make in (("add card", None), ("recent write pointer", self.pointer)):
+                with self.subTest(binding=binding, record=name):
+                    self.http.rows.clear()
+                    self.http.writes.clear()
+                    self.http.submissions = 0
+                    self.own_row()
+                    self.replay.store.delete(other)
+                    self.assertTrue(self.replay.store.set(
+                        other, other_state, space_key=self.replay.author.space_key, owner_label="Other user",
+                    ))
+                    other_record = self.replay.store.get_record(other)
+                    other_card = self.replay.chat._render_live_single_candidate_record(other_record)
+                    self.assertTrue(other_card)
+                    if binding == "message_id":
+                        self.assertTrue(self.replay.store.bind_origin_message_ids(other_record, ["888"]))
+                    else:
+                        self.assertTrue(self.replay.store.bind_origin_prompt_digest(
+                            other, self.replay.chat._prompt_capability_digest(other_card),
+                        ))
+                    if make is None:
+                        self.replay.store.delete(self.replay.author)
+                        self.seed()
+                    else:
+                        self.reseed(make())
+                    own_card = self.ticket_record
+                    response = await self.quoted(
+                        "提交", message_id="888" if binding == "message_id" else "",
+                        quote=other_card, is_to_bot=True, mentioned=(),
+                    )
+                    self.assertEqual(self.http.submissions, 0, response)
+                    self.assertEqual(self.http.writes, [], response)
+                    self.assertIs(self.replay.store.get_record(self.replay.author), own_card, response)
+                    self.assertFalse(own_card.execution_id, response)
+                    self.assertIs(self.replay.store.get_record(other), other_record, response)
+                    self.assertFalse(other_record.execution_id, response)
+                    self.assertIn("这条回复未对应当前待确认操作", response)
+        self.replay.store.delete(other)
+
+    async def test_foreground_queue_failure_preserves_failure_notice_and_card_reminder(self):
+        chat = self.replay.chat
+        self.own_row()
+        with patch.object(chat, "_schedule_background_draft_operation", return_value=False):
+            response = await self.quoted("提交")
+        self.assertEqual(self.http.submissions, 0, response)
+        self.assert_card_kept(response)
+        self.assertIn("后台任务启动失败；草稿未由本次后台任务提交", response)
+        self.assertIn("翔安 的选码卡仍待确认。", response)
+        self.assertNotIn("没找到要执行的操作", response)
+
+        # Also verify clean state rollback when _stage_submit_current_draft returns False with no response.
+        ctx = chat.TurnContext(
+            bot=None, event=None, platform="qq", user_id=self.replay.author.actor_id,
+            normalized_message_text="提交", conv_key=self.replay.author,
+            space_key=self.replay.author.space_key, memory_context=self.replay.memory,
+        )
+        ctx.semantic_pending_released = True
+        original_intent = ctx.generic_command_intent
+        self.assertFalse(await chat._submit_own_draft_beside_card(ctx, self.ticket_record))
+        self.assertEqual(ctx.submit_reminder, "")
+        self.assertEqual(ctx.generic_command_intent, original_intent)

@@ -5345,28 +5345,106 @@ def _bound_pending_reply_prompt(record: PendingStateRecord) -> str:
 _BARE_CANCEL_CONTROLS = ("取消", "撤销")
 
 
+def _quote_allows_own_draft_submit(ctx: TurnContext) -> bool:
+    """Fail-closed check for quoting an unrelated bot message (never another user's card or message)."""
+    reply = ctx.reply_reference
+    if not reply.is_reply or not reply.is_to_bot:
+        return False
+    if _referenced_owner_key_from_reply_reference(reply, ctx.platform) not in {
+        None, (ctx.platform, str(ctx.user_id)),
+    }:
+        return False
+    if reply.message_id and conversation_state_store.find_pending_for_other_owner(
+        ctx.space_key, ctx.conv_key, reply_message_id=reply.message_id,
+    ) is not None:
+        return False
+    referenced_state = getattr(ctx, "referenced_pending", None) or (
+        _parse_pending_state_from_response(reply.text, None) if reply.text else None
+    )
+    if referenced_state is not None and conversation_state_store.find_matching_pending_for_other_owner(
+        ctx.space_key, ctx.conv_key, referenced_state,
+    ) is not None:
+        return False
+    records = getattr(conversation_state_store, "_records", None)
+    if isinstance(records, dict):
+        purge = getattr(conversation_state_store, "_purge_expired", None)
+        if callable(purge):
+            purge()
+        owner_address = (
+            normalize_conversation_key(ctx.conv_key, ctx.space_key)
+            if ctx.conv_key is not None else None
+        )
+        normalized_mid = _state._normalize_message_id(reply.message_id)
+        digests = (
+            {
+                _prompt_capability_digest(reply.text),
+                _prompt_capability_digest(_strip_markdown(reply.text)),
+            } - {""}
+            if reply.text else set()
+        )
+        for other in records.values():
+            if isinstance(other.state, PendingTrustedWordRecord):
+                continue
+            if owner_address is not None and other.owner_key == owner_address:
+                continue
+            if (other.owner_key.platform, other.owner_key.actor_id) == (ctx.platform, str(ctx.user_id)):
+                continue
+            if normalized_mid and other.owner_key.platform == ctx.platform and normalized_mid in other.origin_message_ids:
+                return False
+            if ctx.space_key is not None and other.space_key == ctx.space_key and other.origin_prompt_digest in digests:
+                return False
+    return True
+
+
 async def _submit_own_draft_beside_card(ctx: TurnContext, record: PendingStateRecord) -> bool:
     """B2 batch F: 「提交」 quoting a message other than the live card submits the author's own draft.
 
     The unanswered card stays and the reply says so; a submit ticket ends as an unquoted
     「提交」 leaves it (the recent-write pointer is consumed, a submit card stays).
     """
+    previous_reminder = ctx.submit_reminder
+    previous_intent = ctx.generic_command_intent
+    reminder = ""
     if getattr(record.state, "function_name", "") != "keytao_submit_batch":
-        ctx.submit_reminder = (
+        reminder = (
             f"{record.state.word} 的选码卡仍待确认。" if isinstance(record.state, PendingAddWord)
             else f"{_pending_card_kind(record)}仍待确认。"
         )
+    ctx.submit_reminder = reminder
     ctx.generic_command_intent = MessageCommandIntent(intent="draft_submit", confidence=1.0)
     if await _stage_submit_current_draft(ctx):
         if _is_recent_write_pointer(record):
             conversation_state_store.delete(ctx.conv_key)
         return True
     if ctx.response is None:
+        ctx.submit_reminder = previous_reminder
+        ctx.generic_command_intent = previous_intent
         return False
-    if ctx.submit_reminder and ctx.submit_reminder not in ctx.response:
-        ctx.response = f"{ctx.response}\n{ctx.submit_reminder}"
-    remember_conversation(ctx.conv_key, ctx.memory_context, ctx.normalized_message_text, ctx.response)
-    await _finish_ai_chat_response(ctx.bot, ctx.event, ctx.user_id, ctx.memory_context, ctx.response, ctx.QQMessageSegment)
+    delivery_token = None
+    claim_entry = None
+    if reminder:
+        claims = current_draft_delivery_claims.get()
+        if claims is None:
+            claims = []
+            delivery_token = current_draft_delivery_claims.set(claims)
+        claim_entry = {
+            "platform": ctx.platform,
+            "platformId": ctx.user_id,
+            "operationKind": "ticket_kept",
+            "notice": reminder,
+        }
+        claims.append(claim_entry)
+        if reminder not in ctx.response:
+            ctx.response = f"{ctx.response}\n{reminder}"
+    ctx.response = trust_gate_reply(ctx.response, _current_turn_message.get(""))
+    try:
+        remember_conversation(ctx.conv_key, ctx.memory_context, ctx.normalized_message_text, ctx.response)
+        await _finish_ai_chat_response(ctx.bot, ctx.event, ctx.user_id, ctx.memory_context, ctx.response, ctx.QQMessageSegment)
+    finally:
+        if delivery_token is not None:
+            current_draft_delivery_claims.reset(delivery_token)
+        elif claim_entry is not None and (claims := current_draft_delivery_claims.get()) is not None and claim_entry in claims:
+            claims.remove(claim_entry)
     return True
 
 
@@ -5473,12 +5551,17 @@ async def _try_bound_pending_reply(ctx: TurnContext) -> bool:
 
     if ctx.reply_reference.is_reply:
         if not _verified_pending_reply(ctx, record):
-            if (
-                _is_explicit_draft_submit_request(ctx.normalized_message_text)
-                and _referenced_owner_key_from_reply_reference(ctx.reply_reference, ctx.platform)
-                in {None, (ctx.platform, str(ctx.user_id))}
-            ):
-                return await _submit_own_draft_beside_card(ctx, record)
+            if _is_explicit_draft_submit_request(ctx.normalized_message_text):
+                if _quote_allows_own_draft_submit(ctx):
+                    return await _submit_own_draft_beside_card(ctx, record)
+                ctx.response = _pending_block_reply(
+                    record, ctx.history if ctx.history is not None else get_history(ctx.conv_key),
+                    "这条回复未对应当前待确认操作",
+                )
+                ctx.scoped_pending_response = ctx.response
+                ctx.operation_understood_early = True
+                ctx.released_pending_turn = ctx.semantic_pending_released = True
+                return False
             if assent is not None and (
                 assent.intent in {"pending_confirm", "pending_add_and_submit", "pending_cancel"}
                 or message.strip() == "都加入"
