@@ -4,13 +4,14 @@ import re
 from typing import Optional
 
 from ..harness.authorization_grammar import (
+    HAN_CHAR_CLASS,
     looks_like_explicit_lexical_review_target,
     message_mentions_change_request,
 )
 
 
 _CONTROL_CHAR_RE = re.compile(r"[\x00-\x1f\x7f-\x9f\u2028\u2029]")
-_PHRASE_SHAPE_RE = re.compile(r"[\u3400-\u9fff]+(?:[，,、；;][\u3400-\u9fff]+)*")
+_PHRASE_SHAPE_RE = re.compile(rf"[{HAN_CHAR_CLASS}]+(?:[，,、；;][{HAN_CHAR_CLASS}]+)*")
 _QUOTE_PAIRS = (("“", "”"), ("「", "」"), ("『", "』"), ('"', '"'))
 _DATA_FRAGMENT_RE = re.compile(
     r"^(?:他说|她说|有人说|据说|听说|报道称|消息称|转发|转述|引用|记录)"

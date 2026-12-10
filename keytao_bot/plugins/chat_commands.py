@@ -23,6 +23,7 @@ from ..harness.conversation import (
     normalize_conversation_key,
 )
 from ..harness.authorization_grammar import (
+    HAN_CHAR_CLASS,
     DISPLACEMENT_VERBS,
     EXPLICIT_ADD_FILLER_WORDS,
     _ACTION_TOKENS,
@@ -925,7 +926,7 @@ def _reviewed_create_capability(
         return None
     return {
         (word, code): {
-            "type": "Single" if len(word) == 1 and re.fullmatch(r"[\u3400-\u9fff\U00020000-\U0002fa1f]", word) else "Phrase",
+            "type": "Single" if len(word) == 1 and re.fullmatch(rf"[{HAN_CHAR_CLASS}]", word) else "Phrase",
             "pinyin": pinyin,
             "candidate_codes": candidate_codes,
         },
@@ -3247,10 +3248,10 @@ async def _generate_usage_comparison_note(
 
 _CODE_APPENDIX_WORD_PATTERNS = (
     re.compile(
-        r"^(?P<word>[\u3400-\u9fff]{1,20}?)(?:怎么|如何)(?:查)?(?:键道)?编码$"
+        rf"^(?P<word>[{HAN_CHAR_CLASS}]{{1,20}}?)(?:怎么|如何)(?:查)?(?:键道)?编码$"
     ),
     re.compile(
-        r"^(?P<word>[\u3400-\u9fff]{1,20}?)(?:的)?(?:键道)?"
+        rf"^(?P<word>[{HAN_CHAR_CLASS}]{{1,20}}?)(?:的)?(?:键道)?"
         r"(?:编码|码位|候选)(?:是什么|有哪些|情况)?$"
     ),
 )
@@ -3456,7 +3457,7 @@ def _bare_multi_word_query_words(message_text: str) -> Tuple[str, ...]:
     source = re.sub(r"^(?:查词|查询|查)(?:\s*[:：]\s*|\s+)", "", source, count=1)
     if is_conversational_text(source):
         return ()
-    if not re.fullmatch(r"[\u3400-\u9fff\s、，,；;]+", source):
+    if not re.fullmatch(rf"[{HAN_CHAR_CLASS}\s、，,；;]+", source):
         return ()
     if (
         parse_advertised_set_reference(source).matched
@@ -3610,10 +3611,11 @@ async def _prepare_multi_word_query(
             lookup_data = json.loads(lookup_json)
         except Exception:
             lookup_data = {}
+        lookup_ok = lookup_data.get("success") is True
         lookup_rows = {
             row.get("word"): row for row in lookup_data.get("results", [])
             if isinstance(row, dict)
-        } if lookup_data.get("success") else {}
+        } if lookup_ok else {}
         pending_json = await call_tool_function(
             "keytao_pending_items_by_words", {"words": chunk}, platform, user_id,
         )
@@ -3622,7 +3624,18 @@ async def _prepare_multi_word_query(
         except Exception:
             pending_data = {}
         for word in chunk:
-            prepared_data[word] = (lookup_rows.get(word, {}), pending_data)
+            if not lookup_ok:
+                word_lookup = {
+                    "success": False,
+                    "word": word,
+                    "error": lookup_data.get("message") or lookup_data.get("error") or "查询失败",
+                    "phrases": [],
+                }
+            else:
+                word_lookup = lookup_rows.get(word) or {"success": True, "word": word, "phrases": []}
+                if "success" not in word_lookup:
+                    word_lookup = {**word_lookup, "success": True}
+            prepared_data[word] = (word_lookup, pending_data)
     semaphore = asyncio.Semaphore(2)
 
     async def prepare_word(word: str):
@@ -3828,7 +3841,7 @@ async def _prepare_multi_word_query(
 
 async def _append_single_char_query_split(response: str, word: str, platform: str, user_id: str) -> str:
     """Append the rule encoder's split without changing query or candidate facts."""
-    if not re.fullmatch(r"[\u3400-\u9fff]", word):
+    if not re.fullmatch(rf"[{HAN_CHAR_CLASS}]", word):
         return response
     try:
         encoding = json.loads(await call_tool_function("keytao_encode", {"word": word}, platform, user_id))
@@ -3987,6 +4000,9 @@ async def _try_handle_simple_single_word_query(
             pending_items,
             words=(word,),
         )
+
+    if lookup_data.get("success") is not True:
+        return ServerBackedQueryReply(f"暂时无法查询「{word}」的词库记录。")
 
     if lookup_data.get("success") and lookup_data.get("phrases"):
         matching_rows = tuple(
@@ -4290,7 +4306,11 @@ async def _try_handle_simple_single_word_query(
             if review.get("upstreamTransient") is True
             else "编码服务当前不可用"
         )
-        lines = [f"「{word}」{failure_label}。"]
+        lines = [
+            f"「{word}」未在词库中找到；{failure_label}。"
+            if not explicit_add_word and lookup_data.get("success") is True
+            else f"「{word}」{failure_label}。"
+        ]
         if readings:
             lines.append(f"离线参考读音：{' / '.join(readings)}。")
         if candidate_codes:
@@ -4321,6 +4341,22 @@ async def _try_handle_simple_single_word_query(
         or review.get("error")
         or "审词工具暂时没有返回可靠读音"
     ).strip()
+    if review.get("pronunciationUnresolved"):
+        return review_message
+    if (
+        not explicit_add_word
+        and not (_prepared_scopes is not None and word in review_message)
+        and lookup_data.get("success") is True
+        and "未在词库" not in review_message
+        and "未收录" not in review_message
+    ):
+        if review.get("encodeServiceConfirmed") is not False and (
+            "未返回有效" in review_message or "未能把" in review_message
+        ):
+            return ServerBackedQueryReply(
+                f"「{word}」未在词库中找到；{review_message}（当前编码工具暂未能生成该词条编码，本次不提供写入）。"
+            )
+        return ServerBackedQueryReply(f"「{word}」未在词库中找到；{review_message}")
     return review_message
 
 

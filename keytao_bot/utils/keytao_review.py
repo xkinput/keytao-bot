@@ -399,9 +399,11 @@ _PINYIN_LABEL_RE = re.compile(
     rf"[\[【（(]?\s*([{_PINYIN_CHAR_CLASS}\s·,，、/\\-]{{1,120}})",
     re.IGNORECASE,
 )
+from ..harness.authorization_grammar import HAN_CHAR_CLASS
+
 _HTML_TAG_RE = re.compile(r"<[^>]+>")
 _SCRIPT_STYLE_RE = re.compile(r"<(script|style)[^>]*>.*?</\1>", re.IGNORECASE | re.DOTALL)
-_CJK_WORD_RE = re.compile(r"^[\u3400-\u9fff]+$")
+_CJK_WORD_RE = re.compile(rf"^[{HAN_CHAR_CLASS}]+$")
 
 
 @dataclass(frozen=True)
@@ -3735,7 +3737,7 @@ async def prepare_reviewed_word(
         )
     requested_character_hint: Optional[Tuple[str, str]] = None
     character_hint_match = re.fullmatch(
-        r"(?P<char>[\u3400-\u9fff])(?:字)?(?:的)?(?:读音)?"
+        rf"(?P<char>[{HAN_CHAR_CLASS}])(?:字)?(?:的)?(?:读音)?"
         r"(?:=|是|为|读作|读成|读)\s*"
         r"(?P<pinyin>[A-Za-züÜvV:āáǎàōóǒòēéěèīíǐìūúǔùǖǘǚǜńňǹḿ]+)",
         str(requested_reading or "").strip(),
@@ -3840,7 +3842,17 @@ async def prepare_reviewed_word(
         source_suffix = f"（{'、'.join(failed_source_labels)}）" if failed_source_labels else ""
         evidence_failure_summary = f"本次权威来源查询未完成{source_suffix}"
 
-    if not encode_data.get("success", True) and not encode_data.get("codes"):
+    if (
+        not encode_data.get("codes")
+        and (
+            not encode_data.get("success", True)
+            or (
+                not encode_data.get("candidateCodes")
+                and not encode_data.get("chars")
+                and not encode_data.get("alternatePhrasePronunciationCodes")
+            )
+        )
+    ):
         return apply_review_disposition({
             **encode_data,
             "success": False,

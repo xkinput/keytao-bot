@@ -130,8 +130,8 @@ ACTION_CLAIM_LEAD_RE = re.compile(r"^(?:(?:好的|好哒|好嘞|好|收到|明�
 CURRENT_ACTION_PREFIX_RE = re.compile(r"(?:✅|本次|本轮|现在|刚刚|现已|我(?:$|已)|(?:为你|帮你|帮您|替你)$|已确认)")
 BARE_ACTION_CLAIM_PREFIXES = frozenset({"", "批次", "整批", "草稿", "词条", "编码", "候选", "顺序"})
 ENTRY_SUBJECT_CLAIM_PREFIX_RE = re.compile(
-    r"^(?:词条|候选|编码)?\s*[「“\"']?[\u3400-\u9fff\U00020000-\U0003134f]{1,20}[」”\"']?"
-    r"(?:\s*[、与和及]\s*[「“\"']?[\u3400-\u9fff\U00020000-\U0003134f]{1,20}[」”\"']?)?$"
+    r"^(?:词条|候选|编码)?\s*[「“\"']?[\u3400-\u9fff\uf900-\ufaff\U00020000-\U000323af]{1,20}[」”\"']?"
+    r"(?:\s*[、与和及]\s*[「“\"']?[\u3400-\u9fff\uf900-\ufaff\U00020000-\U000323af]{1,20}[」”\"']?)?$"
 )
 HISTORICAL_CLAIM_PREFIX_RE = re.compile(r"(?:之前|上次|最近|刚才那批|历史|早已|以前|曾经?|原本)")
 CLAIM_SENTENCE_SPLIT_RE = re.compile(r"[\r\n。！!；;？]|\?(?![A-Za-z0-9_=&])")

@@ -5,13 +5,14 @@ import re
 from types import SimpleNamespace
 import unicodedata
 
+from ..harness.authorization_grammar import HAN_CHAR_CLASS
 from .candidate_inventory import select_candidate_inventory
 from .keytao_encoding import build_phrase_code_chain, pinyin_to_phonetic_code, scheme_phonetic_bases
 from .pending_confirmation import ADD_OPERATION_VERB_PATTERN
 from .pinyin_reference import PinyinReferenceUnavailable, query_reference_readings
 
 
-_HAN_WORD = r'[\u3400-\u9fff\U00020000-\U0003134f]{1,32}'
+_HAN_WORD = rf"[{HAN_CHAR_CLASS}]{{1,32}}"
 _CODE_LETTERS_RE = re.compile(r"[a-z]+")
 _MAX_CODE_LENGTH = 6
 _GLUED_ADD_CODE_RE = re.compile(

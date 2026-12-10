@@ -5,6 +5,7 @@ import re
 import unicodedata
 
 from ..harness.authorization_grammar import (
+    HAN_CHAR_CLASS,
     looks_like_lexical_review_target,
     normalize_mutation_command_source,
 )
@@ -19,7 +20,7 @@ class ReadingRequest:
 
 _SYLLABLE = r"[A-Za-züÜāáǎàōóǒòēéěèīíǐìūúǔùǖǘǚǜńňǹḿ]+[0-5]?"
 _ITEM = re.compile(
-    r"(?P<word>[\u3400-\u9fff]{1,20})"
+    rf"(?P<word>[{HAN_CHAR_CLASS}]{{1,20}})"
     rf"(?:\s*\(\s*(?P<reading>{_SYLLABLE}(?:\s+{_SYLLABLE})*)"
     r"\s*(?::\s*(?P<code>[a-z]{1,6})\s*)?\))?",
     re.IGNORECASE,

@@ -16,6 +16,10 @@ from keytao_bot.utils.pending_confirmation import (
     render_remediation_reply,
 )
 
+# Unified CJK ideograph range: Extension A, BMP, Compatibility Ideographs,
+# and Supplementary Ideographic Planes (Extensions B–I + Compatibility Supplement).
+HAN_CHAR_CLASS = r"\u3400-\u9fff\uf900-\ufaff\U00020000-\U000323af"
+
 DISPLACEMENT_VERBS = frozenset({"顶替", "顶掉", "挤掉", "替换"})
 EXPLICIT_ADD_FILLER_WORDS = frozenset({
     "一个", "个", "一条", "一项", "一下", "再", "再加", "编码", "代码", "码",
@@ -515,7 +519,7 @@ def looks_like_explicit_lexical_review_target(value: str) -> bool:
     """Keep explicitly named Han operands without guessing their prose intent."""
     target = str(value or "").strip()
     return bool(
-        re.fullmatch(r"[\u3400-\u9fff]{1,20}", target)
+        re.fullmatch(rf"[{HAN_CHAR_CLASS}]{{1,20}}", target)
         and not is_interrogative_message(target)
         and not _NON_LEXICAL_COMPONENT_FRAGMENT_RE.search(target)
     )
@@ -4730,8 +4734,18 @@ def _action_match_is_negated(
     )
 
 
-def _is_han(character: str) -> bool:
-    return bool(character and "\u3400" <= character <= "\u9fff")
+def is_han(character: str) -> bool:
+    if not character or len(character) != 1:
+        return False
+    codepoint = ord(character)
+    return (
+        0x3400 <= codepoint <= 0x9FFF
+        or 0xF900 <= codepoint <= 0xFAFF
+        or 0x20000 <= codepoint <= 0x323AF
+    )
+
+
+_is_han = is_han
 
 
 def _exact_target_spans(message: str, target: str) -> List[tuple[int, int]]:

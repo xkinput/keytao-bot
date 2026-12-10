@@ -69,6 +69,7 @@ from ..utils.history_store import HistoryGenerationToken, get_history_store
 from ..utils import intent_gate as _intent_gate
 from ..utils.conversational_reply import enforce_conversational_reply
 from ..utils.dictionary_status import dictionary_status_reply
+from ..utils.qq_health import qq_health_reply
 from ..utils.phrase_history import phrase_history_reply
 from ..utils.draft_mutation_store import (
     get_default_draft_mutation_claim_store,
@@ -1700,7 +1701,7 @@ async def get_ai_response_core(
             source = _strip_command_message_prefixes(message)
             public_reply = await phrase_history_reply(
                 source, reference=lambda: _chat_commands._get_latest_assistant_message(history),
-            ) or await dictionary_status_reply(source)
+            ) or await dictionary_status_reply(source) or qq_health_reply(source)
             if public_reply is not None:
                 return public_reply
             owner = memory_context.conversation_address if memory_context else ConversationAddress.private(platform, user_id)
@@ -1708,6 +1709,18 @@ async def get_ai_response_core(
             if commonness_reply is not None:
                 set_turn_flow("word-commonness")
                 return commonness_reply
+            explicit_lookup_word = _explicit_single_word_lookup(message)
+            if explicit_lookup_word:
+                lookup_reply = await _handle_explicit_single_word_lookup(
+                    explicit_lookup_word,
+                    platform,
+                    user_id,
+                    owner,
+                    owner.space_key,
+                    memory_context.speaker_name if memory_context else user_id,
+                )
+                if lookup_reply is not None:
+                    return lookup_reply
         if not OPENAI_API_KEY or not AsyncOpenAI:
             return "❌ AI 服务未配置，请联系管理员"
         if command_intent is None and web_text_turn:
@@ -5458,7 +5471,8 @@ def _has_word_followed_by_code_shape(message: str) -> bool:
     from ..harness import intent_v2 as _iv2
     from ..utils import explicit_code as _ec
 
-    quotes = re.escape(_iv2._QUOTE_CHARS.strip())
+    quote_chars = "".join(sorted({*_iv2._QUOTE_PAIRS.keys(), *_iv2._QUOTE_PAIRS.values()}))
+    quotes = re.escape(quote_chars)
     source = unicodedata.normalize("NFKC", _strip_command_message_prefixes(message))
     source = re.sub(r"https?://\S+", " ", source)
     pattern = (
@@ -6354,7 +6368,9 @@ async def _stage_understand_operation_early(ctx: TurnContext) -> bool:
 
     public_reply = await phrase_history_reply(
         ctx.normalized_message_text, reference=phrase_reference,
-    ) or await dictionary_status_reply(ctx.normalized_message_text)
+    ) or await dictionary_status_reply(
+        ctx.normalized_message_text,
+    ) or qq_health_reply(ctx.normalized_message_text)
     if public_reply is not None:
         ctx.response = public_reply
         remember_conversation(ctx.conv_key, ctx.memory_context, ctx.normalized_message_text, public_reply)
@@ -6424,6 +6440,37 @@ async def _stage_understand_operation_early(ctx: TurnContext) -> bool:
         ctx, record,
     ):
         return True
+    explicit_lookup_word = (
+        "" if ctx.reply_reference.is_reply
+        else _explicit_single_word_lookup(ctx.normalized_message_text)
+    )
+    if explicit_lookup_word:
+        from ..harness.operation_request import OperationRequest
+
+        lookup_reply = await _handle_explicit_single_word_lookup(
+            explicit_lookup_word,
+            ctx.platform,
+            ctx.user_id,
+            ctx.conv_key,
+            ctx.space_key,
+            ctx.owner_label,
+        )
+        if lookup_reply is not None:
+            ctx.operation_request = OperationRequest(
+                op="query",
+                operands=(explicit_lookup_word,),
+                frame="none",
+                source="fast_path:explicit_query",
+            )
+            ctx.simple_word_query_words = (explicit_lookup_word,)
+            ctx.semantic_nonwrite_route = "query"
+            ctx.operation_understood_early = True
+            ctx.response = _prepare_user_facing_reply(lookup_reply, ctx.memory_context)
+            remember_conversation(ctx.conv_key, ctx.memory_context, ctx.normalized_message_text, ctx.response)
+            await _finish_ai_chat_response(
+                ctx.bot, ctx.event, ctx.user_id, ctx.memory_context, ctx.response, ctx.QQMessageSegment,
+            )
+            return True
     if await _try_reviewed_operand_reply(ctx):
         return True
     if await _try_stale_displacement_reply(ctx):
@@ -6521,7 +6568,7 @@ _DELIMITED_OR_QUOTED_EXPLICIT_ADD_RE = re.compile(
     r"(?P<word>.+)$"
 )
 _INLINE_WORD_READING_RE = re.compile(
-    r"^(?P<word>[\u3400-\u9fff]{1,20})"
+    rf"^(?P<word>[{_authorization_grammar.HAN_CHAR_CLASS}]{{1,20}})"
     r"(?:\s*[:：]\s*|\s+)"
     r"(?P<reading>[A-Za-züÜvV:āáǎàōóǒòēéěèīíǐìūúǔùǖǘǚǜńňǹḿ]+[0-5]?"
     r"(?:\s+[A-Za-züÜvV:āáǎàōóǒòēéěèīíǐìūúǔùǖǘǚǜńňǹḿ]+[0-5]?)*)$"
@@ -6549,7 +6596,7 @@ def _explicit_single_word_lookup(message: str) -> str:
         return ""
     word = _chat_routing.parse_literal_phrase_query(body) or body.strip()
     if (
-        not re.fullmatch(r"[\u3400-\u9fff]{1,20}", word)
+        not re.fullmatch(rf"[{_authorization_grammar.HAN_CHAR_CLASS}]{{1,20}}", word)
         or word in _NON_LEXICAL_LOOKUP_TARGETS
         or not _chat_routing._is_bare_word_query_target(word)
     ):
@@ -6692,6 +6739,86 @@ async def _try_g10_split_word_query_fallback(
         ctx.bot, ctx.event, ctx.user_id, ctx.memory_context, ctx.response, ctx.QQMessageSegment,
     )
     return True
+
+
+def _format_readonly_encode_supplement(word: str, encoding: Dict[str, Any]) -> str:
+    """Format strictly read-only encoding status for an explicit lookup miss (no card, no write)."""
+    if not isinstance(encoding, dict):
+        return f"「{word}」未在词库中找到；编码服务暂时不可用，暂无法补充参考编码。"
+
+    statuses = [
+        item for item in (encoding.get("candidateStatuses") or [])
+        if isinstance(item, dict) and str(item.get("code") or "").strip()
+        and isinstance(item.get("occupied"), bool)
+    ]
+    raw_codes = [
+        str(code or "").strip().lower()
+        for code in (encoding.get("candidateCodes") or encoding.get("codes") or [])
+        if isinstance(code, str) and code.strip() and "?" not in code
+    ]
+    if encoding.get("success") is True and (statuses or raw_codes):
+        lines = [f"「{word}」未在词库中找到。"]
+        if statuses and encoding.get("occupancyChecked") is True:
+            parts = []
+            for item in statuses[:6]:
+                code = str(item.get("code") or "").strip().lower()
+                label = str(item.get("label") or ("已占用" if item.get("occupied") else "空位")).strip()
+                parts.append(f"{code}（{label}）")
+            if parts:
+                lines.append("参考编码：" + "、".join(parts) + "。")
+        elif raw_codes:
+            deduped = list(dict.fromkeys(raw_codes))[:6]
+            lines.append("参考编码：" + "、".join(deduped) + "（未核验占位）。")
+        if len(word) == 1 and isinstance(encoding.get("chars"), list):
+            chars = [
+                item for item in encoding.get("chars") or []
+                if isinstance(item, dict) and item.get("char") == word
+                and any(str(item.get(key) or "").strip() for key in ("c1", "c2"))
+            ]
+            splits = tuple(dict.fromkeys(
+                line.removeprefix("• ") for line in _chat_commands._format_encode_char_split(chars)
+            ))
+            for split_line in splits:
+                lines.append("拆分：" + split_line)
+        return "\n".join(lines)
+
+    responded_empty = (
+        encoding.get("codeSource") == "none"
+        or (encoding.get("success") is True and not statuses and not raw_codes)
+        or ("chars" in encoding and "codes" in encoding and not statuses and not raw_codes)
+    )
+    if responded_empty:
+        return (
+            f"「{word}」未在词库中找到；编码服务未返回有效编码"
+            "（当前编码工具暂未能生成该词条编码，本次不提供写入）。"
+        )
+    return f"「{word}」未在词库中找到；编码服务暂时不可用，暂无法补充参考编码。"
+
+
+async def _handle_explicit_single_word_lookup(
+    word: str,
+    platform: str,
+    user_id: str,
+    conv_key: Optional[ConversationKey],
+    space_key: Optional[Tuple[str, str]],
+    owner_label: str,
+) -> Optional[str]:
+    missing_words: List[str] = []
+    response = await _try_handle_simple_single_word_query(
+        word, platform, user_id, conv_key, space_key, owner_label,
+        preserve_pending=True, query_only=True,
+        _missing_words=missing_words, _include_char_split=True,
+    )
+    if not missing_words:
+        return response
+    try:
+        encode_json = await _chat_commands.call_tool_function(
+            "keytao_encode", {"word": word}, platform, user_id,
+        )
+        encoding = json.loads(encode_json)
+    except Exception:
+        encoding = {}
+    return ServerBackedQueryReply(_format_readonly_encode_supplement(word, encoding))
 
 
 async def _stage_understand_operation(ctx: TurnContext) -> bool:
@@ -7086,19 +7213,36 @@ async def _stage_understand_operation(ctx: TurnContext) -> bool:
                     if inline_reading is not None and validated.operands == (inline_reading[0],)
                     else {}
                 )
+                explicit_lookup = _has_explicit_lookup_prefix(message)
                 reviewable_words = tuple(
-                    word for word in validated.operands if _chat_routing._is_bare_word_query_target(word)
+                    word for word in validated.operands
+                    if (
+                        _chat_routing._is_bare_word_query_target(word)
+                        if (explicit_lookup or inline_reading_map)
+                        else _chat_routing._is_chat_word_query_target(word)
+                    )
                 )
                 operands = tuple(
                     word for word in validated.operands
                     if word in reviewable_words or (
-                        re.fullmatch(r"[\u3400-\u9fffA-Za-z0-9]{2,30}", word)
-                        and re.search(r"[\u3400-\u9fff]", word)
+                        re.fullmatch(rf"[{_authorization_grammar.HAN_CHAR_CLASS}A-Za-z0-9]{{2,30}}", word)
+                        and re.search(rf"[{_authorization_grammar.HAN_CHAR_CLASS}]", word)
                         and re.search(r"[A-Za-z]", word)
                     )
                 )
+                if not operands and explicit_lookup and not ctx.response:
+                    raw_target = _chat_routing.parse_literal_phrase_query(_explicit_lookup_body(message)) or _explicit_lookup_body(message).strip()
+                    if (
+                        raw_target
+                        and len(raw_target) <= 20
+                        and not re.search(r"\s", raw_target)
+                        and raw_target not in _NON_LEXICAL_LOOKUP_TARGETS
+                    ):
+                        operands = (raw_target,)
                 if validated.operands == (message,) and re.fullmatch(r"[a-z]{1,6}", message):
                     ctx.response = await _chat_commands._lookup_code_query_reply(message, ctx.platform, ctx.user_id)
+                if not operands and not explicit_lookup and not ctx.response:
+                    ctx.semantic_nonwrite_route = "chat"
                 ctx.simple_word_query_words = operands
                 replies = []
                 missing_words = []
@@ -7120,7 +7264,7 @@ async def _stage_understand_operation(ctx: TurnContext) -> bool:
                 ctx.semantic_query_reply = "\n\n".join(reply for reply in replies if reply)
                 if missing_words:
                     keep_live_card = _author_live_card(ctx) is not None
-                    if keep_live_card and len(validated.operands) > 1:
+                    if keep_live_card and len(operands) > 1:
                         ctx.response = await _chat_commands._prepare_multi_word_query(
                             reviewable_words,
                             ctx.platform, ctx.user_id, ctx.conv_key, ctx.space_key, ctx.owner_label,
@@ -7135,7 +7279,7 @@ async def _stage_understand_operation(ctx: TurnContext) -> bool:
                             if await stage(ctx):
                                 return True
                         return True
-                    if message.strip() != " ".join(validated.operands) and not inline_reading_map:
+                    if message.strip() != " ".join(operands) and not inline_reading_map:
                         ctx.semantic_query_reply += "\n\n" + "\n".join(
                             f"「{word}」未在词库中找到。" for word in missing_words
                         )
@@ -7169,15 +7313,20 @@ async def _stage_understand_operation(ctx: TurnContext) -> bool:
                     r"^(?:查询词条|查词|查询|查看|查一下|查)(?:编码|代码)?\s*[:：]?\s*", "",
                     _strip_command_message_prefixes(message).strip(), count=1,
                 )
-                word_pattern = "(?:" + "|".join(re.escape(word) for word in validated.operands) + ")"
-                plain_lookup = bool(inline_reading_map) or re.fullmatch(
-                    r'[\s「」“”\"\']*' + word_pattern
-                    + r'(?:[\s，,、；;「」“”\"\']+' + word_pattern + r')*[\s。.!！「」“”\"\']*',
-                    query_source,
+                word_pattern = (
+                    "(?:" + "|".join(re.escape(word) for word in operands) + ")"
+                    if operands else ""
+                )
+                plain_lookup = bool(inline_reading_map) or (
+                    bool(word_pattern) and bool(re.fullmatch(
+                        r'[\s「」“”\"\']*' + word_pattern
+                        + r'(?:[\s，,、；;「」“”\"\']+' + word_pattern + r')*[\s。.!！「」“”\"\']*',
+                        query_source,
+                    ))
                 )
                 if ctx.semantic_query_reply and (
-                    missing_words or plain_lookup or message.strip() == " ".join(validated.operands)
-                    or operands and len(operands) < len(validated.operands)
+                    missing_words or plain_lookup or (operands and message.strip() == " ".join(operands))
+                    or (operands and len(operands) < len(validated.operands))
                 ):
                     ctx.response = ServerBackedQueryReply(ctx.semantic_query_reply)
             for stage in RESPONSE_STAGES:
