@@ -66,6 +66,7 @@ from ..utils.history_store import HistoryGenerationToken, get_history_store
 from ..utils import intent_gate as _intent_gate
 from ..utils.conversational_reply import enforce_conversational_reply
 from ..utils.dictionary_status import dictionary_status_reply
+from ..utils.qq_health import qq_health_reply
 from ..utils.phrase_history import phrase_history_reply
 from ..utils.draft_mutation_store import (
     get_default_draft_mutation_claim_store,
@@ -1697,7 +1698,7 @@ async def get_ai_response_core(
             source = _strip_command_message_prefixes(message)
             public_reply = await phrase_history_reply(
                 source, reference=lambda: _chat_commands._get_latest_assistant_message(history),
-            ) or await dictionary_status_reply(source)
+            ) or await dictionary_status_reply(source) or qq_health_reply(source)
             if public_reply is not None:
                 return public_reply
             owner = memory_context.conversation_address if memory_context else ConversationAddress.private(platform, user_id)
@@ -5832,7 +5833,9 @@ async def _stage_understand_operation_early(ctx: TurnContext) -> bool:
 
     public_reply = await phrase_history_reply(
         ctx.normalized_message_text, reference=phrase_reference,
-    ) or await dictionary_status_reply(ctx.normalized_message_text)
+    ) or await dictionary_status_reply(
+        ctx.normalized_message_text,
+    ) or qq_health_reply(ctx.normalized_message_text)
     if public_reply is not None:
         ctx.response = public_reply
         remember_conversation(ctx.conv_key, ctx.memory_context, ctx.normalized_message_text, public_reply)
