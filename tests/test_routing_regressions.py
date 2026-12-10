@@ -823,16 +823,117 @@ class B5ReplySafetyTests(unittest.IsolatedAsyncioTestCase):
         for reply in ("好的，已经顺延了。", "「翔安」已改码。", "好的，已完成调序。"):
             with self.subTest(real=reply):
                 self.assertNotIn("没有可核验", self.chat._prepare_user_facing_reply(reply, self.memory))
-        # Quotes, historical descriptions, questions, and ordinary chat stay untouched without receipts.
+        # Quotes, historical descriptions, questions (both ASCII ? and fullwidth ？), and ordinary chat stay untouched.
         self.chat.current_draft_delivery_claims.set([])
         for safe in (
             "文档里写着“已顺延”代表原词挪到下一空位。",
+            '文档里写着"已顺延"代表原词挪到下一空位。',
             "之前已顺延过一次，这次还没改。",
             "你刚才问“已改码”是指哪条记录吗？",
+            '你刚才问"已改码"是指哪条记录吗?',
+            "已经提交了吗?",
+            "已经提交了吗？",
+            "已经顺延了?",
+            "已经顺延了？",
             "「知更鸟」已加入词库，编码 zgn。",
         ):
             with self.subTest(safe=safe):
                 self.assertEqual(self.chat._prepare_user_facing_reply(safe, self.memory), safe)
+        # An ASCII ? question followed by an unverified action claim sentence is still guarded.
+        self.assertEqual(
+            self.chat._prepare_user_facing_reply("已经提交了吗? 好的，已为你提交。", self.memory),
+            honest,
+        )
+
+    async def test_vote_only_receipt_and_unverified_live_card_reminder_across_vote_toggle(self):
+        import os
+        from keytao_bot.utils import community_vote
+        self.addCleanup(self.store.delete, self.memory.conversation_address)
+        batch_id = "bc32871a-1111-2222-3333-444444444444"
+        batch_url = f"https://keytao.rea.ink/batch/{batch_id}"
+        vote_payload = {
+            "success": True,
+            "autoApproved": False,
+            "batchId": batch_id,
+            "batchUrl": batch_url,
+            "contentVersion": 7,
+            "snapshotItems": [{"id": 1, "action": "Create", "word": "开团", "code": "khtt", "type": "Phrase"}],
+        }
+        expected_honest_with_card = (
+            "本次没有可核验的对应操作成功回执，无法确认操作已完成；请查看草稿核对。\n"
+            "翔安 的选码卡仍待确认。"
+        )
+        # 1. Vote-only submit receipt survives both pre-persistence guard and double delivery when voting is enabled,
+        #    and stale vote receipts do not authorize submit claims when KEYTAO_COMMUNITY_VOTE=0.
+        pending_token = community_vote._pending_receipts.set([])
+        try:
+            with patch.dict(os.environ, {"KEYTAO_COMMUNITY_VOTE": "1"}):
+                vote_text = community_vote.submitted_vote_receipt(vote_payload)
+                self.assertIsNotNone(vote_text)
+                self.chat.current_draft_delivery_claims.set([])
+                self.assertIsNone(
+                    self.chat._guard_unverified_operation_claim(vote_text, [], self.memory.conversation_address, platform="qq")
+                )
+                ctx = self.context("提交")
+                ctx.response = vote_text
+                await self.chat._stage_enforce_advertised_reply_contract(ctx)
+                self.assertEqual(ctx.response, vote_text)
+                expected_vote = self.chat.render_platform_public_links(vote_text, "qq")
+                once = self.chat._prepare_user_facing_reply(ctx.response, self.memory)
+                twice = self.chat._prepare_user_facing_reply(once, self.memory)
+                self.assertEqual(once, expected_vote)
+                self.assertEqual(twice, expected_vote)
+                self.assertIn("投票 0/3", twice)
+            with patch.dict(os.environ, {"KEYTAO_COMMUNITY_VOTE": "0"}):
+                self.chat.current_draft_delivery_claims.set([])
+                ctx = self.context("提交")
+                ctx.response = vote_text
+                await self.chat._stage_enforce_advertised_reply_contract(ctx)
+                self.assertEqual(
+                    self.chat._prepare_user_facing_reply(ctx.response, self.memory),
+                    "本次没有可核验的对应操作成功回执，无法确认操作已完成；请查看草稿核对。",
+                )
+        finally:
+            community_vote._pending_receipts.reset(pending_token)
+
+        # 2. Triggered unverified receipt + live-card reminder survive post-processing (both vote=0 and vote=1)
+        #    even when the turn carries a draft_submit or draft_write receipt and a pending community-vote receipt.
+        add_card = harness.PendingAddWord(
+            word="翔安", recommended_code="xxxfoo", candidates=[("xxxf", True), ("xxxfoo", False)],
+        )
+        submit_claim = {
+            "platform": "qq", "platformId": "abang", "operationKind": "draft_submit",
+            "batchId": batch_id, "toolName": "keytao_submit_batch",
+        }
+        write_claim = {
+            "platform": "qq", "platformId": "abang", "operationKind": "draft_write",
+            "batchId": batch_id, "toolName": "keytao_create_phrase",
+            "writeReceipt": {"writtenItems": [{"id": 2, "word": "开团", "code": "khtt", "action": "Create"}]},
+        }
+        for flag in ("0", "1"):
+            for claims in ([submit_claim], [write_claim, submit_claim]):
+                with self.subTest(vote_flag=flag, claims_len=len(claims)):
+                    self.store.delete(self.memory.conversation_address)
+                    self.assertTrue(self.store.set(
+                        self.memory.conversation_address, add_card,
+                        space_key=self.memory.conversation_address.space_key, owner_label="阿帮",
+                    ))
+                    card_record = self.store.get_record(self.memory.conversation_address)
+                    token = community_vote._pending_receipts.set([dict(vote_payload)])
+                    try:
+                        with patch.dict(os.environ, {"KEYTAO_COMMUNITY_VOTE": flag}):
+                            self.chat.current_draft_delivery_claims.set(list(claims))
+                            ctx = self.context("提交")
+                            ctx.response = f"好的，已提交审核。好的，已经顺延了。\n草稿地址：{batch_url}"
+                            await self.chat._stage_enforce_advertised_reply_contract(ctx)
+                            self.assertEqual(ctx.response, expected_honest_with_card)
+                            persisted = self.chat._prepare_user_facing_reply(ctx.response, self.memory)
+                            delivered = self.chat._prepare_user_facing_reply(persisted, self.memory)
+                            self.assertEqual(persisted, expected_honest_with_card)
+                            self.assertEqual(delivered, expected_honest_with_card)
+                            self.assertIs(self.store.get_record(self.memory.conversation_address), card_record)
+                    finally:
+                        community_vote._pending_receipts.reset(token)
 
     def test_real_submit_receipt_keeps_claim_and_other_actor_receipt_does_not(self):
         receipt = {

@@ -3197,6 +3197,60 @@ def _unverified_operation_receipt_for_record(record: Optional[PendingStateRecord
     return honest
 
 
+def _is_unverified_operation_receipt(text: object) -> bool:
+    return str(text or "").startswith(_reply_copy.UNVERIFIED_OPERATION_RECEIPT_COPY)
+
+
+def _current_turn_own_deliveries(
+    memory_context: Optional[ChatMemoryContext],
+    *,
+    platform: Optional[str] = None,
+) -> List[Dict[str, Any]]:
+    if memory_context is None:
+        return []
+    resolved_platform = platform or getattr(memory_context, "platform", None) or "web"
+    user_id = getattr(memory_context, "user_id", None)
+    return [
+        receipt
+        for receipt in (current_draft_delivery_claims.get() or [])
+        if receipt.get("platform") == resolved_platform
+        and receipt.get("platformId") == user_id
+    ]
+
+
+def _verified_vote_deliveries(text: str, platform: str) -> List[Dict[str, Any]]:
+    from ..utils import community_vote
+    if not text or not community_vote.enabled():
+        return []
+    return [
+        {"operationKind": "draft_submit", "batchId": receipt["batchId"]}
+        for receipt in tuple(community_vote._pending_receipts.get() or ())
+        if receipt.get("batchUrl")
+        and (
+            receipt["batchUrl"] in text
+            or render_platform_public_links(receipt["batchUrl"], platform) in text
+        )
+        and community_vote.submitted_vote_receipt(receipt)
+    ]
+
+
+def _current_turn_verified_deliveries(
+    text: str,
+    memory_context: Optional[ChatMemoryContext],
+    *,
+    platform: Optional[str] = None,
+) -> List[Dict[str, Any]]:
+    resolved_platform = (
+        platform
+        or (getattr(memory_context, "platform", None) if memory_context is not None else None)
+        or "web"
+    )
+    return [
+        *_current_turn_own_deliveries(memory_context, platform=resolved_platform),
+        *_verified_vote_deliveries(text, resolved_platform),
+    ]
+
+
 def _guard_unverified_operation_claim(
     prepared: str,
     deliveries: List[Dict[str, Any]],
@@ -3205,9 +3259,12 @@ def _guard_unverified_operation_claim(
     platform: Optional[str] = None,
 ) -> Optional[str]:
     """Return an honest status receipt if generated copy claims an unexecuted current-turn operation."""
-    if not prepared or prepared.startswith(_reply_copy.UNVERIFIED_OPERATION_RECEIPT_COPY):
+    if not prepared or _is_unverified_operation_receipt(prepared):
         return None
     platform = platform or (normalize_conversation_key(conv_key).platform if conv_key is not None else "web")
+    vote_deliveries = _verified_vote_deliveries(prepared, platform)
+    if vote_deliveries:
+        deliveries = [*deliveries, *(item for item in vote_deliveries if item not in deliveries)]
     claim_text = prepared
     record = (
         conversation_state_store.get_record(conv_key)
@@ -3296,8 +3353,9 @@ def _guard_unverified_operation_claim(
         for match in pattern.finditer(claim_text):
             if _reply_copy.is_inside_inline_quotes(claim_text, match.start(), match.end()):
                 continue
-            clause = re.split(r"[\n。！？；]", claim_text[:match.start()])[-1]
-            tail = re.split(r"[\n。！？；]", claim_text[match.end():])[0]
+            clause = _reply_copy.CLAIM_SENTENCE_SPLIT_RE.split(claim_text[:match.start()])[-1]
+            tail_match = _reply_copy.CLAIM_TAIL_RE.match(claim_text[match.end():])
+            tail = tail_match.group(0) if tail_match is not None else ""
             if _reply_copy.NEGATED_OR_QUESTION_CLAIM_CLAUSE_RE.search(clause + match.group() + tail):
                 continue
             prefix = _reply_copy.ACTION_CLAIM_LEAD_RE.sub("", clause.strip()).strip()
@@ -3331,6 +3389,8 @@ def _append_unreported_submit_status(
     guarded = _guard_unverified_operation_claim(prepared, deliveries, conv_key, platform=platform)
     if guarded is not None:
         return guarded
+    if _is_unverified_operation_receipt(prepared):
+        return prepared
     if not any(
         receipt.get("operationKind") == "draft_write" and _draft_write_changed(receipt.get("writeReceipt") or {})
         for receipt in deliveries
@@ -3434,58 +3494,65 @@ def _prepare_user_facing_reply(
         )
         prepared = _enforce_advertised_reply_contract(prepared, conv_key)
     prepared = strip_warning_count_copy(prepared)
-    own_deliveries = [receipt for receipt in current_draft_delivery_claims.get() or []
-                     if memory_context is not None
-                     and receipt.get("platform") == platform
-                     and receipt.get("platformId") == memory_context.user_id]
-    pending_reminders = _chat_commands.pending_word_reminder_lines([
-        item for receipt in own_deliveries if receipt.get("operationKind") == "pending_read"
-        for item in receipt.get("pendingItems", [])
-        if isinstance(item, dict)
-    ])
-    pending_reminders = list(dict.fromkeys(render_platform_public_links(line, platform) for line in pending_reminders))
-    if pending_reminders:
-        reminder_prefixes = {line.rsplit("：", 1)[0] + "：" for line in pending_reminders}
-        prepared = "\n".join(line for line in prepared.splitlines()
-                             if render_platform_public_links(line, platform) not in pending_reminders
-                             and line not in reminder_prefixes)
-    deliveries = [receipt for receipt in own_deliveries
-                  if receipt.get("operationKind") in {"draft_write", "draft_submit"}
-                  and receipt.get("batchId")]
-    if deliveries:
-        from .chat_render import finalize_draft_receipt
-        deltas = [receipt["writeReceipt"] for receipt in deliveries if receipt.get("writeReceipt")]
-        if deltas:
-            if any(delta.get("writtenItems") or delta.get("updatedItems") for delta in deltas) and _reply_copy.NEGATIVE_WRITE_CLAIM_RE.search(prepared):
-                prepared = "本轮写入结果如下。"
-            prepared = finalize_draft_receipt(prepared, *reversed(deltas), platform=platform)
-        for receipt in deliveries:
-            if receipt.get("operationKind") == "draft_submit":
-                auto_approved = receipt.get("autoApproved") or receipt.get("writeReceipt", {}).get("autoApproved")
-                status = ("✅ 批次已加入词库。" if auto_approved
-                          else "✅ 批次已提交审核。")
-                if not _reply_copy.has_exact_submission_status(prepared, auto_approved):
-                    prepared += "\n" + status
-        link_lines = list(dict.fromkeys(finalize_draft_receipt(
-            "", {"batchId": receipt["batchId"]}, platform=platform,
-        ) for receipt in deliveries))
-        prepared = _dedupe_authoritative_link_lines(prepared)
-        prepared = "\n".join([prepared, *filter(None, link_lines)])
-    if pending_reminders:
-        prepared = "\n".join([*pending_reminders, prepared])
-    from ..utils import community_vote
-    vote_deliveries = [
-        {"operationKind": "draft_submit", "batchId": receipt["batchId"]}
-        for receipt in tuple(community_vote._pending_receipts.get() or ())
-        if receipt.get("batchUrl") and (
-            receipt["batchUrl"] in prepared or render_platform_public_links(receipt["batchUrl"], platform) in prepared
+    own_deliveries = _current_turn_own_deliveries(memory_context, platform=platform)
+    pre_guarded = _guard_unverified_operation_claim(
+        prepared,
+        [*own_deliveries, *_verified_vote_deliveries(prepared, platform)],
+        conv_key,
+        platform=platform,
+    )
+    if pre_guarded is not None:
+        prepared = pre_guarded
+    if not _is_unverified_operation_receipt(prepared):
+        pending_reminders = _chat_commands.pending_word_reminder_lines([
+            item for receipt in own_deliveries if receipt.get("operationKind") == "pending_read"
+            for item in receipt.get("pendingItems", [])
+            if isinstance(item, dict)
+        ])
+        pending_reminders = list(dict.fromkeys(render_platform_public_links(line, platform) for line in pending_reminders))
+        if pending_reminders:
+            reminder_prefixes = {line.rsplit("：", 1)[0] + "：" for line in pending_reminders}
+            prepared = "\n".join(line for line in prepared.splitlines()
+                                 if render_platform_public_links(line, platform) not in pending_reminders
+                                 and line not in reminder_prefixes)
+        deliveries = [receipt for receipt in own_deliveries
+                      if receipt.get("operationKind") in {"draft_write", "draft_submit"}
+                      and receipt.get("batchId")]
+        if deliveries:
+            from .chat_render import finalize_draft_receipt
+            deltas = [receipt["writeReceipt"] for receipt in deliveries if receipt.get("writeReceipt")]
+            if deltas:
+                if any(delta.get("writtenItems") or delta.get("updatedItems") for delta in deltas) and _reply_copy.NEGATIVE_WRITE_CLAIM_RE.search(prepared):
+                    prepared = "本轮写入结果如下。"
+                prepared = finalize_draft_receipt(prepared, *reversed(deltas), platform=platform)
+            for receipt in deliveries:
+                if receipt.get("operationKind") == "draft_submit":
+                    auto_approved = receipt.get("autoApproved") or receipt.get("writeReceipt", {}).get("autoApproved")
+                    status = ("✅ 批次已加入词库。" if auto_approved
+                              else "✅ 批次已提交审核。")
+                    if not _reply_copy.has_exact_submission_status(prepared, auto_approved):
+                        prepared += "\n" + status
+            link_lines = list(dict.fromkeys(finalize_draft_receipt(
+                "", {"batchId": receipt["batchId"]}, platform=platform,
+            ) for receipt in deliveries))
+            prepared = _dedupe_authoritative_link_lines(prepared)
+            prepared = "\n".join([prepared, *filter(None, link_lines)])
+        if pending_reminders:
+            prepared = "\n".join([*pending_reminders, prepared])
+        prepared = _append_unreported_submit_status(
+            prepared,
+            [*own_deliveries, *_verified_vote_deliveries(prepared, platform)],
+            conv_key,
+            platform=platform,
         )
-        and community_vote.submitted_vote_receipt(receipt)
-    ] if community_vote.enabled() else []
-    prepared = _append_unreported_submit_status(prepared, [*own_deliveries, *vote_deliveries], conv_key, platform=platform)
     prepared = render_platform_public_links(prepared, platform)
     prepared = strip_bare_batch_ids(prepared)
-    prepared = community_vote.prepare_delivery(prepared, memory_context)
+    if (
+        not _is_unverified_operation_receipt(prepared)
+        and _chat_routing.strip_pending_refusal_header(prepared) == prepared
+    ):
+        from ..utils import community_vote
+        prepared = community_vote.prepare_delivery(prepared, memory_context)
     if platform == "qq":
         prepared = render_platform_public_links(prepared, platform)
     kept_notices = [
@@ -3495,16 +3562,19 @@ def _prepare_user_facing_reply(
     for notice in dict.fromkeys(kept_notices):
         if notice not in prepared:
             prepared = f"{prepared}\n{notice}" if prepared else notice
-    notices = [
-        receipt.get("notice") for receipt in own_deliveries
-        if receipt.get("operationKind") == "ticket_replacement" and receipt.get("notice")
-    ][::-1]
-    if live_record is not None and any(
-        receipt.get("operationKind") == "ticket_replacement" and receipt.get("nonce") == live_record.nonce
-        for receipt in own_deliveries
-    ):
-        notices.append("原待确认提交已取消，已改为以下新操作。")
-    notices = [notice for notice in dict.fromkeys(notices) if notice not in prepared]
+    if not _is_unverified_operation_receipt(prepared):
+        notices = [
+            receipt.get("notice") for receipt in own_deliveries
+            if receipt.get("operationKind") == "ticket_replacement" and receipt.get("notice")
+        ][::-1]
+        if live_record is not None and any(
+            receipt.get("operationKind") == "ticket_replacement" and receipt.get("nonce") == live_record.nonce
+            for receipt in own_deliveries
+        ):
+            notices.append("原待确认提交已取消，已改为以下新操作。")
+        notices = [notice for notice in dict.fromkeys(notices) if notice not in prepared]
+    else:
+        notices = []
     if (
         live_record is not None and not live_record.execution_id
         and _reply_copy.has_candidate_card(prepared)
@@ -9487,24 +9557,27 @@ async def _stage_enforce_advertised_reply_contract(ctx: TurnContext) -> bool:
         query_words=ctx.simple_word_query_words,
     )
     raw_claims = current_draft_delivery_claims.get()
+    from ..utils import community_vote
+    has_vote_claims = community_vote.enabled() and community_vote._pending_receipts.get() is not None
     if (
         not isinstance(ctx.response, (ServerBackedQueryReply, UsageHelpReply))
         and (
             raw_claims is not None
+            or has_vote_claims
             or ctx.semantic_pending_released
             or ctx.semantic_failure_chat_only
             or ctx.semantic_nonwrite_route
         )
     ):
-        own_deliveries = [
-            receipt for receipt in (raw_claims or [])
-            if ctx.memory_context is not None
-            and receipt.get("platform") == ctx.platform
-            and receipt.get("platformId") == ctx.memory_context.user_id
-        ]
+        response_text = str(ctx.response or "")
+        verified_deliveries = _current_turn_verified_deliveries(
+            response_text,
+            ctx.memory_context,
+            platform=ctx.platform,
+        )
         guarded = _guard_unverified_operation_claim(
-            str(ctx.response or ""),
-            own_deliveries,
+            response_text,
+            verified_deliveries,
             ctx.conv_key,
             platform=ctx.platform,
         )
