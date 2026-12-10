@@ -276,12 +276,26 @@ def ticket_facts(state: Any) -> Optional[TicketFacts]:
 
     words, codes = _pending_values(state)
 
-    def codes_of(values):
-        return [
-            value[0] for value in values or ()
-            if isinstance(value, (list, tuple)) and value
-            and isinstance(value[0], str) and _CODE_RE.fullmatch(value[0])
-        ]
+    def candidate_entries(values, *, require_bool: bool):
+        if not isinstance(values, (list, tuple)):
+            return None
+        entries = []
+        seen = set()
+        for value in values:
+            if not isinstance(value, (list, tuple)) or not value:
+                return None
+            code = value[0]
+            if not isinstance(code, str) or not _CODE_RE.fullmatch(code) or code in seen:
+                return None
+            if require_bool or len(value) >= 2:
+                if len(value) != 2 or not isinstance(value[1], bool):
+                    return None
+                occupied = value[1]
+            else:
+                occupied = None
+            seen.add(code)
+            entries.append((code, occupied))
+        return tuple(entries)
 
     is_non_authorizing = (
         isinstance(state, (PendingTrustedWordRecord, PendingAdvertisedWordSets))
@@ -312,29 +326,35 @@ def ticket_facts(state: Any) -> Optional[TicketFacts]:
     authorizes_write = False
 
     if is_candidate_card:
-        # Card numbers are positions in the displayed list; they are valid only when the
-        # structured server snapshot matches that exact displayed list.
-        raw_displayed = getattr(state, "candidates", None) or ()
-        raw_server = getattr(state, "server_candidates", None) or ()
-        displayed = codes_of(raw_displayed)
-        server = codes_of(raw_server)
+        # Card identity, candidate occupancy flags, and server snapshot must match state.py rules.
+        card_word = getattr(state, "word", None)
+        require_bool = isinstance(state, PendingAddWord)
+        raw_displayed = getattr(state, "candidates", None)
+        raw_server = getattr(state, "server_candidates", None)
+        displayed = candidate_entries(raw_displayed if raw_displayed is not None else (), require_bool=require_bool)
+        server = candidate_entries(raw_server if raw_server is not None else (), require_bool=require_bool)
         snapshot_consistent = (
-            isinstance(raw_displayed, (list, tuple))
-            and isinstance(raw_server, (list, tuple))
-            and len(displayed) == len(raw_displayed)
-            and len(server) == len(raw_server)
+            isinstance(card_word, str)
+            and bool(card_word.strip())
+            and displayed is not None
+            and server is not None
             and displayed == server
         )
-        candidates = tuple(server) if snapshot_consistent else ()
+        candidates = tuple(code for code, _occupied in server) if snapshot_consistent and server is not None else ()
         raw_recommended = getattr(state, "recommended_code", None)
-        if (
+        if raw_recommended in (None, ""):
+            recommended = None
+        elif (
             snapshot_consistent
             and isinstance(raw_recommended, str)
             and _CODE_RE.fullmatch(raw_recommended)
             and raw_recommended in candidates
         ):
             recommended = raw_recommended
-        authorizes_write = snapshot_consistent
+        else:
+            snapshot_consistent = False
+            recommended = None
+        authorizes_write = snapshot_consistent and bool(candidates)
     elif is_tool_confirm:
         source = getattr(state, "confirmation_source", "local_preview")
         if (
@@ -345,22 +365,32 @@ def ticket_facts(state: Any) -> Optional[TicketFacts]:
         ):
             snapshot_consistent = False
             authorizes_write = False
-        elif source == "server_warning":
-            snapshot_consistent = server_warning_ticket_is_complete(state)
-            authorizes_write = snapshot_consistent
-        elif state_args.get("_pending_submitted_confirmed") is True:
-            snapshot_consistent = pending_duplicate_confirmation_is_complete(state)
-            authorizes_write = snapshot_consistent
         else:
-            snapshot_consistent = True
-            authorizes_write = True
+            confirm_state = (
+                state
+                if isinstance(state, PendingToolConfirm)
+                else PendingToolConfirm(function_name=fn_name, args=state_args, confirmation_source=source)
+            )
+            if source == "server_warning":
+                snapshot_consistent = server_warning_ticket_is_complete(confirm_state)
+                authorizes_write = snapshot_consistent
+            elif state_args.get("_pending_submitted_confirmed") is True:
+                snapshot_consistent = pending_duplicate_confirmation_is_complete(confirm_state)
+                authorizes_write = snapshot_consistent
+            else:
+                snapshot_consistent = True
+                authorizes_write = True
 
     raw_occupants = getattr(state, "server_occupied_words", None) or {}
-    occupants = {
-        code: tuple(word for word in holders if isinstance(word, str))
-        for code, holders in raw_occupants.items()
-        if isinstance(code, str) and isinstance(holders, (list, tuple))
-    } if isinstance(raw_occupants, Mapping) else {}
+    occupants = (
+        {
+            code: tuple(word for word in holders if isinstance(word, str))
+            for code, holders in raw_occupants.items()
+            if isinstance(code, str) and isinstance(holders, (list, tuple))
+        }
+        if snapshot_consistent and authorizes_write and isinstance(raw_occupants, Mapping)
+        else {}
+    )
     return TicketFacts(
         words=frozenset(words), codes=frozenset(codes),
         candidates=candidates, occupants=occupants, recommended=recommended,
@@ -429,10 +459,16 @@ def _normalize_message(message: str) -> str:
     """Fullwidth-normalize and strip only complete bot self-mentions with explicit boundaries."""
     from ..plugins.chat_routing import GROUP_TRIGGER_KEYWORD_ANY
 
-    text = _normalize_fullwidth(message)
+    text = _normalize_fullwidth(message).strip()
     pattern = "|".join(re.escape(name) for name in _bot_self_mention_names())
-    text = re.sub(rf"^(?:\s*@\s*(?:{pattern})(?:[\s:,，：]+|$))+", "", text).strip()
-    text = re.sub(rf"^(?:\s*{re.escape(GROUP_TRIGGER_KEYWORD_ANY)}[\s:,，：]+)+", "", text).strip()
+    mention_re = re.compile(rf"^(?:\s*@\s*(?:{pattern})(?:[\s:,，：]+|$))+")
+    bare_re = re.compile(rf"^(?:\s*{re.escape(GROUP_TRIGGER_KEYWORD_ANY)}[\s:,，：]+)+")
+    while text:
+        updated = mention_re.sub("", text).strip()
+        updated = bare_re.sub("", updated).strip()
+        if updated == text:
+            break
+        text = updated
     return text
 
 
@@ -617,7 +653,7 @@ def _is_whole_word(word: str, message: str) -> bool:
 
 
 def _maskable_word_spans(word: str, evidence: Optional[str], message: str) -> Tuple[Tuple[int, int], ...]:
-    """Only spans after a command/displacement verb or explicitly cited inside matched quotes can be masked."""
+    """Only spans after an un-negated positive verb or explicitly cited inside matched quotes can be masked."""
     from .authorization_grammar import DISPLACEMENT_VERBS
     from .semantic_parser import _FRAME_MUTATION_RE
 
@@ -630,6 +666,7 @@ def _maskable_word_spans(word: str, evidence: Optional[str], message: str) -> Tu
     if _is_quoted_evidence(norm_evidence):
         stripped = norm_evidence.strip(" \t")
         cited_quotes = (stripped[0], stripped[-1])
+    abort_word = _has_abort(word)
     maskable = []
     for start, end in _word_grounded_spans(word, message):
         before = message[:start]
@@ -640,7 +677,13 @@ def _maskable_word_spans(word: str, evidence: Optional[str], message: str) -> Tu
             and message[start - 1] == cited_quotes[0]
             and message[end] == cited_quotes[1]
         )
-        if explicitly_quoted or verb_before.search(before):
+        if explicitly_quoted:
+            maskable.append((start, end))
+            continue
+        if abort_word or not verb_before.search(before):
+            continue
+        clause_start = max((message.rfind(sep, 0, start) for sep in "，,。.!！?？;；\n"), default=-1) + 1
+        if not _has_negative_modal(message[clause_start:start]):
             maskable.append((start, end))
     return tuple(maskable)
 
@@ -676,6 +719,11 @@ def validate_against_ticket(ops: Sequence[PlanOp], ticket: Any, message: str) ->
 
     if not ops:
         return fail("no_operations")
+    if any(item.op in WRITE_OPS for item in ops) and facts is not None:
+        if not facts.snapshot_consistent:
+            return fail("ticket_snapshot_mismatch")
+        if not facts.authorizes_write:
+            return fail("ticket_not_authorizing")
     resolved = []
     mask_spans = []
     grounded_indexes = []
@@ -684,13 +732,6 @@ def validate_against_ticket(ops: Sequence[PlanOp], ticket: Any, message: str) ->
         op = item.op
         if op in TICKET_OPS and facts is None:
             return fail("no_ticket")
-        if op in TICKET_OPS and op in WRITE_OPS:
-            if not facts.snapshot_consistent:
-                return fail("ticket_snapshot_mismatch")
-            if op == "select_candidate" and not has_candidates:
-                return fail("missing_operand")
-            if not facts.authorizes_write:
-                return fail("ticket_not_authorizing")
         if op == "confirm" and item.candidate_index is None and item.code is None and is_candidate_card:
             if not has_recommended:
                 return fail("missing_operand")
@@ -779,10 +820,10 @@ def validate_against_ticket(ops: Sequence[PlanOp], ticket: Any, message: str) ->
         masked = _mask_grounded_spans(norm_message, mask_spans)
         if _has_abort(masked):
             return fail("negated_message")
-        for clause in _CLAUSE_SPLIT_RE.split(masked):
-            if not clause.strip() or not _has_negative_modal(clause):
+        for raw_clause, masked_clause in zip(_CLAUSE_SPLIT_RE.split(norm_message), _CLAUSE_SPLIT_RE.split(masked)):
+            if not masked_clause.strip() or not _has_negative_modal(masked_clause):
                 continue
-            if all_writes_explicitly_grounded and _is_benign_negated_clause(clause, resolved, grounded_indexes):
+            if all_writes_explicitly_grounded and _is_benign_negated_clause(raw_clause, resolved, grounded_indexes):
                 continue
             return fail("negated_message")
     return TicketCheck(True, "", tuple(resolved))
