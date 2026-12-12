@@ -673,7 +673,7 @@ def _protected_eviction_response(
     code = code or next((candidate for candidate, occupied in state.server_candidates
                          if occupied and any(word in state.server_occupied_words.get(candidate, ())
                                              for word in occupants)), "")
-    base = next(iter(state.server_candidates), ("", False))[0]
+    available_codes = [candidate for candidate, occupied in state.server_candidates if not occupied]
     suggestions = "\n".join(f"- 「加入，顶替 {word}」" for word in occupants)
     comparisons = candidate_commonness_comparisons_copy(
         assessment for assessment in state.server_ordering_assessments
@@ -685,8 +685,9 @@ def _protected_eviction_response(
         "、".join(f"「{word}」" for word in occupants)
         + f"不弱于「{state.word}」，{code} 保留原位，未写入。\n"
         + (comparisons + "\n" if comparisons else "")
+        + (f"候选空码：{'、'.join(available_codes)}。\n" if available_codes else "")
         + ("要顶替回复：\n" + suggestions + "\n" if suggestions else "")
-        + f"或指定完整码，格式为：加入编码 {base}+形码，或「取消」。"
+        + "回复「取消」。"
     )
 
 
@@ -3485,9 +3486,12 @@ def _bare_multi_word_query_words(message_text: str) -> Tuple[str, ...]:
     return words
 
 
-def _render_pending_preserving_lookup(word, code, candidates, occupied, ordering) -> str:
+def _render_pending_preserving_lookup(
+    word, code, candidates, occupied, ordering, *, reviewed_prompt: str = "",
+) -> str:
     text = render_server_backed_single_word_lookup(
         word, code, candidates, occupied, ordering_assessments=ordering,
+        reviewed_prompt=reviewed_prompt,
         actionable_controls=False, include_controls=False,
     )
     return candidate_reference_copy(text)
@@ -3601,6 +3605,7 @@ async def _prepare_multi_word_query(
     present_word_codes: Optional[Dict[str, Tuple[str, ...]]] = (
         {} if len(combined_words) > 1 else None
     )
+    absent_characters: List[str] = []
     prepared_data: Dict[str, Tuple[Dict[str, Any], Dict[str, Any]]] = {}
     for start in range(0, len(words), 50):
         chunk = list(words[start:start + 50])
@@ -3624,6 +3629,12 @@ async def _prepare_multi_word_query(
         except Exception:
             pending_data = {}
         for word in chunk:
+            row = lookup_rows.get(word)
+            if (
+                len(word) == 1 and row is not None
+                and row.get("success", True) is True and row.get("phrases") == []
+            ):
+                absent_characters.append(word)
             if not lookup_ok:
                 word_lookup = {
                     "success": False,
@@ -3632,7 +3643,7 @@ async def _prepare_multi_word_query(
                     "phrases": [],
                 }
             else:
-                word_lookup = lookup_rows.get(word) or {"success": True, "word": word, "phrases": []}
+                word_lookup = row or {"success": True, "word": word, "phrases": []}
                 if "success" not in word_lookup:
                     word_lookup = {**word_lookup, "success": True}
             prepared_data[word] = (word_lookup, pending_data)
@@ -3689,6 +3700,8 @@ async def _prepare_multi_word_query(
 
     if present_word_codes:
         other_blocks.append(already_existing_words_copy(present_word_codes))
+    if len(combined_words) > 1 and absent_characters:
+        other_blocks.append("未在词库中找到：" + "、".join(f"「{word}」" for word in absent_characters))
 
     shown_others = trusted_pending_word_items([
         item for lookup, pending in prepared_data.values()
@@ -3743,6 +3756,7 @@ async def _prepare_multi_word_query(
                 scope["word"], scope["reviewedState"]["recommendedCode"],
                 scope["candidates"], scope["occupiedWords"],
                 scope["orderingAssessments"],
+                reviewed_prompt=scope["reviewedPrompt"],
             ))
         response = prepend_pending_word_reminders(
             "\n\n".join(other_blocks), shown_others, words=combined_words,
@@ -4224,6 +4238,7 @@ async def _try_handle_simple_single_word_query(
                     pending.word, pending.recommended_code, pending.server_candidates,
                     pending.server_occupied_words,
                     pending.server_ordering_assessments,
+                    reviewed_prompt=reviewed_prompt,
                 )
                 if include_char_split:
                     response = await _append_single_char_query_split(response, word, platform, user_id)
@@ -15431,6 +15446,8 @@ async def handle_pending_message_core(
         pending_command_intent = structural_candidate_intent
     elif structural_tool_intent is not None:
         pending_command_intent = structural_tool_intent
+    elif _is_explicit_draft_submit_request(message):
+        pending_command_intent = MessageCommandIntent(intent="draft_submit", confidence=1.0)
     elif not allow_intent_model:
         return None
     else:

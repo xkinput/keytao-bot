@@ -9,6 +9,9 @@ from .keytao_encoding import expand_fly_key_codes, pinyin_to_phonetic_code, sche
 from .pinyin_reference import normalize_pinyin_syllable
 
 
+MISSING_SINGLE_SHAPE_NOTE = "编码服务未提供该字的拆分形码，当前仅返回音码候选"
+
+
 # Audited CC-CEDICT entry, vendored in keytao-next/data/reference-review/cedict.txt
 # line 112108 on 2026-09-07. The source header attributes CC-CEDICT contributors
 # and licenses the dataset under https://creativecommons.org/licenses/by-sa/4.0/.
@@ -126,5 +129,5 @@ def single_character_encoding(
             "source": relation["source"], "category": "dictionary",
         }]
     if shape is None:
-        result["encodingNote"] = "编码服务未提供该字的拆分形码，当前仅返回音码候选"
+        result["encodingNote"] = MISSING_SINGLE_SHAPE_NOTE
     return result

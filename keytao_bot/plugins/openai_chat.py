@@ -1068,6 +1068,10 @@ def remember_conversation(
     assistant_message: str,
     generation_token: Optional[MemoryGenerationToken] = None,
 ) -> bool:
+    if memory_context.platform in _WEB_CHAT_PLATFORMS:
+        original_message = _web_original_turn_message.get()
+        if original_message is not None:
+            user_message = original_message
     memory_token = generation_token or current_memory_generation.get()
     history_token = current_history_generation.get()
     address = normalize_conversation_key(conv_key)
@@ -1604,7 +1608,7 @@ async def _try_handle_encoding_rule_question(
 
 def _private_help_reply(message: str, space_type: str) -> Optional[str]:
     if space_type == "private" and message.strip() in {"/start", "/help"}:
-        return (
+        return UsageHelpReply(
             "我是喵喵，可以帮你查词、加词、改码、删词、提交键道词库草稿。"
             "发送「词库动态」可查看词库更新、Git 同步和待审数量。"
             "用「词条履历 吃席」可以查词的修改记录。"
@@ -1694,37 +1698,8 @@ async def get_ai_response_core(
 
     try:
         _current_turn_message.set(message)
-        web_text_turn = platform in {"web", "web-anon"} and not visual_context
-        if web_text_turn:
-            from ..utils.commonness_query import commonness_query_reply
-
-            source = _strip_command_message_prefixes(message)
-            public_reply = await phrase_history_reply(
-                source, reference=lambda: _chat_commands._get_latest_assistant_message(history),
-            ) or await dictionary_status_reply(source) or qq_health_reply(source)
-            if public_reply is not None:
-                return public_reply
-            owner = memory_context.conversation_address if memory_context else ConversationAddress.private(platform, user_id)
-            commonness_reply = await commonness_query_reply(message, platform, user_id, owner)
-            if commonness_reply is not None:
-                set_turn_flow("word-commonness")
-                return commonness_reply
-            explicit_lookup_word = _explicit_single_word_lookup(message)
-            if explicit_lookup_word:
-                lookup_reply = await _handle_explicit_single_word_lookup(
-                    explicit_lookup_word,
-                    platform,
-                    user_id,
-                    owner,
-                    owner.space_key,
-                    memory_context.speaker_name if memory_context else user_id,
-                )
-                if lookup_reply is not None:
-                    return lookup_reply
         if not OPENAI_API_KEY or not AsyncOpenAI:
             return "❌ AI 服务未配置，请联系管理员"
-        if command_intent is None and web_text_turn:
-            command_intent = await _classify_message_command_intent(message)
         _set_conversational_turn(message, history, command_intent)
         memory_block = ""
         if memory_context is not None:
@@ -4216,6 +4191,10 @@ _current_turn_message: ContextVar[str] = ContextVar(
     "current_turn_message",
     default="",
 )
+_WEB_CHAT_PLATFORMS = frozenset({"web", "web-anon"})
+_web_original_turn_message: ContextVar[Optional[str]] = ContextVar(
+    "web_original_turn_message", default=None,
+)
 _current_conversational_turn: ContextVar[Optional[Tuple[str, List[Dict]]]] = ContextVar(
     "current_conversational_turn", default=None,
 )
@@ -4260,10 +4239,16 @@ def _bind_pending_reply_message_ids(record: Optional[PendingStateRecord], result
     )
 
 
+class _WebChatFinished(FinishedException):
+    """Deliver the final reply through the HTTP request."""
+
+
 async def _finish_ai_chat_matcher(response: str) -> None:
     """Dispatch a matcher reply and close metrics at the same boundary."""
     memory_context = current_memory_context.get()
     response = _prepare_user_facing_reply(response, memory_context)
+    if memory_context is not None and memory_context.platform in _WEB_CHAT_PLATFORMS:
+        raise _WebChatFinished(response)
     record = _pending_reply_record(response, memory_context)
     try:
         if record is not None and callable(getattr(ai_chat, "send", None)):
@@ -4293,6 +4278,8 @@ async def _finish_ai_chat_response(
     """Send one foreground reply with the existing platform formatting."""
 
     response = _prepare_user_facing_reply(response, memory_context)
+    if memory_context.platform in _WEB_CHAT_PLATFORMS:
+        raise _WebChatFinished(response)
     record = _pending_reply_record(response, memory_context)
     bot_module = bot.__class__.__module__
     if "telegram" in bot_module.lower():
@@ -4657,14 +4644,15 @@ async def _stage_initialize_conversation(ctx: TurnContext) -> bool:
         or ""
     )
 
-    ctx.memory_context = await extract_memory_context(ctx.bot, ctx.event, ctx.reply_reference)
+    if ctx.memory_context is None:
+        ctx.memory_context = await extract_memory_context(ctx.bot, ctx.event, ctx.reply_reference)
     current_memory_context.set(ctx.memory_context)
     ctx.conv_key = ctx.memory_context.conversation_address
-    start_operation_turn(ctx.conv_key)
+    if ctx.platform not in _WEB_CHAT_PLATFORMS:
+        start_operation_turn(ctx.conv_key)
     ctx.space_key = get_space_key(ctx.memory_context)
     ctx.owner_label = ctx.memory_context.speaker_name or ctx.user_id
     ctx.response: Optional[str] = None
-    ctx.history: Optional[List[Dict]] = None
     (
         ctx.command_intent_cache,
         ctx.command_intent_for,
@@ -6337,6 +6325,10 @@ def _author_live_card(ctx: TurnContext) -> Optional[PendingStateRecord]:
     return record
 
 
+def _query_preserves_pending(ctx: TurnContext, record: Optional[PendingStateRecord]) -> bool:
+    return bool(record and record.execution_id) or _author_live_card(ctx) is not None
+
+
 async def _answer_on_chat_route(
     ctx: TurnContext, message: str, *, route: str = "chat", card: Optional[PendingStateRecord] = None,
 ) -> bool:
@@ -6382,16 +6374,24 @@ async def _stage_understand_operation_early(ctx: TurnContext) -> bool:
             return ctx.reply_reference.text if ctx.reply_reference.is_to_bot else ""
         return _chat_commands._get_latest_assistant_message(ctx.history if ctx.history is not None else get_history(ctx.conv_key))
 
-    public_reply = await phrase_history_reply(
-        ctx.normalized_message_text, reference=phrase_reference,
-    ) or await dictionary_status_reply(
-        ctx.normalized_message_text,
-    ) or qq_health_reply(ctx.normalized_message_text)
-    if public_reply is not None:
-        ctx.response = public_reply
-        remember_conversation(ctx.conv_key, ctx.memory_context, ctx.normalized_message_text, public_reply)
+    read_reply = (
+        (ctx.memory_context and _private_help_reply(ctx.message_text, ctx.memory_context.space_type))
+        or await phrase_history_reply(ctx.normalized_message_text, reference=phrase_reference)
+        or await dictionary_status_reply(ctx.normalized_message_text)
+        or qq_health_reply(ctx.normalized_message_text)
+    )
+    if read_reply is None:
+        draft_view = _chat_routing.parse_draft_view_command(ctx.normalized_message_text)
+        if draft_view is not None:
+            set_turn_flow("draft-op")
+            read_reply = await _chat_commands._try_handle_draft_view_command(
+                draft_view, ctx.platform, ctx.user_id,
+            )
+    if read_reply is not None:
+        ctx.response = read_reply
+        remember_conversation(ctx.conv_key, ctx.memory_context, ctx.normalized_message_text, read_reply)
         await _finish_ai_chat_response(
-            ctx.bot, ctx.event, ctx.user_id, ctx.memory_context, public_reply, ctx.QQMessageSegment,
+            ctx.bot, ctx.event, ctx.user_id, ctx.memory_context, read_reply, ctx.QQMessageSegment,
         )
         return True
     if _authorization_grammar.is_orthography_question(ctx.normalized_message_text):
@@ -6575,7 +6575,7 @@ def _alternative_query_words(message: str, pending_state=None) -> Tuple[str, ...
 
 
 _EXPLICIT_LOOKUP_PREFIX_RE = re.compile(
-    r"^(?:查询词条|查词|查询|查(?=\s|[:：]))(?:\s*[:：]\s*|\s+)"
+    r"^(?:查询词条|查[词字]|查询|查(?=\s|[:：]))(?:\s*[:：]\s*|\s+)"
 )
 _DELIMITED_OR_QUOTED_EXPLICIT_ADD_RE = re.compile(
     r"^(?:请|麻烦)?\s*(?:帮我|帮忙|给我)?\s*"
@@ -6683,7 +6683,7 @@ async def _try_explicit_lookup_early(
         from ..harness.operation_request import OperationRequest
 
         words = tuple(row.word for row in reading_requests)
-        preserve_pending = _author_live_card(ctx) is not None
+        preserve_pending = record is not None
         if len(reading_requests) == 1 and not reading_requests[0].code:
             response = await _try_handle_simple_single_word_query(
                 f"查词 {reading_requests[0].word}",
@@ -6711,9 +6711,7 @@ async def _try_explicit_lookup_early(
             ctx.bot, ctx.event, ctx.user_id, ctx.memory_context, ctx.response, ctx.QQMessageSegment,
         )
         return True
-    if _chat_commands._bare_multi_word_query_words(ctx.normalized_message_text):
-        return await _try_g10_split_word_query_fallback(ctx, record, explicit_prefix=True)
-    return False
+    return await _try_g10_split_word_query_fallback(ctx, record, explicit_prefix=True)
 
 
 async def _try_g10_split_word_query_fallback(
@@ -6729,7 +6727,8 @@ async def _try_g10_split_word_query_fallback(
         isinstance(pending_state, PendingToolConfirm) and bool(pending_state.args.get("_candidate_scopes"))
     )
     alternative_words = () if explicit_prefix else _alternative_query_words(ctx.normalized_message_text, pending_state)
-    bare_words = _chat_commands._bare_multi_word_query_words(ctx.normalized_message_text)
+    source = _explicit_lookup_body(ctx.normalized_message_text) if explicit_prefix else ctx.normalized_message_text
+    bare_words = _chat_commands._bare_multi_word_query_words(source)
     if bare_words and candidate_ticket and not explicit_prefix:
         bare_words = ()
     if not (alternative_words or bare_words) or not _intent_gate.intent_gate(
@@ -6747,7 +6746,9 @@ async def _try_g10_split_word_query_fallback(
     ctx.operation_understood_early = True
     ctx.response = await _chat_commands._prepare_multi_word_query(
         words, ctx.platform, ctx.user_id, ctx.conv_key, ctx.space_key, ctx.owner_label,
-        preserve_pending=bool(alternative_words or _author_live_card(ctx) is not None),
+        preserve_pending=bool(
+            alternative_words or (explicit_prefix and record is not None) or _query_preserves_pending(ctx, record)
+        ),
         exclude_existing_words=True,
     )
     remember_conversation(ctx.conv_key, ctx.memory_context, ctx.normalized_message_text, ctx.response)
@@ -6759,22 +6760,35 @@ async def _try_g10_split_word_query_fallback(
 
 def _format_readonly_encode_supplement(word: str, encoding: Dict[str, Any]) -> str:
     """Format strictly read-only encoding status for an explicit lookup miss (no card, no write)."""
+    from ..utils.keytao_single_char import MISSING_SINGLE_SHAPE_NOTE
+
     if not isinstance(encoding, dict):
         return f"「{word}」未在词库中找到；编码服务暂时不可用，暂无法补充参考编码。"
 
     statuses = [
         item for item in (encoding.get("candidateStatuses") or [])
-        if isinstance(item, dict) and str(item.get("code") or "").strip()
+        if isinstance(item, dict) and isinstance(item.get("code"), str)
+        and re.fullmatch(r"[a-z]{1,12}", item["code"].strip().lower())
         and isinstance(item.get("occupied"), bool)
     ]
     raw_codes = [
         str(code or "").strip().lower()
         for code in (encoding.get("candidateCodes") or encoding.get("codes") or [])
-        if isinstance(code, str) and code.strip() and "?" not in code
+        if isinstance(code, str) and re.fullmatch(r"[a-z]{1,12}", code.strip().lower())
     ]
     if encoding.get("success") is True and (statuses or raw_codes):
         lines = [f"「{word}」未在词库中找到。"]
         if statuses and encoding.get("occupancyChecked") is True:
+            available = [item["code"].strip().lower() for item in statuses if not item["occupied"]]
+            recommended = str(encoding.get("recommendedCode") or "").strip().lower()
+            if recommended not in available:
+                recommended = next(iter(available), "")
+            if encoding.get("semanticPronunciationNeeded") or encoding.get("pronunciationSource") == "zdic-unavailable":
+                lines.append("推荐编码：暂无，读音尚未核实。")
+            elif recommended:
+                lines.append(f"推荐编码：{recommended}（已核验空位）。")
+            else:
+                lines.append("推荐编码：暂无，已核验的候选均已占用。")
             parts = []
             for item in statuses[:6]:
                 code = str(item.get("code") or "").strip().lower()
@@ -6789,10 +6803,14 @@ def _format_readonly_encode_supplement(word: str, encoding: Dict[str, Any]) -> s
             chars = [
                 item for item in encoding.get("chars") or []
                 if isinstance(item, dict) and item.get("char") == word
-                and any(str(item.get(key) or "").strip() for key in ("c1", "c2"))
+            ]
+            if any("shapeCode" in item and item["shapeCode"] is None for item in chars):
+                lines.append(MISSING_SINGLE_SHAPE_NOTE + "。")
+            split_chars = [
+                item for item in chars if any(str(item.get(key) or "").strip() for key in ("c1", "c2"))
             ]
             splits = tuple(dict.fromkeys(
-                line.removeprefix("• ") for line in _chat_commands._format_encode_char_split(chars)
+                line.removeprefix("• ") for line in _chat_commands._format_encode_char_split(split_chars)
             ))
             for split_line in splits:
                 lines.append("拆分：" + split_line)
@@ -6933,7 +6951,7 @@ async def _stage_understand_operation(ctx: TurnContext) -> bool:
                 ctx, fast_request, pending_snapshot, message,
             )
             visible = failure_route == "busy"
-            # Released read-only in _stage_handle_simple_word_query once no deterministic stage claims it.
+            # Release the card read-only once no deterministic handler claims the turn.
             ctx.semantic_failure_chat_only = failure_route == "read_only" and pending_snapshot is not None
             logger.warning(
                 f"[semantic_parse] failed={parsed.error} user_visible={int(visible)} kind={parsed.failure}"
@@ -7067,7 +7085,7 @@ async def _stage_understand_operation(ctx: TurnContext) -> bool:
             ctx.simple_word_query_words = words
             ctx.response = await _chat_commands._prepare_multi_word_query(
                 words, ctx.platform, ctx.user_id, ctx.conv_key, ctx.space_key, ctx.owner_label,
-                preserve_pending=bool(candidate_ticket or _author_live_card(ctx) is not None),
+                preserve_pending=candidate_ticket or _query_preserves_pending(ctx, current_record),
             )
             record = conversation_state_store.get_record(ctx.conv_key)
             if len(words) == 1 and isinstance(getattr(record, "state", None), PendingTrustedWordRecord):
@@ -7141,10 +7159,29 @@ async def _stage_understand_operation(ctx: TurnContext) -> bool:
             and validated.frame in {"direct", "question"}
             and validated.refers_to_pending is False
         )
+        nonwrite_decision = (
+            isinstance(pending_decision, dict)
+            and pending_decision.get("refers_to_pending") is False
+            and isinstance(pending_decision.get("submit_after"), bool)
+            and all(value.startswith("frame_backstop:") for value in violations)
+            and validated.refers_to_pending is False
+        )
+        standalone_read = (
+            nonwrite_decision and validated.op == "query" and "query" in route_ops
+            and fast_op == "none" and not ctx.reply_reference.is_reply
+            and validated.operands
+            and (
+                validated.query_mode in {"lookup", "explain"}
+                or (
+                    validated.query_mode == "discovery"
+                    and _chat_commands._bare_multi_word_query_words(message) == validated.operands
+                )
+            )
+        )
         if (
             owned_ticket and route_ops & {"pending_release", "pending_answer"}
             and (not current_record.origin_prompt_digest or complete_command)
-            and not model_command
+            and not (model_command or standalone_read)
         ):
             # Unbound tickets and complete commands retain the pre-B3c resolver.
             if ctx.reply_reference.is_reply and not _verified_pending_reply(ctx, current_record):
@@ -7188,11 +7225,7 @@ async def _stage_understand_operation(ctx: TurnContext) -> bool:
             ctx.operation_request = validated
         if (
             validated.op in {"query", "chat", "help"} & route_ops
-            and isinstance(pending_decision, dict)
-            and pending_decision.get("refers_to_pending") is False
-            and isinstance(pending_decision.get("submit_after"), bool)
-            and all(value.startswith("frame_backstop:") for value in violations)
-            and validated.refers_to_pending is False
+            and nonwrite_decision
             and (validated.op != "query" or validated.operands)
         ):
             if explicit_lookup_word and validated.op in {"chat", "help"}:
@@ -7203,6 +7236,7 @@ async def _stage_understand_operation(ctx: TurnContext) -> bool:
             ctx.response = None
             _current_conversational_turn.set(None)
             if validated.op == "chat":
+                ctx.generic_command_intent = MessageCommandIntent(has_operation_intent=False)
                 await _stage_generate_ai_response(ctx)
                 if isinstance(ctx.response, UnansweredChatReply) or re.fullmatch(
                     r"(?:目前没有对应的操作请求|当前没有可验证的可执行操作|没找到要执行的操作(?:，本次未写入)?|"
@@ -7284,7 +7318,7 @@ async def _stage_understand_operation(ctx: TurnContext) -> bool:
                     return await _answer_on_chat_route(ctx, message, card=_author_live_card(ctx))
                 ctx.semantic_query_reply = "\n\n".join(reply for reply in replies if reply)
                 if missing_words:
-                    keep_live_card = _author_live_card(ctx) is not None
+                    keep_live_card = _query_preserves_pending(ctx, current_record)
                     if keep_live_card and len(operands) > 1:
                         ctx.response = await _chat_commands._prepare_multi_word_query(
                             reviewable_words,
@@ -9340,6 +9374,15 @@ async def _stage_handle_replace_character(ctx: TurnContext) -> bool:
     return False
 
 
+def _preserve_pending_on_semantic_failure(
+    ctx: TurnContext, record: Optional[PendingStateRecord],
+) -> None:
+    if ctx.semantic_failure_chat_only and ctx.response is None and not ctx.semantic_pending_released:
+        # Unresolved read-only turns keep the live card and cannot call write tools.
+        ctx.released_pending_turn = ctx.semantic_pending_released = True
+        ctx.current_pending_record = record
+
+
 async def _stage_handle_simple_word_query(ctx: TurnContext) -> bool:
     """Production scenario: simple word lookup runs before general model fallback."""
     record = conversation_state_store.get_record(ctx.conv_key)
@@ -9373,11 +9416,7 @@ async def _stage_handle_simple_word_query(ctx: TurnContext) -> bool:
                 ctx.bot, ctx.event, ctx.user_id, ctx.memory_context, ctx.response, ctx.QQMessageSegment,
             )
             return True
-    if ctx.semantic_failure_chat_only and ctx.response is None and not ctx.semantic_pending_released:
-        # Chat or a question while the parser is down: the same release as a "not about this
-        # ticket" verdict, so lookups keep the card and G8 vetoes every write tool.
-        ctx.released_pending_turn = ctx.semantic_pending_released = True
-        ctx.current_pending_record = record
+    _preserve_pending_on_semantic_failure(ctx, record)
     semantic_op = getattr(ctx.operation_request, "op", "")
     model_chat_or_help = bool(
         not ctx.semantic_failure
@@ -9507,7 +9546,7 @@ async def _stage_handle_simple_word_query(ctx: TurnContext) -> bool:
             **(
                 {"preserve_pending": True}
                 if (
-                    _author_live_card(ctx) is not None
+                    _query_preserves_pending(ctx, record)
                     and not _extract_explicit_reviewed_add_word(ctx.normalized_message_text)
                     and not _chat_commands._explicit_add_candidate_words(ctx.normalized_message_text)
                 )
@@ -9587,7 +9626,7 @@ async def _stage_generate_ai_response(ctx: TurnContext) -> bool:
             ctx.history,
             reply_context,
             ctx.memory_context,
-            progress_reporter=report_progress,
+            progress_reporter=report_progress if ctx.platform not in _WEB_CHAT_PLATFORMS else None,
             released_pending_turn=ctx.released_pending_turn,
             preserve_pending=bool(
                 getattr(ctx, "semantic_pending_released", False)
@@ -9873,6 +9912,12 @@ def _log_intent_v2_shadow(ctx: TurnContext) -> None:
         logger.warning(f"[intent_v2_shadow] failed={type(error).__name__}")
 
 
+TEXT_INTENT_STAGES: Tuple[ChatStage, ...] = (
+    _stage_handle_commonness_query,
+    _stage_understand_operation_early,
+)
+
+
 STAGES: Tuple[ChatStage, ...] = (
     _stage_load_platform_reply_adapter,
     _stage_collect_message_inputs,
@@ -9883,8 +9928,7 @@ STAGES: Tuple[ChatStage, ...] = (
     _stage_handle_visual_probe_timeout,
     _stage_initialize_conversation,
     _stage_handle_discovery_reply,
-    _stage_handle_commonness_query,
-    _stage_understand_operation_early,
+    *TEXT_INTENT_STAGES,
     _stage_handle_understood_command_control,
     _stage_handle_explicit_draft_conversation_reset,
     _stage_handle_completed_draft_undo,
@@ -9914,6 +9958,66 @@ STAGES: Tuple[ChatStage, ...] = (
     _stage_handle_simple_word_query,
     *RESPONSE_STAGES,
 )
+
+
+async def handle_web_chat_turn(
+    message: str, memory_context: ChatMemoryContext, history: Optional[List[Dict]] = None,
+) -> str:
+    """Run shared text intent routing under the Web adapter's existing request locks."""
+    from ..utils.commonness_query import reset_commonness_delivery
+
+    ctx = TurnContext(
+        bot=None, event=None, platform=memory_context.platform, user_id=memory_context.user_id,
+        message_text=message.strip(), memory_context=memory_context, history=history,
+    )
+    memory_token = current_memory_context.set(memory_context)
+    operation_token = current_operation_capture.set(None)
+    original_message_token = _web_original_turn_message.set(message)
+    message_token = _current_turn_message.set("")
+    conversation_token = _current_conversational_turn.set(None)
+    commonness_token = keytao_review.begin_commonness_evidence_turn()
+    reset_commonness_delivery()
+    _user_resolver.reset_binding_notice_fact()
+    try:
+        for stage in (
+            _stage_reject_empty_input, _stage_normalize_message_text, _stage_initialize_conversation,
+            *TEXT_INTENT_STAGES,
+        ):
+            if await stage(ctx):
+                return _prepare_user_facing_reply(
+                    ctx.response or render_remediation_reply("AI 暂时无法响应"), memory_context,
+                )
+
+        # HTTP returns draft results in the same request instead of scheduling a push.
+        ctx.response = ctx.response or ctx.scoped_pending_response
+        if ctx.semantic_failure_chat_only:
+            _preserve_pending_on_semantic_failure(ctx, conversation_state_store.get_record(ctx.conv_key))
+        if ctx.response is None and not (ctx.released_pending_turn or ctx.semantic_failure_visible):
+            ctx.response = await handle_pending_message_core(
+                ctx.normalized_message_text, ctx.platform, ctx.user_id, ctx.conv_key,
+                history=ctx.history, space_key=ctx.space_key, owner_label=ctx.owner_label,
+                allow_intent_model=not ctx.operation_understood_early,
+            )
+        if ctx.response is None and not (ctx.operation_understood_early or ctx.semantic_failure_visible):
+            ctx.generic_command_intent = await ctx.command_intent_for(None)
+        if ctx.response is None:
+            await _stage_generate_ai_response(ctx)
+        if not ctx.response:
+            return _prepare_user_facing_reply(render_remediation_reply("AI 暂时无法响应"), memory_context)
+        ctx.response = _prepare_user_facing_reply(ctx.response, memory_context)
+        await _stage_persist_conversation(ctx)
+        return ctx.response
+    except _WebChatFinished as finished:
+        return finished.args[0]
+    finally:
+        if ctx.intent_v2_shadow is not None:
+            _log_intent_v2_shadow(ctx)
+        keytao_review.end_commonness_evidence_turn(commonness_token)
+        _current_conversational_turn.reset(conversation_token)
+        _current_turn_message.reset(message_token)
+        _web_original_turn_message.reset(original_message_token)
+        current_operation_capture.reset(operation_token)
+        current_memory_context.reset(memory_token)
 
 
 async def _handle_ai_chat_serialized(

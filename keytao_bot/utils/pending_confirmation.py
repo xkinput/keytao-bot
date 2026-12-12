@@ -1997,8 +1997,6 @@ def candidate_commonness_guard_copy(
     if comparison_copy:
         lines.append(comparison_copy)
     if include_controls:
-        base_code = str(candidates[0][0]) if candidates else ""
-        lines.append(f"当前候选没有空位；可指定形码后的完整编码，格式为：加入编码 {base_code}+形码（请替换形码部分）。")
         choices = [
             (str(code), occupants[0])
             for code, occupied in candidates if occupied is True

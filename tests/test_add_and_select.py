@@ -3227,7 +3227,7 @@ class S56AdvertisedClosureTests(unittest.TestCase):
                     envelope = next(line for line in reply.splitlines() if line.lstrip().startswith("- ") and command in unicodedata.normalize("NFKC", line))
                     self.assertTrue(chat._chat_routing.message_authorizes_live_pending_mutation(envelope, record.state), envelope)
                 self.assertNotIn("推荐编码：qx", reply)
-                self.assertIn("加入编码 qx+形码", reply)
+                self.assertNotIn("+形码", reply)
 
         with tempfile.TemporaryDirectory() as directory:
             asyncio.run(run(directory + "/state.db"))

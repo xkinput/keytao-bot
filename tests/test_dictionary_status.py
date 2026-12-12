@@ -61,8 +61,11 @@ class DictionaryStatusTests(unittest.IsolatedAsyncioTestCase):
         client = SimpleNamespace(get=AsyncMock(side_effect=respond))
         with patch.object(status.http_client, "get_keytao_client", return_value=client), patch.object(
             status.http_client, "get_keytao_url", return_value=PUBLIC_BASE,
-        ), patch.object(chat, "OPENAI_API_KEY", ""):
-            reply = await chat.get_ai_response_core("词库动态", "web-anon", "fixture-user")
+        ), patch.object(chat, "OPENAI_API_KEY", ""), patch.object(chat, "remember_conversation"):
+            memory = harness.ChatMemoryContext(
+                platform="web-anon", user_id="fixture-user", space_type="private", space_id="fixture-user",
+            )
+            reply = await chat.handle_web_chat_turn("词库动态", memory, history=[])
         self.assertEqual({call.args[0]: call.kwargs for call in client.get.await_args_list}, {
             f"{PUBLIC_BASE}/api/install/latest-release": {"params": {"platform": "github"}, "timeout": 5},
             f"{PUBLIC_BASE}/api/sync-to-github/tasks": {"params": {"page": 1, "pageSize": 6}, "timeout": 5},

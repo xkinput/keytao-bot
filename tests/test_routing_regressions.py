@@ -2,6 +2,7 @@
 
 import time
 import unittest as _stage_t_unittest
+from dataclasses import replace
 from tests.helpers import (
     AgentRequestContext,
     ArtifactRecorder,
@@ -2502,29 +2503,39 @@ class SmallTalkTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("晚安", reply)
         self.assertNotIn("早呀", reply)
 
-    async def test_web_core_and_delivery_share_the_guard_without_chat_stages(self):
+    async def test_web_semantic_chat_and_delivery_share_the_guard(self):
+        import os
+        from keytao_bot.harness import semantic_parser
+        from tests.test_semantic_parser import FakeClient, raw_operation
+
+        parsed = semantic_parser.SemanticParse.from_raw(raw_operation(
+            op="chat", operands=[], codes=[], frame="none",
+        ))
+        finish = s70_smalltalk_chat._finish_ai_chat_response
         for platform in ("web", "web-anon"):
             client = harness._FakeClient([harness._FakeAIResponse("stop", NARRATION)])
-            token = s70_smalltalk_chat._current_turn_message.set("")
-            conversation_token = s70_smalltalk_chat._current_conversational_turn.set(None)
-            try:
-                with self.runtime(), patch.object(s70_smalltalk_chat, "OPENAI_API_KEY", "s70-fake-key"), patch.object(
-                    s70_smalltalk_chat, "AsyncOpenAI", return_value=client,
-                ), patch.object(s70_smalltalk_chat, "skills_manager", harness._FakeToolSkillsManager()), patch.object(
-                    s70_smalltalk_chat, "_classify_message_command_intent", AsyncMock(return_value=harness.MessageCommandIntent(
-                        has_operation_intent=False,
-                    )),
-                ) as classify:
-                    # The runtime fixture normally forbids core calls; use the saved real function.
-                    reply = await REAL_CORE("早", platform, "s70-web", history=[])
-                    self.assert_natural(s70_smalltalk_chat._prepare_user_facing_reply(reply, None))
-                    self.assert_natural(s70_smalltalk_chat._prepare_user_facing_reply(NARRATION, None))
-                    classify.assert_awaited_once_with("早")
-                    self.assertEqual(len(client.completions.calls), 1)
-                    self.assertFalse(client.completions.calls[0].get("tools"))
-            finally:
-                s70_smalltalk_chat._current_conversational_turn.reset(conversation_token)
-                s70_smalltalk_chat._current_turn_message.reset(token)
+            memory = replace(
+                self.memory, platform=platform, user_id="s70-web", space_type="private", space_id="s70-web",
+            )
+            with (
+                self.runtime(),
+                patch.dict(os.environ, {"KEYTAO_SEMANTIC_ROUTE_OPS": "chat"}),
+                patch.object(s70_smalltalk_chat, "OPENAI_API_KEY", "s70-fake-key"),
+                patch.object(
+                    s70_smalltalk_chat, "AsyncOpenAI", side_effect=[FakeClient(), client],
+                ),
+                patch.object(s70_smalltalk_chat, "skills_manager", harness._FakeToolSkillsManager()),
+                patch.object(s70_smalltalk_chat, "get_ai_response_core", side_effect=REAL_CORE),
+                patch.object(s70_smalltalk_chat, "_finish_ai_chat_response", wraps=finish),
+                patch.object(s70_smalltalk_chat, "schedule_memory_compaction"),
+                patch.object(semantic_parser, "parse_operation", AsyncMock(return_value=parsed)) as parse,
+            ):
+                reply = await s70_smalltalk_chat.handle_web_chat_turn("早", memory, [])
+                parse.assert_awaited_once()
+                self.assert_natural(reply)
+                s70_smalltalk_chat._classify_message_command_intent.assert_not_awaited()
+                self.assertEqual(len(client.completions.calls), 1)
+                self.assertFalse(client.completions.calls[0].get("tools"))
 
     async def test_semantic_router_carries_absent_intent_without_a_greeting_table(self):
         routing = s70_smalltalk_chat._chat_routing

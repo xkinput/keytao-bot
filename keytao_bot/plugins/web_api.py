@@ -30,13 +30,9 @@ from .openai_chat import (
     current_memory_context,
     current_memory_generation,
     draft_actor_message_locks,
-    get_ai_response_core,
-    handle_pending_message_core,
+    handle_web_chat_turn,
     history_store,
     memory_store,
-    _prepare_user_facing_reply,
-    remember_conversation,
-    schedule_memory_compaction,
 )
 from ..harness.conversation import ConversationAddress
 from ..utils import keytao_batch_review as batch_review
@@ -47,7 +43,6 @@ from ..utils.keytao_review import (
     rank_code_chain_by_commonness,
 )
 from ..utils.memory_store import ChatMemoryContext
-from ..utils.pending_confirmation import render_remediation_reply
 from ..utils.observability import (
     begin_turn_metrics,
     emit_turn_metrics,
@@ -328,35 +323,7 @@ try:
                         limit=MAX_HISTORY_MESSAGES,
                     )
                     record_history_messages(len(history))
-                    reply = await handle_pending_message_core(
-                        request.message,
-                        platform,
-                        user_key,
-                        conv_key,
-                        history=history,
-                        owner_label=user_key,
-                    )
-                    if reply is None:
-                        reply = await get_ai_response_core(
-                            message=request.message,
-                            platform=platform,
-                            user_id=user_key,
-                            history=history,
-                            memory_context=memory_context,
-                        )
-                    if reply:
-                        reply = _prepare_user_facing_reply(reply, memory_context)
-                        remember_conversation(
-                            conv_key,
-                            memory_context,
-                            request.message,
-                            reply,
-                        )
-                        schedule_memory_compaction(memory_context)
-                    final_reply = _prepare_user_facing_reply(
-                        reply or render_remediation_reply("AI 暂时无法响应"),
-                        memory_context,
-                    )
+                    final_reply = await handle_web_chat_turn(request.message, memory_context, history)
                 finally:
                     current_memory_context.reset(memory_context_token)
                     delivery_claims_var.reset(delivery_token)

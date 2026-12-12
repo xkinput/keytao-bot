@@ -419,7 +419,7 @@ class S56CommonnessTests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertIn("qiāng", rendered)
         self.assertIn("不弱于", rendered)
-        self.assertIn("加入编码 qx+形码", rendered)
+        self.assertNotIn("+形码", rendered)
         self.assertNotIn("推荐编码：qx", rendered)
         self.assertNotIn("回复「加入」", rendered)
         self.assertEqual(("qx",), advertised_single_word_lookup_codes(rendered))

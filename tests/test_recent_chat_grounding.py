@@ -10,7 +10,7 @@ import unittest
 from contextlib import ExitStack
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, call, patch
 
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
@@ -35,6 +35,7 @@ class RecentChatGroundingTests(unittest.IsolatedAsyncioTestCase):
         platform="qq",
         dictionary=None,
         live_ticket=None,
+        execution_in_flight=False,
         model_error=None,
         env=None,
         tool_override=None,
@@ -59,6 +60,8 @@ class RecentChatGroundingTests(unittest.IsolatedAsyncioTestCase):
                     patch.object(replay.commands, "call_tool_function", side_effect=tool_override)
                 )
             await replay.seed()
+            if execution_in_flight:
+                self.assertTrue(replay.store.begin_execution(replay.prior_record))
             if model_error is not None:
                 replay.client.create.side_effect = model_error
                 ctx = replay.chat.TurnContext(
@@ -234,6 +237,71 @@ class RecentChatGroundingTests(unittest.IsolatedAsyncioTestCase):
             ("肥\U0002caa9甘脆",),
         )
 
+    async def test_multi_character_lookup_reports_unpublished_words_and_missing_shape_codes(self):
+        from keytao_bot.utils.keytao_single_char import single_character_encoding
+
+        facts = {"佢": ("qú", "ql", "区"), "嘅": ("kǎi", "kh", "开")}
+
+        async def tool(name, args, *_args, **_kwargs):
+            if name == "keytao_lookup_by_word":
+                return json.dumps({"success": True, "phrases": []})
+            if name == "keytao_lookup_by_words_batch":
+                return json.dumps({
+                    "success": True,
+                    "results": [{"word": word, "phrases": []} for word in args["words"]],
+                })
+            if name == "keytao_pending_items_by_words":
+                return json.dumps({"success": True, "complete": True, "items": []})
+            if name == "keytao_prepare_reviewed_add":
+                word = args["word"]
+                pinyin, code, occupant = facts[word]
+                review = single_character_encoding(word, {
+                    "type": "单字", "codes": [code],
+                    "chars": [{
+                        "char": word, "pinyin": pinyin, "pinyins": [pinyin],
+                        "phoneticCode": code, "shapeCode": None,
+                    }],
+                })
+                review["pronunciations"][0]["candidateStatuses"] = [
+                    {"code": code, "occupied": True, "words": [occupant]},
+                ]
+                return json.dumps(review, ensure_ascii=False)
+            raise AssertionError(f"Unexpected tool: {name}")
+
+        active_ticket = {"type": "add", "word": "翔安", "codes": ["xgan"], "recommended": "xgan"}
+        submit_ticket = {
+            "type": "tool", "function_name": "keytao_submit_batch",
+            "args": {"batch_id": "offline-batch"}, "prompt": "回复「提交」即可提审。",
+        }
+        for ticket, executing, route_ops in (
+            (None, False, None),
+            (active_ticket, False, None),
+            ({**active_ticket, "legacy": True}, False, None),
+            (active_ticket, True, None),
+            (submit_ticket, True, ""),
+        ):
+            with self.subTest(ticket=ticket, executing=executing, route_ops=route_ops):
+                replay, outcome, generate = await self._run_turn(
+                    "佢 嘅",
+                    raw=raw_operation(
+                        op="query", operands=list(facts), codes=[], frame="none", query_mode="discovery",
+                    ),
+                    live_ticket=ticket, execution_in_flight=executing, tool_override=tool,
+                    env={"KEYTAO_SEMANTIC_ROUTE_OPS": route_ops} if route_ops is not None else None,
+                )
+                self.assertIn("未在词库中找到：「佢」、「嘅」", replay.last_response)
+                self.assertEqual(replay.last_response.count("未提供该字的拆分形码"), len(facts))
+                self.assertIn("ql — 区", replay.last_response)
+                self.assertIn("kh — 开", replay.last_response)
+                self.assertIn("推荐编码：暂无", replay.last_response)
+                self.assertNotIn("✅推荐", replay.last_response)
+                self.assertNotIn("+形码", replay.last_response)
+                self.assertEqual(outcome["write_count"], 0)
+                generate.assert_not_awaited()
+                if ticket:
+                    self.assertNotIn("回复「取消」", replay.last_response)
+                    self.assertIs(replay.store.get_record(replay.author), replay.prior_record)
+
     async def test_three_way_separation_not_found_vs_tool_failure_vs_encode_empty(self):
         """Distinguish lookup tool failure, verified not-found + encode empty, and encode outage."""
         word = "二\U0002bac7英"
@@ -337,6 +405,7 @@ class RecentChatGroundingTests(unittest.IsolatedAsyncioTestCase):
                     "codes": ["erwy", "erwyo"],
                     "candidateCodes": ["erwy", "erwyo"],
                     "occupancyChecked": True,
+                    "recommendedCode": "erwyo",
                     "candidateStatuses": [
                         {"code": "erwy", "occupied": False, "label": "空位"},
                         {"code": "erwyo", "occupied": True, "label": "已有「占位词」"},
@@ -355,11 +424,44 @@ class RecentChatGroundingTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(replay_d.client.create.await_count, 0)
         gen_d.assert_not_awaited()
         self.assertIn(f"「{word}」未在词库中找到", replay_d.last_response)
+        self.assertIn("推荐编码：erwy（已核验空位）", replay_d.last_response)
         self.assertIn("erwy（空位）", replay_d.last_response)
         self.assertIn("erwyo（已有「占位词」）", replay_d.last_response)
         self.assertNotIn("回复「加入」", replay_d.last_response)
         self.assertEqual(out_d["write_count"], 0)
         self.assertIsNone(replay_d.store.get_record(replay_d.author))
+
+        async def encode_occupied_sound_code(name, args, *_a, **_kw):
+            if name == "keytao_lookup_by_word":
+                return json.dumps({"success": True, "word": args["word"], "phrases": []})
+            if name == "keytao_encode":
+                return json.dumps({
+                    "success": True, "candidateCodes": ["ql"], "recommendedCode": "ql",
+                    "occupancyChecked": True,
+                    "candidateStatuses": [{"code": "ql", "occupied": True, "label": "已有「区」"}],
+                    "chars": [{"char": "佢", "phoneticCode": "ql", "shapeCode": None}],
+                })
+            raise AssertionError(f"Unexpected tool {name}")
+
+        replay_e, out_e, gen_e = await self._run_turn("查字 佢", tool_override=encode_occupied_sound_code)
+        self.assertIn("「佢」未在词库中找到", replay_e.last_response)
+        self.assertIn("ql（已有「区」）", replay_e.last_response)
+        self.assertIn("未提供该字的拆分形码", replay_e.last_response)
+        self.assertIn("推荐编码：暂无", replay_e.last_response)
+        self.assertNotIn("+形码", replay_e.last_response)
+        self.assertEqual(out_e["write_count"], 0)
+        gen_e.assert_not_awaited()
+        self.assertIsNone(replay_e.store.get_record(replay_e.author))
+
+    def test_lookup_does_not_recommend_an_empty_code_for_unverified_pronunciation(self):
+        from keytao_bot.plugins.openai_chat import _format_readonly_encode_supplement
+
+        response = _format_readonly_encode_supplement("佢", {
+            "success": True, "semanticPronunciationNeeded": True, "recommendedCode": "ql",
+            "occupancyChecked": True, "candidateStatuses": [{"code": "ql", "occupied": False}],
+        })
+        self.assertIn("ql（空位）", response)
+        self.assertIn("推荐编码：暂无，读音尚未核实", response)
 
     async def test_complaint_never_emits_add_card_and_explicit_add_preserved(self):
         """Ordinary complaint never calls keytao_prepare_reviewed_add; explicit add still works."""
@@ -625,22 +727,27 @@ class RecentChatGroundingTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("无法", finished_replies[0])
         self.assertNotIn("没坏", finished_replies[0])
 
-    def test_web_api_chat_entrypoint_routes_explicit_lookup_and_qq_health_without_llm(self):
-        """Real POST /api/chat routes 查词：二𫫇英 and QQ health directly without calling OpenAI."""
-        from keytao_bot.plugins import chat_commands, openai_chat
-        from keytao_bot.utils import qq_health
-
+    def _web_chat_app(self):
         app = FastAPI()
         web_api_spec = importlib.util.find_spec("keytao_bot.plugins.web_api")
         web_api = importlib.util.module_from_spec(web_api_spec)
-        driver = SimpleNamespace(config=SimpleNamespace(web_api_key="test-web-key"))
+        driver = SimpleNamespace(config=SimpleNamespace(
+            web_api_key="test-web-key", bot_identity_secret="test-identity-key",
+        ))
         nonebot = sys.modules["nonebot"]
         with (
             patch.object(nonebot, "get_driver", return_value=driver),
             patch.object(nonebot, "get_app", return_value=app, create=True),
         ):
             web_api_spec.loader.exec_module(web_api)
+        return app
 
+    def test_web_api_chat_entrypoint_routes_explicit_lookup_and_qq_health_without_llm(self):
+        """Real POST /api/chat routes 查词：二𫫇英 and QQ health directly without calling OpenAI."""
+        from keytao_bot.plugins import chat_commands, openai_chat
+        from keytao_bot.utils import qq_health
+
+        app = self._web_chat_app()
         word = "二\U0002bac7英"
         tool_calls = []
 
@@ -672,8 +779,8 @@ class RecentChatGroundingTests(unittest.IsolatedAsyncioTestCase):
             patch.object(chat_commands, "conversation_state_store", store),
             patch.object(chat_commands, "call_tool_function", side_effect=fake_tool),
             patch.object(openai_chat, "AsyncOpenAI", side_effect=AssertionError("LLM must not run")),
-            patch.object(web_api, "remember_conversation"),
-            patch.object(web_api, "schedule_memory_compaction"),
+            patch.object(openai_chat, "remember_conversation"),
+            patch.object(openai_chat, "schedule_memory_compaction"),
         ):
             resp = client.post(
                 "/api/chat",
@@ -704,6 +811,150 @@ class RecentChatGroundingTests(unittest.IsolatedAsyncioTestCase):
             self.assertIn("无法确认", health_body)
             self.assertNotIn("没坏", health_body)
             self.assertNotIn("可能掉线", health_body)
+
+    def test_web_chat_uses_shared_semantic_lookup_before_pending_confirmation(self):
+        from keytao_bot.harness import semantic_parser
+        from keytao_bot.harness.state import PendingAddWord
+        from keytao_bot.plugins import chat_commands, openai_chat
+
+        app = self._web_chat_app()
+        store = harness.MemoryConversationStateStore()
+        address = harness.ConversationAddress.private("web-anon", "session-one")
+        store.set(address, PendingAddWord("翔安", "xgan", [("xgan", False)]))
+        original = store.get_record(address)
+        parsed = semantic_parser.SemanticParse.from_raw(raw_operation(
+            op="query", operands=["辫"], codes=[], frame="direct", query_mode="lookup",
+        ))
+        lookup = AsyncMock(side_effect=[
+            json.dumps({"success": True, "phrases": [{"word": "辫", "code": "bbau", "type": "Single"}]}),
+            json.dumps({"success": False}),
+        ])
+        with (
+            TestClient(app) as client,
+            patch.dict(os.environ, {"KEYTAO_SEMANTIC_ROUTE_OPS": "query,chat,pending_release,pending_answer"}),
+            patch.object(openai_chat, "conversation_state_store", store),
+            patch.object(chat_commands, "conversation_state_store", store),
+            patch.object(openai_chat, "get_history", return_value=[]),
+            patch.object(openai_chat, "AsyncOpenAI", return_value=FakeClient()),
+            patch.object(openai_chat, "WORD_QUERY_INTENT_MODEL", "offline-model"),
+            patch.object(semantic_parser, "parse_operation", AsyncMock(return_value=parsed)) as parse,
+            patch.object(chat_commands, "call_tool_function", lookup),
+            patch.object(openai_chat, "get_ai_response_core", AsyncMock(return_value="Offline fallback")) as generate,
+            patch.object(openai_chat, "handle_pending_message_core", AsyncMock(return_value=None)) as pending,
+            patch.object(openai_chat, "remember_conversation") as remember,
+            patch.object(openai_chat, "schedule_memory_compaction"),
+        ):
+            headers = {"Authorization": "Bearer test-web-key"}
+            rejected = client.post(
+                "/api/chat", json={"message": "辫字怎么打", "session_id": "session-one", "user_id": "owner"},
+                headers=headers,
+            )
+            self.assertEqual(rejected.status_code, 401)
+            parse.assert_not_awaited()
+            help_response = client.post(
+                "/api/chat", json={"message": "/help", "session_id": "session-two"}, headers=headers,
+            )
+            self.assertEqual(help_response.status_code, 200, help_response.text)
+            self.assertIn("我是喵喵", help_response.json()["reply"])
+            parse.assert_not_awaited()
+            generate.assert_not_awaited()
+            remember.reset_mock()
+            response = client.post(
+                "/api/chat", json={"message": "辫字怎么打", "session_id": "session-one"}, headers=headers,
+            )
+            self.assertEqual(response.status_code, 200, response.text)
+            parse.assert_awaited_once()
+            generate.assert_not_awaited()
+            pending.assert_not_awaited()
+            self.assertEqual(response.json()["reply"], "「辫」已在词库（bbau）。")
+            self.assertEqual(
+                [call.args for call in lookup.await_args_list],
+                [
+                    ("keytao_lookup_by_word", {"word": "辫"}, "web-anon", "session-one"),
+                    ("keytao_encode", {"word": "辫"}, "web-anon", "session-one"),
+                ],
+            )
+            self.assertIs(store.get_record(address), original)
+            remember.assert_called_once()
+
+            parse.reset_mock(return_value=True)
+            parse.return_value = semantic_parser.SemanticParse.from_raw(raw_operation(
+                op="chat", operands=[], codes=[], frame="none",
+            ))
+            lookup.reset_mock()
+            generate.return_value = "键道的规则挺直观，练熟字根会更顺手。"
+            chat = client.post(
+                "/api/chat", json={"message": "键道简单", "session_id": "session-two"}, headers=headers,
+            )
+            self.assertEqual(chat.status_code, 200, chat.text)
+            self.assertEqual(chat.json()["reply"], generate.return_value)
+            parse.assert_awaited_once()
+            generate.assert_awaited_once()
+            self.assertTrue(generate.await_args.kwargs["conversation_only"])
+            lookup.assert_not_awaited()
+            pending.assert_not_awaited()
+            self.assertIsNone(store.get_record(harness.ConversationAddress.private("web-anon", "session-two")))
+            self.assertIs(store.get_record(address), original)
+
+            parse.reset_mock()
+            parse.return_value = semantic_parser.SemanticParse(failure="timeout", error="fixture timeout")
+            generate.reset_mock()
+            generate.return_value = "今天练习得很顺利。"
+            unavailable = client.post(
+                "/api/chat", json={"message": "今天练得顺吗？", "session_id": "session-one"}, headers=headers,
+            )
+            self.assertEqual(unavailable.status_code, 200, unavailable.text)
+            parse.assert_awaited_once()
+            generate.assert_awaited_once()
+            self.assertTrue(generate.await_args.kwargs["preserve_pending"])
+            self.assertTrue(generate.await_args.kwargs["released_pending_turn"])
+            self.assertIs(generate.await_args.kwargs["preserved_record"], original)
+            lookup.assert_not_awaited()
+            pending.assert_not_awaited()
+            self.assertIs(store.get_record(address), original)
+
+    def test_web_explicit_multi_lookup_preserves_executing_ticket(self):
+        from keytao_bot.plugins import chat_commands, openai_chat
+
+        app = self._web_chat_app()
+        store = harness.MemoryConversationStateStore()
+        address = harness.ConversationAddress.private("web-anon", "session-one")
+        store.set(address, harness.PendingAddWord("校对", "xtdv", [("xtdv", False)]))
+        ticket = store.get_record(address)
+        self.assertTrue(store.begin_execution(ticket))
+        execution_id = ticket.execution_id
+        phrases = [
+            {"word": "翔安", "code": "xgan", "type": "Phrase"},
+            {"word": "济济", "code": "jiji", "type": "Phrase"},
+        ]
+        lookup = AsyncMock(side_effect=[
+            json.dumps({
+                "success": True,
+                "results": [{"word": phrase["word"], "phrases": [phrase]} for phrase in phrases],
+            }),
+            json.dumps({"success": True, "complete": True, "items": []}),
+        ])
+        with (
+            TestClient(app) as client,
+            patch.object(openai_chat, "conversation_state_store", store),
+            patch.object(chat_commands, "conversation_state_store", store),
+            patch.object(chat_commands, "call_tool_function", lookup),
+            patch.object(openai_chat, "AsyncOpenAI", side_effect=AssertionError("Unexpected model")),
+            patch.object(openai_chat, "remember_conversation"),
+        ):
+            response = client.post(
+                "/api/chat", json={"message": "查词 翔安 济济", "session_id": "session-one"},
+                headers={"Authorization": "Bearer test-web-key"},
+            )
+        self.assertEqual(response.status_code, 200, response.text)
+        for phrase in phrases:
+            self.assertIn(phrase["code"], response.json()["reply"])
+        self.assertEqual(lookup.await_args_list, [
+            call("keytao_lookup_by_words_batch", {"words": ["翔安", "济济"]}, "web-anon", "session-one"),
+            call("keytao_pending_items_by_words", {"words": ["翔安", "济济"]}, "web-anon", "session-one"),
+        ])
+        self.assertIs(store.get_record(address), ticket)
+        self.assertEqual(ticket.execution_id, execution_id)
 
     def test_chat_prompts_include_no_status_fabrication_guardrail(self):
         """Both lightweight chat prompt and full core prompt forbid fabricating bot/QQ health."""

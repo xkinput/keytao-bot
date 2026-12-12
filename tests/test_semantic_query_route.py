@@ -194,7 +194,7 @@ class SemanticQueryRouteTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("jjuu", ctx.response)
         self.assertIsNone(self.store.get_record(self.author))
 
-    async def test_semantic_lookup_answers_single_character_without_a_second_model_call(self):
+    async def test_explicit_and_semantic_character_lookup_return_verified_code(self):
         record, original, _prompt = self.ticket(self.author)
         self.tool.side_effect = [
             json.dumps({
@@ -202,7 +202,7 @@ class SemanticQueryRouteTests(unittest.IsolatedAsyncioTestCase):
             }),
             json.dumps({"success": False}),
         ] * 3
-        for message in ("查字  辫", "辫字怎么打", "能把辫的编码发我吗？"):
+        for message, model_calls in (("查字  辫", 0), ("辫字怎么打", 1), ("能把辫的编码发我吗？", 1)):
             with self.subTest(message=message):
                 for mock in (self.client.create, self.tool, self.finish, self.remember, self.main):
                     mock.reset_mock()
@@ -214,7 +214,7 @@ class SemanticQueryRouteTests(unittest.IsolatedAsyncioTestCase):
                     [(call.args[0], call.args[1]) for call in self.tool.await_args_list],
                     [("keytao_lookup_by_word", {"word": "辫"}), ("keytao_encode", {"word": "辫"})],
                 )
-                self.client.create.assert_awaited_once()
+                self.assertEqual(self.client.create.await_count, model_calls)
                 self.main.assert_not_awaited()
                 self.assert_preserved(self.author, record, original)
 
@@ -288,7 +288,7 @@ class SemanticQueryRouteTests(unittest.IsolatedAsyncioTestCase):
                 self.tool.side_effect = None
                 self.tool.return_value = '{"success": false}'
                 web_memory = harness.ChatMemoryContext(platform="web-anon", user_id="offline-web")
-                web_reply = await self.real_main(message, "web-anon", "offline-web", memory_context=web_memory)
+                web_reply = await self.chat.handle_web_chat_turn(message, web_memory, history=[])
                 self.assertEqual(self.chat._prepare_user_facing_reply(web_reply, web_memory), delivered)
         finally:
             self.chat._current_turn_message.reset(token)

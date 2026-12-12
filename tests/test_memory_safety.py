@@ -1611,8 +1611,10 @@ class WebApiChatReceiptTests(unittest.IsolatedAsyncioTestCase):
         import time
         from types import SimpleNamespace
         from fastapi import FastAPI
+        from keytao_bot.harness import semantic_parser
         from keytao_bot.plugins import chat_commands as commands_module
         from keytao_bot.plugins import openai_chat as chat_module
+        from tests.test_semantic_parser import FakeClient, raw_operation
 
         with tempfile.TemporaryDirectory() as tmp:
             tmp_path = Path(tmp)
@@ -1742,7 +1744,6 @@ class WebApiChatReceiptTests(unittest.IsolatedAsyncioTestCase):
             with (
                 patch.object(web_api, "history_store", isolated_history),
                 patch.object(web_api, "memory_store", isolated_memory),
-                patch.object(web_api, "schedule_memory_compaction", lambda *_a, **_kw: None),
                 patch.object(chat_module, "history_store", isolated_history),
                 patch.object(chat_module, "memory_store", isolated_memory),
                 patch.object(chat_module, "schedule_memory_compaction", lambda *_a, **_kw: None),
@@ -1775,23 +1776,23 @@ class WebApiChatReceiptTests(unittest.IsolatedAsyncioTestCase):
 
                 # 2. Request isolation: next request with no tool execution cannot inherit Request 1's receipt.
                 isolated_state.delete(conv_key)
-                with patch.object(web_api, "get_ai_response_core", AsyncMock(return_value="好的，已经顺延了。")):
+                with patch.object(chat_module, "get_ai_response_core", AsyncMock(return_value="好的，已经顺延了。")):
                     status2, body2 = await signed_post("顺延一下")
                 self.assertEqual(status2, 200)
                 self.assertEqual(body2["reply"], honest_unverified)
                 self.assertIsNone(chat_module.current_draft_delivery_claims.get())
 
                 # 3. AI-routed tool success preserves newly guarded category (shift), and exception still resets token.
-                async def ai_shift(**kwargs):
+                async def ai_shift(_message, platform, user_id, *_args, **_kwargs):
                     await commands_module.call_tool_function(
                         "keytao_shift_phrase_code",
                         {"word": "翔安", "code": "xxxf"},
-                        kwargs["platform"],
-                        kwargs["user_id"],
+                        platform,
+                        user_id,
                     )
                     return "「想按」已顺延到 xxxfv。"
 
-                with patch.object(web_api, "get_ai_response_core", AsyncMock(side_effect=ai_shift)):
+                with patch.object(chat_module, "get_ai_response_core", AsyncMock(side_effect=ai_shift)):
                     status3, body3 = await signed_post("翔安占 xxxf 顺延")
                 self.assertEqual(status3, 200)
                 self.assertNotIn("没有可核验", body3["reply"])
@@ -1800,31 +1801,64 @@ class WebApiChatReceiptTests(unittest.IsolatedAsyncioTestCase):
 
                 isolated_state.delete(conv_key)
 
-                async def ai_submit_then_crash(**kwargs):
+                async def ai_submit_then_crash(_message, platform, user_id, *_args, **_kwargs):
                     await commands_module.call_tool_function(
                         "keytao_submit_batch",
                         {"batch_id": "web-b2"},
-                        kwargs["platform"],
-                        kwargs["user_id"],
+                        platform,
+                        user_id,
                     )
                     raise RuntimeError("mid-turn failure")
 
-                with patch.object(web_api, "get_ai_response_core", AsyncMock(side_effect=ai_submit_then_crash)):
+                with patch.object(chat_module, "get_ai_response_core", AsyncMock(side_effect=ai_submit_then_crash)):
                     status_err, _ = await signed_post("提交")
                 self.assertEqual(status_err, 500)
                 self.assertIsNone(chat_module.current_draft_delivery_claims.get())
 
-                with patch.object(web_api, "get_ai_response_core", AsyncMock(return_value="✅ 批次已提交审核。")):
+                with patch.object(chat_module, "get_ai_response_core", AsyncMock(return_value="✅ 批次已提交审核。")):
                     status4, body4 = await signed_post("提交状态")
                 self.assertEqual(status4, 200)
                 self.assertEqual(body4["reply"], honest_unverified)
 
                 # 4. Ordinary no-evidence text and questions stay untouched.
                 for ordinary in ("已经提交了吗?", "「知更鸟」已加入词库，编码 zgn。"):
-                    with patch.object(web_api, "get_ai_response_core", AsyncMock(return_value=ordinary)):
+                    with patch.object(chat_module, "get_ai_response_core", AsyncMock(return_value=ordinary)):
                         status_ok, body_ok = await signed_post("问一下")
                     self.assertEqual(status_ok, 200)
                     self.assertEqual(body_ok["reply"], ordinary)
+
+                # 5. Closed draft requests use the signed actor and remain synchronous.
+                self.assertTrue(isolated_state.set(
+                    conv_key, PendingAddWord("翔安", "xxxf", [("xxxf", False)]),
+                ))
+                ticket = isolated_state.get_record(conv_key)
+                submit_message = "草稿需要补齐审核说明，请查看。"
+                parsed = semantic_parser.SemanticParse.from_raw(raw_operation(
+                    op="draft_submit", operands=[], codes=[], frame="direct",
+                ))
+                with (
+                    patch.dict(os.environ, {"KEYTAO_SEMANTIC_ROUTE_OPS": "query,chat,pending_release,pending_answer"}),
+                    patch.object(chat_module, "AsyncOpenAI", return_value=FakeClient()),
+                    patch.object(semantic_parser, "parse_operation", AsyncMock(return_value=parsed)) as parse,
+                    patch.object(chat_module, "get_ai_response_core", AsyncMock()) as generate,
+                    patch.object(chat_module, "start_operation_turn") as start_operation,
+                    patch.object(commands_module, "_submit_current_draft", AsyncMock(return_value=submit_message)) as submit,
+                ):
+                    status_view, body_view = await signed_post("喵喵 查看草稿")
+                    self.assertEqual(status_view, 200, body_view)
+                    self.assertIn("翔安", body_view["reply"])
+                    parse.assert_not_awaited()
+                    submit.assert_not_awaited()
+                    self.assertEqual(isolated_history.get_history(conv_key, limit=2)[0]["content"], "喵喵 查看草稿")
+                    self.assertIs(isolated_state.get_record(conv_key), ticket)
+
+                    status_submit, body_submit = await signed_post("提交")
+                    self.assertEqual(status_submit, 200, body_submit)
+                    self.assertEqual(body_submit["reply"], submit_message)
+                    parse.assert_awaited_once()
+                    submit.assert_awaited_once_with("web", "42", conv_key.space_key, "42")
+                    generate.assert_not_awaited()
+                    start_operation.assert_not_called()
 
 
 class PlatformNeutralPendingTests(unittest.IsolatedAsyncioTestCase):

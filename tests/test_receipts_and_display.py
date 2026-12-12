@@ -1238,7 +1238,7 @@ class B26DisplayTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len({word for _code, word in suggestions}), 2, text)
         self.assertEqual(suggestions, [(b25_session_CODES[0], "收拾"), (b25_session_CODES[1], "首饰")], text)
 
-    def test_h2_no_free_slot_lookup_advertises_named_eviction_and_full_code(self):
+    def test_h2_no_free_slot_lookup_advertises_verified_eviction_commands(self):
         occupants = {"dpdz": ["挡道"], "dpdzi": ["当道"], "dpdzia": ["挡刀"]}
         assessments = [
             {"newWord": "荡刀", "occupantCode": code, "occupantWord": words[0],
@@ -1251,7 +1251,7 @@ class B26DisplayTests(unittest.IsolatedAsyncioTestCase):
         )
         for index, (code, words) in enumerate(occupants.items(), 1):
             self.assertIn(f"{index}. {code} — {words[0]}", rendered)
-        self.assertIn("加入编码 dpdz+形码", rendered)
+        self.assertNotIn("+形码", rendered)
         self.assertNotIn("单独发", rendered)
         self.assertEqual(
             s58_advertisement_chat.advertised_reply_contract(rendered).command_suggestions,

@@ -1007,7 +1007,7 @@ def _load_web_api():
     import keytao_bot.utils  # noqa: F401
 
     openai_chat = types.ModuleType("keytao_bot.plugins.openai_chat")
-    openai_chat.get_ai_response_core = None
+    openai_chat.handle_web_chat_turn = None
     openai_chat.conversation_state_store = None
     openai_chat.MAX_HISTORY_MESSAGES = 10
     openai_chat._clear_conversation_state = lambda *args, **kwargs: None
@@ -1016,12 +1016,8 @@ def _load_web_api():
     openai_chat.current_memory_context = None
     openai_chat.current_memory_generation = None
     openai_chat.draft_actor_message_locks = {}
-    openai_chat.handle_pending_message_core = None
     openai_chat.history_store = None
     openai_chat.memory_store = None
-    openai_chat._prepare_user_facing_reply = lambda reply, _context: reply
-    openai_chat.remember_conversation = None
-    openai_chat.schedule_memory_compaction = None
     sys.modules.setdefault("keytao_bot.plugins.openai_chat", openai_chat)
 
     batch_review = types.ModuleType("keytao_bot.utils.keytao_batch_review")

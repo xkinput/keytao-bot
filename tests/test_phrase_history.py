@@ -57,8 +57,15 @@ class PhraseHistoryTests(unittest.IsolatedAsyncioTestCase):
             "/api/phrases/history": {"entries": entries, "current": [{"word": "吃席", "code": "stale"}]},
         }
         read = AsyncMock(side_effect=lambda path, **params: responses[path])
-        with patch.object(history, "_public_json", read), patch.object(CHAT, "OPENAI_API_KEY", ""):
-            reply = await CHAT.get_ai_response_core("吃席怎么打，之前有改过码吗？", "web-anon", "user")
+        with (
+            patch.object(history, "_public_json", read),
+            patch.object(CHAT, "OPENAI_API_KEY", ""),
+            patch.object(CHAT, "remember_conversation"),
+        ):
+            memory = harness.ChatMemoryContext(
+                platform="web-anon", user_id="user", space_type="private", space_id="user",
+            )
+            reply = await CHAT.handle_web_chat_turn("吃席怎么打，之前有改过码吗？", memory, history=[])
         self.assertEqual({call.args[0]: call.kwargs for call in read.await_args_list}, {
             "/api/phrases/by-word": {"word": "吃席"}, "/api/phrases/history": {"word": "吃席"},
         })

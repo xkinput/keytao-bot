@@ -1550,6 +1550,8 @@ def _format_reviewed_add_prompt(review: Dict) -> Optional[str]:
     )
     if review.get("type") == "Single":
         lines.append("类型：单字")
+        if review.get("encodingNote"):
+            lines.append(str(review["encodingNote"]))
     candidate_index = 1
     candidate_indexes: Dict[str, int] = {}
     pre_submit_preview = _format_pre_submit_audit_preview(review, recommended_code)
