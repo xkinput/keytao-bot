@@ -27,6 +27,7 @@ from .authorization_grammar import (
     parse_reviewed_selection_command,
     parse_standalone_shift,
 )
+from .intent_v2 import QUERY_MODES
 from .operation_request import OperationRequest
 from .state import PendingAddWord
 from ..plugins.chat_routing import (
@@ -62,7 +63,7 @@ def _looks_like_glued_keytao_code(word: str, code: str) -> bool:
 # Frozen LABEL_SPEC semantics, without row identifiers or request-specific data.
 SYSTEM_PROMPT = """You interpret messages to 喵喵, the KeyTao Chinese dictionary bot.
 Return one JSON object only, never execute an operation or answer the user.
-Fields: op, operands, codes, code_selector, submit_after, refers_to_pending, frame, confidence, note, relation.
+Fields: op, operands, codes, code_selector, query_mode, submit_after, refers_to_pending, frame, confidence, note, relation.
 operands: exact words in the user's order; codes: lowercase letter codes named by the user.
 新增/加/添加 X 的飞键编码/飞键码/飞键 and 给 X 加飞键 mean add, operands [X], codes [], code_selector fly_key.
 Quotes around X delimit the literal word. Otherwise code_selector is an empty string.
@@ -80,11 +81,13 @@ confidence: high or low; note: short explanation only for low confidence or note
 Confidence reflects only certainty about the requested operation and its literal words/codes; never lower it
 because a word looks unusual, incomplete, slangy or absent from a dictionary: users add new words all the time.
 Choose exactly one primary op:
-query: look up words/codes or ask about a word's code, frequency or reading.
-Bare words/phrases listed with spaces, 、, commas or newlines, optionally with pinyin in
-parentheses, and no add/change verb are query with frame none, never add.
-词频排序：A B C and questions about how words rank by frequency are query with frame none.
+query: look up words/codes or ask about a word's code, frequency or reading. Set query_mode:
+lookup for a direct request for a dictionary entry or its typing code (查字 辫, 辫字怎么打 -> operands ["辫"]).
+discovery for a bare word or list of literal words, optionally with pinyin in parentheses, with no add/change verb.
+explain for questions about meaning, reasons, rules or comparisons, including 词频排序.
+Use query_mode="" for every other op.
 chat: greeting, thanks, banter, emoji or conversation with humans, with no dictionary task.
+Statements about KeyTao such as 键道简单 or 键道很难 are chat, even in a message starting with the scheme name.
 help: ask how to use the bot, what it can do, or how to perform an operation (我怎么找你加词, 怎么删词, 怎么重排, 怎么绑定, 应该怎么说) without requesting execution on specific target words/codes.
 add: add new words, optionally with codes.
 select_candidate: answer a pending ticket by selecting an index, code, or explicit subset of words (e.g. 只加前两个, 只加显眼包, 除了松弛感其他都加), possibly with add/submit wording. For a subset on a multi-word card, list only the selected words in operands and their codes in codes (or leave codes empty to use their recommended codes).
@@ -639,6 +642,7 @@ def validate_operation(
         code_selector = ""
         violations.append("invalid_code_selector")
     model = raw.get("_model")
+    query_mode = raw.get("query_mode")
     return OperationRequest(
         op=op, operands=tuple(operands), codes=tuple(codes),
         submit_after=raw.get("submit_after") is True,
@@ -646,4 +650,5 @@ def validate_operation(
         source=f"model:{model if isinstance(model, str) and model else 'unknown'}",
         relation=relation,
         code_selector=code_selector,
+        query_mode=query_mode if op == "query" and query_mode in QUERY_MODES else "",
     ), violations

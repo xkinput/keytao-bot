@@ -3596,7 +3596,7 @@ def _prepare_user_facing_reply(
     ):
         lines = prepared.splitlines()
         if lines and lines[0] in {
-            "后续处理未能生成安全回复；本次未执行新的写入。",
+            _reply_copy.INTERNAL_REPLY_FALLBACK,
             "这次服务没有完成处理，本次未写入。",
         }:
             prepared = "\n".join(lines[1:]).lstrip()
@@ -6357,6 +6357,22 @@ async def _answer_on_chat_route(
     return True
 
 
+async def _is_qq_keyword_only_turn(ctx: TurnContext) -> bool:
+    if (
+        ctx.platform != "qq" or ctx.memory_context is None or ctx.memory_context.space_type != "group"
+        or (ctx.reply_reference.is_reply and ctx.reply_reference.is_to_bot)
+        or not (
+            GROUP_TRIGGER_KEYWORD_ANY in ctx.message_text
+            or ctx.message_text.lstrip().startswith(GROUP_TRIGGER_KEYWORD_START)
+        )
+    ):
+        return False
+    try:
+        return not await to_me()(ctx.bot, ctx.event, {})
+    except (AttributeError, TypeError):
+        return False
+
+
 async def _stage_understand_operation_early(ctx: TurnContext) -> bool:
     """Await enabled routing before command stages; retain the legacy shadow slot."""
     if ctx.operation_understood_early:
@@ -6962,22 +6978,14 @@ async def _stage_understand_operation(ctx: TurnContext) -> bool:
                 and not await to_me()(ctx.bot, ctx.event, {})):
             ctx.response = None
             return True
-        keyword_only_chat = False
-        if (validated.op == "chat" and "chat" in route_ops and raw is not None and validated.refers_to_pending is False
-                and not explicit_lookup_word
-                and not _is_delimited_or_quoted_explicit_add(message)
-                and all(value.startswith("frame_backstop:") for value in violations)
-                and pending_snapshot is None
-                and ctx.platform == "qq"
-                and ctx.memory_context is not None and ctx.memory_context.space_type == "group"
-                and not (ctx.reply_reference.is_reply and ctx.reply_reference.is_to_bot)
-                and (GROUP_TRIGGER_KEYWORD_ANY in ctx.message_text
-                     or ctx.message_text.lstrip().startswith(GROUP_TRIGGER_KEYWORD_START))):
-            try:
-                keyword_only_chat = not await to_me()(ctx.bot, ctx.event, {})
-            except (AttributeError, TypeError):
-                keyword_only_chat = False  # unknown addressing keeps the existing route
-        if keyword_only_chat:
+        if (
+            validated.op == "chat" and "chat" in route_ops and raw is not None and validated.refers_to_pending is False
+            and not explicit_lookup_word
+            and not _is_delimited_or_quoted_explicit_add(message)
+            and all(value.startswith("frame_backstop:") for value in violations)
+            and pending_snapshot is None
+            and await _is_qq_keyword_only_turn(ctx)
+        ):
             # Only a trigger keyword reached the bot and the model read chat: answer on the
             # tool-free conversation route, never G11 or a word-query recovery (no add card).
             return await _answer_on_chat_route(ctx, message)
@@ -7207,6 +7215,8 @@ async def _stage_understand_operation(ctx: TurnContext) -> bool:
                     else:
                         ctx.response = UnansweredChatReply("暂时没有更多信息。")
             if validated.op == "query":
+                lookup_only = validated.query_mode == "lookup"
+                explain_query = validated.query_mode == "explain"
                 inline_reading = _parse_inline_word_reading(_strip_command_message_prefixes(message).strip())
                 inline_reading_map = (
                     {inline_reading[0]: inline_reading[1]}
@@ -7218,7 +7228,7 @@ async def _stage_understand_operation(ctx: TurnContext) -> bool:
                     word for word in validated.operands
                     if (
                         _chat_routing._is_bare_word_query_target(word)
-                        if (explicit_lookup or inline_reading_map)
+                        if (lookup_only or explicit_lookup or inline_reading_map)
                         else _chat_routing._is_chat_word_query_target(word)
                     )
                 )
@@ -7249,18 +7259,29 @@ async def _stage_understand_operation(ctx: TurnContext) -> bool:
                 present_word_codes = {} if len(operands) > 1 else None
                 for word in operands:
                     reviewable = word in reviewable_words
+                    if lookup_only and len(operands) == 1 and reviewable and not inline_reading_map:
+                        replies.append(await _handle_explicit_single_word_lookup(
+                            word, ctx.platform, ctx.user_id, ctx.conv_key, ctx.space_key, ctx.owner_label,
+                        ))
+                        continue
                     replies.append(await _try_handle_simple_single_word_query(
                         word, ctx.platform, ctx.user_id, ctx.conv_key,
                         ctx.space_key, ctx.owner_label,
                         requested_reading=inline_reading_map.get(word, ""),
                         preserve_pending=True, query_only=True,
-                        _missing_words=missing_words if reviewable else None,
+                        _missing_words=missing_words if reviewable and not (lookup_only or explain_query) else None,
                         _prepared_existing_words=present_word_codes if reviewable else None,
                         _include_char_split=len(operands) == 1,
                     ))
                 if present_word_codes:
                     replies.append(already_existing_words_copy(present_word_codes))
                 missing_words = list(dict.fromkeys(missing_words))
+                if (
+                    len(missing_words) == 1 and operands == (message.strip(),)
+                    and message.lstrip().startswith(GROUP_TRIGGER_KEYWORD_START)
+                    and "chat" in route_ops and await _is_qq_keyword_only_turn(ctx)
+                ):
+                    return await _answer_on_chat_route(ctx, message, card=_author_live_card(ctx))
                 ctx.semantic_query_reply = "\n\n".join(reply for reply in replies if reply)
                 if missing_words:
                     keep_live_card = _author_live_card(ctx) is not None
@@ -7309,25 +7330,27 @@ async def _stage_understand_operation(ctx: TurnContext) -> bool:
                             **({"preserve_pending": True} if keep_live_card else {}),
                         )
                     ctx.semantic_query_candidates_prepared = True
-                query_source = re.sub(
-                    r"^(?:查询词条|查词|查询|查看|查一下|查)(?:编码|代码)?\s*[:：]?\s*", "",
-                    _strip_command_message_prefixes(message).strip(), count=1,
-                )
-                word_pattern = (
-                    "(?:" + "|".join(re.escape(word) for word in operands) + ")"
-                    if operands else ""
-                )
-                plain_lookup = bool(inline_reading_map) or (
-                    bool(word_pattern) and bool(re.fullmatch(
+                direct_lookup_reply = lookup_only
+                if not (lookup_only or explain_query):
+                    query_source = re.sub(
+                        r"^(?:查询词条|查词|查询|查看|查一下|查)(?:编码|代码)?\s*[:：]?\s*", "",
+                        _strip_command_message_prefixes(message).strip(), count=1,
+                    )
+                    word_pattern = (
+                        "(?:" + "|".join(re.escape(word) for word in operands) + ")"
+                        if operands else ""
+                    )
+                    plain_lookup = bool(word_pattern) and bool(re.fullmatch(
                         r'[\s「」“”\"\']*' + word_pattern
                         + r'(?:[\s，,、；;「」“”\"\']+' + word_pattern + r')*[\s。.!！「」“”\"\']*',
                         query_source,
                     ))
-                )
-                if ctx.semantic_query_reply and (
-                    missing_words or plain_lookup or (operands and message.strip() == " ".join(operands))
-                    or (operands and len(operands) < len(validated.operands))
-                ):
+                    direct_lookup_reply = bool(
+                        inline_reading_map or missing_words or plain_lookup
+                        or (operands and message.strip() == " ".join(operands))
+                        or (operands and len(operands) < len(validated.operands))
+                    )
+                if ctx.semantic_query_reply and direct_lookup_reply:
                     ctx.response = ServerBackedQueryReply(ctx.semantic_query_reply)
             for stage in RESPONSE_STAGES:
                 if await stage(ctx):
@@ -9594,7 +9617,13 @@ async def _stage_generate_ai_response(ctx: TurnContext) -> bool:
                 ctx.normalized_message_text, ctx.response, conversational_turn[1],
             )
         generation_failed = metrics is not None and metrics.outcome == "error" and outcome_before != "error"
-        if ctx.semantic_failure_chat_only and (not ctx.response or generation_failed):
+        if ctx.semantic_query_reply and (
+            not ctx.response or generation_failed
+            or isinstance(ctx.response, UnansweredChatReply)
+            or ctx.response == _reply_copy.INTERNAL_REPLY_FALLBACK
+        ):
+            ctx.response = ServerBackedQueryReply(ctx.semantic_query_reply)
+        elif ctx.semantic_failure_chat_only and (not ctx.response or generation_failed):
             # The released turn vetoes every write tool (G8), so "未写入" holds; never claim a misunderstood command.
             ctx.response = (
                 SEMANTIC_CONTENT_FILTER_REPLY if ctx.semantic_failure == "content_filter"

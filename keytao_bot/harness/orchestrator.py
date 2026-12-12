@@ -4255,7 +4255,7 @@ class AgentOrchestrator:
             reply = (
                 "后续操作未完成；本轮状态以服务端写入回执为准。"
                 if receipts
-                else "后续处理未能生成安全回复；本次未执行新的写入。"
+                else _reply_copy.INTERNAL_REPLY_FALLBACK
             )
         narrowed_suggestion = str(
             failure_state.get("suggestedCommand") or ""

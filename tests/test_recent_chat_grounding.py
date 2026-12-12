@@ -420,6 +420,20 @@ class RecentChatGroundingTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(outcome_add["kind"], "candidates")
         self.assertIsNotNone(replay_add.store.get_record(replay_add.author))
 
+    async def test_group_trigger_comment_misclassified_as_lookup_never_prepares_an_add(self):
+        for query_mode in ("", "discovery"):
+            with self.subTest(query_mode=query_mode):
+                replay, outcome, _gen = await self._run_turn(
+                    "键道简单", to_me=False,
+                    raw=raw_operation(
+                        op="query", operands=["键道简单"], codes=[], frame="none", query_mode=query_mode,
+                    ),
+                )
+                self.assertEqual(replay.calls, [("keytao_lookup_by_word", {"word": "键道简单"})])
+                self.assertEqual(replay.last_response, "这是离线解释。")
+                self.assertEqual(outcome["write_count"], 0)
+                self.assertIsNone(replay.store.get_record(replay.author))
+
     async def test_qq_health_reuses_watchdog_status_and_never_fabricates_group_health(self):
         """QQ health replies state only verified watchdog heartbeat scope and never guess group status."""
         from keytao_bot.utils import qq_health

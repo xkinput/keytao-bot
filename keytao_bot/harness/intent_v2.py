@@ -20,6 +20,7 @@ PLAN_OPS = (
     "swap", "delete", "recode", "reorder", "move", "batch_replace", "draft_view", "draft_submit",
     "draft_recall", "draft_clear", "draft_keep_only", "operation_recall", "clear_history",
 )
+QUERY_MODES = ("", "lookup", "discovery", "explain")
 WRITE_OPS = frozenset({
     "add", "select_candidate", "confirm", "pending_recode", "swap", "delete", "recode", "reorder",
     "move", "batch_replace", "draft_submit", "draft_recall", "draft_clear", "draft_keep_only",
@@ -112,6 +113,7 @@ def interpretation_schema(op_enum: Sequence[str], frame_enum: Sequence[str]) -> 
         "operands": {"type": "array", "items": {"type": "string"}},
         "codes": {"type": "array", "items": {"type": "string"}},
         "code_selector": {"type": "string"},
+        "query_mode": {"type": "string", "enum": list(QUERY_MODES)},
         "submit_after": {"type": "boolean"},
         "refers_to_pending": {"type": "boolean"},
         "frame": {"type": "string", "enum": sorted(frame_enum)},

@@ -21,6 +21,7 @@ class OperationRequest:
     source: str = "none"
     relation: str = ""
     code_selector: str = ""
+    query_mode: str = ""
 
 
 def understand_message(

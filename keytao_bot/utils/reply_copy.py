@@ -4,6 +4,9 @@ import re
 import unicodedata
 
 
+INTERNAL_REPLY_FALLBACK = "后续处理未能生成安全回复；本次未执行新的写入。"
+
+
 WORD_CARD_HEADER_RE = re.compile(
     r"(?m)^\s*(?:词库暂无收录)?「(?P<word>[^「」\r\n]{1,128})」"
     r"(?:未收录[:：][^\n]*|词库里还没有，要加入吗？[^\n]*|(?:候选编码)?[:：]\s*$|已在词库[（(][^\n]*)"

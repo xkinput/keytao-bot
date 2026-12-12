@@ -194,6 +194,68 @@ class SemanticQueryRouteTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("jjuu", ctx.response)
         self.assertIsNone(self.store.get_record(self.author))
 
+    async def test_semantic_lookup_answers_single_character_without_a_second_model_call(self):
+        record, original, _prompt = self.ticket(self.author)
+        self.tool.side_effect = [
+            json.dumps({
+                "success": True, "phrases": [{"word": "辫", "code": "bbau", "type": "Single"}],
+            }),
+            json.dumps({"success": False}),
+        ] * 3
+        for message in ("查字  辫", "辫字怎么打", "能把辫的编码发我吗？"):
+            with self.subTest(message=message):
+                for mock in (self.client.create, self.tool, self.finish, self.remember, self.main):
+                    mock.reset_mock()
+                self.set_model(operands=("辫",), query_mode="lookup")
+                ctx = self.context(message)
+                await self.assert_finished(ctx)
+                self.assertEqual(ctx.response, "「辫」已在词库（bbau）。")
+                self.assertEqual(
+                    [(call.args[0], call.args[1]) for call in self.tool.await_args_list],
+                    [("keytao_lookup_by_word", {"word": "辫"}), ("keytao_encode", {"word": "辫"})],
+                )
+                self.client.create.assert_awaited_once()
+                self.main.assert_not_awaited()
+                self.assert_preserved(self.author, record, original)
+
+    async def test_semantic_lookup_miss_returns_reference_code_without_add_review(self):
+        record, original, _prompt = self.ticket(self.author)
+        self.candidate_codes["辫"] = "bbau"
+
+        async def lookup_with_encode(name, *args, **kwargs):
+            if name == "keytao_encode":
+                return json.dumps({"success": True, "candidateCodes": ["bbau"]})
+            return await self.lookup(name, *args, **kwargs)
+
+        self.tool.side_effect = lookup_with_encode
+        self.set_model(operands=("辫",), query_mode="lookup")
+        ctx = self.context("辫字怎么打")
+        await self.assert_finished(ctx)
+        self.assertIn("「辫」未在词库中找到", ctx.response)
+        self.assertIn("bbau", ctx.response)
+        self.assertEqual(
+            [call.args[0] for call in self.tool.await_args_list],
+            ["keytao_lookup_by_word", "keytao_encode"],
+        )
+        self.main.assert_not_awaited()
+        self.assert_preserved(self.author, record, original)
+
+    async def test_filtered_explanation_preserves_verified_lookup(self):
+        self.main.return_value = "后续处理未能生成安全回复；本次未执行新的写入。"
+        for message, query_mode in (
+            ("积极的编码是什么，为什么这么打？", "explain"),
+            ("积极怎么打", ""),
+        ):
+            with self.subTest(query_mode=query_mode):
+                for mock in (self.tool, self.finish, self.remember, self.main):
+                    mock.reset_mock()
+                self.set_model(operands=("积极",), query_mode=query_mode)
+                ctx = self.context(message)
+                await self.assert_finished(ctx)
+                self.assert_main(message, "积极", "jjuu")
+                self.assertEqual(ctx.response, "「积极」已在词库（jjuu）。")
+                self.assertIsNone(self.store.get_record(self.author))
+
     async def test_natural_frequency_comparison_reads_local_evidence_before_model(self):
         from keytao_bot.utils.commonness_query import parse_commonness_query
 

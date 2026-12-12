@@ -205,6 +205,7 @@ class PlanSchemaTests(unittest.TestCase):
         self.assertEqual(set(intent_v2.PLAN_OPS), OP_ENUM - {"other"})
         schema = intent_v2.interpretation_schema(OP_ENUM, {"direct"})
         self.assertNotIn("needs_confirmation", schema["properties"])
+        self.assertEqual(schema["properties"]["query_mode"]["enum"], ["", "lookup", "discovery", "explain"])
         self.assertEqual(set(schema["required"]), set(schema["properties"]) - {"operations"})
         op_schema = schema["properties"]["operations"]["items"]
         self.assertEqual(op_schema["required"], ["op"])
@@ -776,7 +777,7 @@ class VerifierBatchE1Tests(unittest.TestCase):
 class PromptAndSchemaBatchE2Tests(unittest.IsolatedAsyncioTestCase):
     def test_system_prompt_sha256_and_addendum_budget(self):
         digest = hashlib.sha256(SYSTEM_PROMPT.encode("utf-8")).hexdigest()
-        self.assertTrue(digest.startswith("5ef41f85"), digest)
+        self.assertTrue(digest.startswith("ac5c943e"), digest)
         self.assertLess(len(intent_v2.PROMPT_ADDENDUM), 1000)
         self.assertNotIn("needs_confirmation", intent_v2.PROMPT_ADDENDUM)
         self.assertIn("candidate_index=null", intent_v2.PROMPT_ADDENDUM)
