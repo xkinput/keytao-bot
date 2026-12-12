@@ -19,13 +19,43 @@ class SemanticSwapConfirmationTests(unittest.IsolatedAsyncioTestCase):
         author = ConversationAddress.group("qq", "semantic-swap-group", "swap-author")
         other = ConversationAddress.group("qq", "semantic-swap-group", "other-user")
 
-        for second_code in ("wj", "wja"):
-            with self.subTest(second_code=second_code):
+        code_exchange = "帮我把午时跟务实的码对调"
+        possessive_code_exchange = "把午时的编码和务实的编码互换"
+        quoted_code_exchange = "互换 “党风廉政建设” 和 “淡了” 的编码"
+        same_code_order_exchange = "调换「午时」和「务实」的顺序"
+        annotated_same_code_exchange = "调换「午时 wj」和「务实 wj」的顺序"
+        order_exchange = "喵喵 调换 “党风廉政建设” 和 “淡了” 的顺序"
+        plain_order_exchange = "调换 党风廉政建设 和 淡了"
+        annotated_order_exchange = "调换「党风廉政建设 dfle」和「淡了 dflea」的顺序"
+        order_pair = ("党风廉政建设", "淡了")
+        order_codes = ("dfle", "dflea")
+        cases = (
+            (code_exchange, "swap", ("午时", "务实"), ("wj", "wj")),
+            (code_exchange, "swap", ("午时", "务实"), ("wj", "wja")),
+            (possessive_code_exchange, "swap", ("午时", "务实"), ("wj", "wja")),
+            (same_code_order_exchange, "swap", ("午时", "务实"), ("wj", "wj")),
+            (annotated_same_code_exchange, "reorder", ("午时", "务实"), ("wj", "wj")),
+            (quoted_code_exchange, "swap", order_pair, order_codes),
+            (order_exchange, "swap", order_pair, order_codes),
+            (order_exchange, "reorder", order_pair, order_codes),
+            (plain_order_exchange, "reorder", order_pair, order_codes),
+            (annotated_order_exchange, "reorder", order_pair, order_codes),
+        )
+        for message, model_op, pair, current_codes in cases:
+            with self.subTest(message=message, model_op=model_op, current_codes=current_codes):
                 store = MemoryConversationStateStore()
+                weights = (100, 100) if message == same_code_order_exchange else (100, 101)
                 rows = [
-                    {"word": "午时", "code": "wj", "type": "Phrase", "weight": 100},
-                    {"word": "务实", "code": second_code, "type": "Phrase", "weight": 101},
+                    {"word": word, "code": code, "type": "Phrase", "weight": weight}
+                    for word, code, weight in zip(pair, current_codes, weights)
                 ]
+                if current_codes == ("wj", "wj"):
+                    rows.append({"word": "我家", "code": "wj", "type": "Phrase", "weight": 102})
+                candidate_chains = {
+                    "午时": ["wj", "wja"], "务实": ["wj", "wja"],
+                    "党风廉政建设": ["dfle", "dflei", "dfleiu"],
+                    "淡了": ["dfle", "dflea", "dfleaa"],
+                }
                 snapshot = {"success": True, "batchId": "", "contentVersion": 0, "items": []}
                 write = AsyncMock(side_effect=AssertionError("swap wrote before author confirmation"))
                 preview = AsyncMock(return_value={
@@ -70,15 +100,16 @@ class SemanticSwapConfirmationTests(unittest.IsolatedAsyncioTestCase):
 
                 ctx = chat.TurnContext(
                     bot=None, event=None, platform="qq", user_id=author.actor_id,
-                    normalized_message_text="帮我把午时跟务实的码对调",
+                    normalized_message_text=message,
                     conv_key=author, space_key=author.space_key, owner_label="Author",
                 )
                 client = FakeClient(json.dumps(raw_operation(
-                    op="swap", operands=["午时", "务实"], codes=[],
+                    op=model_op, operands=list(pair), codes=[],
                 )))
                 with (
                     patch.dict(os.environ, {
-                        "KEYTAO_SEMANTIC_ROUTE_OPS": "swap", "KEYTAO_SEMANTIC_SHADOW": "0",
+                        "KEYTAO_SEMANTIC_ROUTE_OPS": "swap,reorder,direct_exec",
+                        "KEYTAO_SEMANTIC_SHADOW": "0",
                     }),
                     patch.object(chat, "AsyncOpenAI", return_value=client),
                     patch.object(chat, "conversation_state_store", store),
@@ -88,9 +119,12 @@ class SemanticSwapConfirmationTests(unittest.IsolatedAsyncioTestCase):
                     patch.object(tools, "_lookup_words_raw", side_effect=words),
                     patch.object(tools, "_lookup_codes_raw", side_effect=codes),
                     patch.object(tools, "keytao_list_draft_items", AsyncMock(return_value=snapshot)),
-                    patch.object(tools, "_fetch_encode_candidates", AsyncMock(return_value={
-                        "success": True, "candidateCodes": ["wj", "wja"],
-                    })),
+                    patch.object(tools, "_fetch_encode_candidates", AsyncMock(
+                        side_effect=lambda word, *_: {"success": True, "candidateCodes": candidate_chains[word]},
+                    )),
+                    patch.object(tools, "_validate_ranked_explicit_destination", AsyncMock(return_value={
+                        "success": True, "pinyin": "dang feng lian zheng jian she", "manualReason": "形码 a 未能核验",
+                    })) as explicit_destination,
                     patch.object(tools, "_keytao_strict_batch_add_to_draft", side_effect=strict),
                 ):
                     self.assertTrue(await chat._stage_understand_operation(ctx))
@@ -111,8 +145,34 @@ class SemanticSwapConfirmationTests(unittest.IsolatedAsyncioTestCase):
                     self.assertTrue(commands.server_warning_ticket_is_complete(record.state))
                     self.assertEqual(len(record.state.args["confirmed_plan_digest"]), 64)
                     self.assertIn("确认", ctx.response)
-                    self.assertIn("午时", ctx.response)
-                    self.assertIn("务实", ctx.response)
+                    for word in pair:
+                        self.assertIn(word, ctx.response)
+                    rewrites_codes = message in {order_exchange, plain_order_exchange, annotated_order_exchange}
+                    if rewrites_codes:
+                        plan = record.state.args["_pending_display"]["shiftPlan"]
+                        self.assertEqual(
+                            [(entry["word"], entry["code"], entry["weight"]) for entry in plan["proposedState"]],
+                            [("淡了", "dfle", 101), ("党风廉政建设", "dflei", 100)],
+                        )
+                        self.assertIn("淡了 > 党风廉政建设", ctx.response)
+                        explicit_destination.assert_not_awaited()
+                    elif message == quoted_code_exchange:
+                        self.assertEqual(shift_calls[0]["expected_codes"], ["dflea", "dfle"])
+                        explicit_destination.assert_awaited_once_with("党风廉政建设", "Phrase", "dflea")
+                    elif message == possessive_code_exchange:
+                        self.assertEqual(shift_calls[0]["expected_codes"], ["wja", "wj"])
+                    elif message == same_code_order_exchange:
+                        plan = record.state.args["_pending_display"]["shiftPlan"]
+                        self.assertEqual(
+                            [(entry["word"], entry["code"], entry["weight"]) for entry in plan["proposedState"]],
+                            [("午时", "wj", 100), ("务实", "wj", 101), ("我家", "wj", 102)],
+                        )
+                    elif current_codes == ("wj", "wj"):
+                        plan = record.state.args["_pending_display"]["shiftPlan"]
+                        self.assertEqual(
+                            [(entry["word"], entry["code"], entry["weight"]) for entry in plan["proposedState"]],
+                            [("务实", "wj", 100), ("午时", "wj", 101), ("我家", "wj", 102)],
+                        )
 
                     dispatch_count = dispatch.await_count
                     self.assertIsNone(store.get_record(other))
@@ -140,6 +200,15 @@ class SemanticSwapConfirmationTests(unittest.IsolatedAsyncioTestCase):
                     )
                     self.assertNotEqual(unrelated.intent, "pending_confirm")
                     write.assert_not_awaited()
+                    if rewrites_codes:
+                        candidate_chains["党风廉政建设"] = ["dfle", "dfleiu"]
+                        stale = await commands.handle_pending_message_core(
+                            "确认", "qq", author.actor_id, author,
+                            history=[{"role": "assistant", "content": ctx.response}],
+                            space_key=author.space_key, allow_intent_model=False,
+                        )
+                        self.assertIn("旧确认已失效", stale)
+                        write.assert_not_awaited()
 
 
 if __name__ == "__main__":

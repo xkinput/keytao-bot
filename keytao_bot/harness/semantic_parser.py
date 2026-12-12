@@ -28,7 +28,7 @@ from .authorization_grammar import (
     parse_standalone_shift,
 )
 from .intent_v2 import QUERY_MODES
-from .operation_request import OperationRequest
+from .operation_request import OperationRequest, understand_message
 from .state import PendingAddWord
 from ..plugins.chat_routing import (
     _load_json_object_from_model_text,
@@ -94,7 +94,7 @@ select_candidate: answer a pending ticket by selecting an index, code, or explic
 confirm: bare assent to a pending ticket or plan, including 加入/好/确认/加入并提交/确认并提交 without a new selection.
 cancel: decline or cancel the pending ticket.
 pending_recode: request a different code for the pending ticket (换码/换一个码).
-swap: swap two existing entries' codes, positions or priority.
+swap: exchange the order of two existing entries (调换「A」和「B」的顺序, A和B互换位置) or explicitly exchange their codes. List the two operands. Leave codes empty unless the sender wrote codes.
 delete: delete an existing entry.
 recode: change an existing entry to a different code.
 修改编码: X为C，Y为D means multiple recodes: operands [X, Y], codes [C, D], in the same order.
@@ -524,6 +524,16 @@ def validate_operation(
         frame = _backstop_frame(message, op)
         if frame != "direct":
             violations.append(f"frame_backstop:{frame}")
+    literal = (
+        understand_message(message, pending_state)
+        if op in {"reorder", "swap"} and frame == "direct"
+        else None
+    )
+    if literal is not None and (
+        (op == "reorder" and literal.op == "swap") or literal.relation == "exchange_order"
+    ):
+        op, relation = literal.op, literal.relation
+        raw = {**raw, "operands": list(literal.operands), "codes": list(literal.codes), "submit_after": False}
     if frame == "direct" and op in {"delete", "recode", "add"}:
         source = re.sub(r"^\s*@?喵喵[\s，,:：]*", "", message, count=1).strip()
         same_word = _SAME_WORD_RECODE_RE.fullmatch(source)
@@ -635,6 +645,8 @@ def validate_operation(
     if op == "swap" and (len(operands) != 2 or len(set(operands)) != 2):
         op = "none"
         violations.append("swap_arity")
+    if op == "swap" and literal is not None and set(operands) == set(literal.operands):
+        relation = literal.relation if literal.op == "swap" else ""
     code_selector = raw.get("code_selector") or ""
     if code_selector not in ("", "fly_key") or code_selector and (
         op != "add" or len(operands) != 1 or raw.get("codes") or "飞键" not in text

@@ -121,7 +121,7 @@ class SemanticPendingTests(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(await self.chat._stage_understand_operation_early(self.ctx))
         swap.assert_awaited_once_with(
             "午时", "务实", "qq", self.author.actor_id,
-            self.author.space_key, "Offline owner",
+            self.author.space_key, "Offline owner", exchange_codes=False,
         )
         self.assertFalse(self.ctx.released_pending_turn)
         self.assertEqual(self.ctx.response, "offline sealed swap plan")
@@ -138,6 +138,14 @@ class SemanticPendingTests(unittest.IsolatedAsyncioTestCase):
                     "午时": {"word": "午时", "code": "wj", "type": "Phrase", "weight": 100},
                     "务实": {"word": "务实", "code": other_code, "type": "Phrase", "weight": 101},
                 }
+                tool_results = {
+                    "keytao_lookup_by_words_batch": {"success": True, "results": [
+                        {"word": word, "phrases": [row]} for word, row in rows.items()
+                    ]},
+                    "keytao_list_draft_items": {"success": True, "contentVersion": 0, "items": []},
+                    "keytao_lookup_by_code": {"success": True, "phrases": list(rows.values())},
+                }
+
                 async def seal(*args, **kwargs):
                     self.assertTrue(self.store.set(self.author, PendingToolConfirm(
                         "keytao_shift_phrase_code", {"word": "午时", "target_code": "wj"},
@@ -147,12 +155,19 @@ class SemanticPendingTests(unittest.IsolatedAsyncioTestCase):
                 execute = AsyncMock(side_effect=seal)
                 with (
                     patch.object(self.commands, "_load_merged_word_entries", AsyncMock(return_value=rows)),
+                    patch.object(self.commands, "call_tool_function", AsyncMock(
+                        side_effect=lambda name, *_: json.dumps(tool_results[name]),
+                    )),
                     patch.object(self.commands, "_execute_shift_to_code", execute),
                 ):
                     self.assertTrue(await self.chat._stage_understand_operation_early(self.ctx))
                 self.assertEqual(self.ctx.response, "offline sealed swap plan")
                 execute.assert_awaited_once()
-                self.assertEqual(execute.await_args.kwargs["expected_codes"], [other_code, "wj"])
+                if other_code == "wj":
+                    self.assertEqual(execute.await_args.kwargs["expected_codes"], ["wj", "wj"])
+                else:
+                    self.assertNotIn("expected_codes", execute.await_args.kwargs)
+                    self.assertEqual(execute.await_args.kwargs["ordered_words"], ["务实", "午时"])
                 self.assertIsNot(self.store.get_record(self.author), record)
                 self.assertEqual(self.store.get(self.author).function_name, "keytao_shift_phrase_code")
 
@@ -169,6 +184,7 @@ class SemanticPendingTests(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(await self.chat._stage_understand_operation_early(self.ctx))
         swap.assert_awaited_once_with(
             "午时", "务实", "qq", self.author.actor_id, self.author.space_key, "Offline owner",
+            exchange_codes=False,
         )
         self.assertFalse(self.ctx.semantic_pending_released)
 

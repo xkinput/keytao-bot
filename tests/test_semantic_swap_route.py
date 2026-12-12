@@ -95,9 +95,11 @@ class SemanticSwapRouteTests(unittest.IsolatedAsyncioTestCase):
         })
 
     def assert_swap(self):
+        exchange_codes = self.ctx.normalized_message_text == "帮我把午时跟务实的码对调"
         self.swap.assert_awaited_once_with(
             "午时", "务实", "qq", self.ctx.user_id,
             self.ctx.space_key, self.ctx.owner_label,
+            exchange_codes=exchange_codes,
         )
         self.assertEqual(self.ctx.response, "sealed swap preview")
         self.assertIsNone(self.ctx.scoped_pending_response)
@@ -122,7 +124,8 @@ class SemanticSwapRouteTests(unittest.IsolatedAsyncioTestCase):
                 fast = understand_message(message)
                 self.assertEqual(fast.op, "swap")
                 if message == "帮我把午时跟务实的码对调":
-                    self.assertEqual(fast.operands, ("午时", "务实的码"))
+                    self.assertEqual(fast.operands, ("午时", "务实"))
+                    self.assertEqual(fast.relation, "exchange_codes")
                 self.assertTrue(await self.chat._stage_understand_operation(self.ctx))
                 self.assert_swap()
                 self.client.create.assert_awaited_once()
@@ -357,12 +360,13 @@ class SemanticSwapRouteTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(response, "sealed swap preview")
         self.swap.assert_awaited_once_with(
             "午时", "务实", "qq", self.ctx.user_id, self.ctx.space_key, self.ctx.owner_label,
+            exchange_codes=False,
         )
         self.finish.assert_not_awaited()
 
     async def test_legacy_regex_gate_still_requires_matching_intent_and_words(self):
         for message, intent in (
-            (self.ctx.normalized_message_text, self.chat.MessageCommandIntent(intent="entry_swap", keep_words=("午时", "务实"))),
+            (self.ctx.normalized_message_text, self.chat.MessageCommandIntent(intent="entry_swap", keep_words=("午时", "务实的码"))),
             ("调整调换 午时 和 务实 词条", self.chat.MessageCommandIntent(intent="none")),
             ("调整调换 午时 和 务实 词条", self.chat.MessageCommandIntent(intent="entry_swap", keep_words=("务实", "午时"))),
         ):

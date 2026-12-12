@@ -9166,10 +9166,8 @@ class EntrySwapHandlerTests(unittest.IsolatedAsyncioTestCase):
             None,
             "",
             ordered_words=["冒菜", "茂才"],
-            listed_words=["冒菜", "茂才"],
-            expected_codes=["mzch", "mzchi"],
             expected_weights=[100, 100],
-            evidence_lines=["按本轮指令互换这两个词的现有编码和权重"],
+            evidence_lines=["调换后顺序：冒菜 > 茂才（按各词候选链重新编码）"],
         )
 
     async def test_ambiguous_word_never_reaches_ring_shift(self) -> None:
@@ -9224,23 +9222,26 @@ class EntrySwapHandlerTests(unittest.IsolatedAsyncioTestCase):
         from keytao_bot.plugins import chat_commands
         from keytao_bot.plugins.chat_routing import MessageCommandIntent
 
-        merged = {
-            "火锅": {
-                "word": "火锅", "code": "mkdr", "type": "Phrase",
-                "weight": 101, "source": "live",
-            },
-            "电脑": {
-                "word": "电脑", "code": "mkdr", "type": "Phrase",
-                "weight": 103, "source": "draft", "draftId": 44,
+        live = {"word": "火锅", "code": "mkdr", "type": "Phrase", "weight": 101}
+        tool_results = {
+            "keytao_lookup_by_words_batch": {"success": True, "results": [
+                {"word": "火锅", "phrases": [live]}, {"word": "电脑", "phrases": []},
+            ]},
+            "keytao_lookup_by_code": {"success": True, "phrases": [live]},
+            "keytao_list_draft_items": {
+                "success": True, "batchId": "priority-draft", "contentVersion": 1, "items": [{
+                    "id": 44, "action": "Create", "word": "电脑", "code": "mkdr",
+                    "type": "Phrase", "weight": 103,
+                }],
             },
         }
         shift = AsyncMock(return_value="priority swap plan")
         with (
             patch.object(
                 chat_commands,
-                "_load_merged_word_entries",
-                AsyncMock(return_value=merged),
-            ) as load,
+                "call_tool_function",
+                AsyncMock(side_effect=lambda name, *_: json.dumps(tool_results[name])),
+            ),
             patch.object(chat_commands, "_execute_shift_to_code", shift),
         ):
             result = await chat_commands._try_handle_entry_swap_command(
@@ -9257,20 +9258,13 @@ class EntrySwapHandlerTests(unittest.IsolatedAsyncioTestCase):
             )
 
         self.assertEqual(result, "priority swap plan")
-        load.assert_awaited_once_with(("火锅", "电脑"), "qq", "priority-owner")
-        shift.assert_awaited_once_with(
-            "火锅",
-            "mkdr",
-            "qq",
-            "priority-owner",
-            None,
-            "",
-            ordered_words=["火锅", "电脑"],
-            listed_words=["火锅", "电脑"],
-            expected_codes=["mkdr", "mkdr"],
-            expected_weights=[103, 101],
-            evidence_lines=["按本轮指令互换这两个词的现有优先级"],
-        )
+        shift.assert_awaited_once()
+        self.assertEqual(shift.await_args.args, ("电脑", "mkdr", "qq", "priority-owner", None, ""))
+        options = shift.await_args.kwargs
+        self.assertEqual(options["ordered_words"], ["电脑", "火锅"])
+        self.assertEqual(options["listed_words"], ["火锅", "电脑"])
+        self.assertEqual(options["expected_codes"], ["mkdr", "mkdr"])
+        self.assertEqual(options["expected_weights"], [101, 103])
 
 
 class DictionaryDeleteAndMovePlanHandlerTests(unittest.IsolatedAsyncioTestCase):
@@ -9915,26 +9909,35 @@ class ShiftAuthorizationTests(unittest.IsolatedAsyncioTestCase):
                 self.assertTrue(blocked.get("policyBlocked"), blocked)
         self.assertEqual(len(self.calls), 1)
 
-    async def test_pair_swap_binds_both_server_resolved_codes(self) -> None:
+    async def test_pair_swap_binds_counterpart_code_only_for_explicit_code_exchange(self) -> None:
         lookup_codes = {
             "冒菜": frozenset({"mzchi"}),
             "茂才": frozenset({"mzch"}),
         }
-        allowed = await self._shift(
+        positional_swap = await self._shift(
             "冒菜和茂才换个位置",
+            word="冒菜",
+            code="mzch",
+            trusted_word_lookup_codes_by_word=lookup_codes,
+        )
+        self.assertTrue(positional_swap.get("policyBlocked"), positional_swap)
+
+        message = "冒菜和茂才的编码互换"
+        allowed = await self._shift(
+            message,
             word="冒菜",
             code="mzch",
             trusted_word_lookup_codes_by_word=lookup_codes,
         )
         self.assertTrue(allowed.get("success"), allowed)
         reversed_subject = await self._shift(
-            "冒菜和茂才换个位置",
+            message,
             word="茂才",
             code="mzchi",
             trusted_word_lookup_codes_by_word=lookup_codes,
         )
         untrusted_code = await self._shift(
-            "冒菜和茂才换个位置",
+            message,
             word="冒菜",
             code="fake",
             trusted_word_lookup_codes_by_word=lookup_codes,

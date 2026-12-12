@@ -603,6 +603,8 @@ def render_understood_command(request) -> str:
     elif op == "reorder":
         if request.relation == "explicit_order" and len(words) >= 2 and not codes:
             command = "重新排序为 " + " > ".join(words)
+        elif request.relation == "exchange_order" and len(words) == len(codes) == 2:
+            command = f"调换「{words[0]} {codes[0]}」和「{words[1]} {codes[1]}」的顺序"
         elif len(words) == 2 and len(codes) in {0, 2}:
             entries = [f"{word} {codes[index]}" if codes else word for index, word in enumerate(words)]
             command = f"{entries[0]} 优先于 {entries[1]}"

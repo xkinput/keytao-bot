@@ -827,10 +827,11 @@ class PendingPositionalAdd:
 
 @dataclass(frozen=True)
 class EntrySwapCommand:
-    """Two literal entries whose server-resolved codes should be exchanged."""
+    """Two literal entries to reorder or explicitly exchange codes."""
 
     first_word: str
     second_word: str
+    exchange_codes: bool = False
 
 
 @dataclass(frozen=True)
@@ -1030,11 +1031,12 @@ def parse_pending_positional_add(message: str) -> Optional[PendingPositionalAdd]
 _ENTRY_SWAP_WHOLE_RE = re.compile(
     rf"^{_COMMAND_PREFIX_PATTERN}(?:把|将)?\s*"
     r"[「“]?(?P<first>[\u3400-\u9fff]{1,16}?)[」”]?\s*"
+    r"(?:的\s*(?P<first_code_subject>编码|码位|码))?\s*"
     r"(?:和|与|跟|、)\s*"
     r"[「“]?(?P<second>[\u3400-\u9fff]{1,16}?)[」”]?\s*"
-    r"(?:(?:的\s*|\s+)(?:编码|码位|位置|顺序|优先级))?\s*"
+    r"(?:(?:的\s*|\s+)(?P<subject>编码|码位|码|位置|顺序|优先级))?\s*"
     r"(?:互换(?:一下)?位置|换(?:个|一下)?位置|位置(?:互换|对调)|"
-    r"(?:调换|对换|对调|互换|交换|换)(?:一下)?(?:位置|顺序|编码)?)"
+    r"(?:调换|对换|对调|互换|交换|换)(?:一下)?(?P<destination>位置|顺序|编码)?)"
     r"(?:吧|啦|了)?$"
 )
 _ENTRY_PRIORITY_SWAP_WHOLE_RE = re.compile(
@@ -1052,18 +1054,25 @@ _ENTRY_PRIORITY_SWAP_PREFIX_RE = re.compile(
     r"的?(?:优先级|优先顺序)(?:吧|啦|了)?$"
 )
 _ENTRY_CODE_SWAP_VERB_PATTERN = r"(?:(?:调换|对换|对调|互换|交换)(?:一下)?|换一下)"
+_ENTRY_SWAP_HAN_WORD = r"[\u3400-\u9fff]{1,16}"
+_ENTRY_SWAP_QUOTED_WORD_RE = re.compile(
+    rf'''(?:“\s*{_ENTRY_SWAP_HAN_WORD}\s*”|"\s*{_ENTRY_SWAP_HAN_WORD}\s*"|'''
+    rf"""‘\s*{_ENTRY_SWAP_HAN_WORD}\s*’|'\s*{_ENTRY_SWAP_HAN_WORD}\s*'|『\s*{_ENTRY_SWAP_HAN_WORD}\s*』)"""
+)
 _ENTRY_SPACE_SWAP_PREFIX_RE = re.compile(
     rf"^{_COMMAND_PREFIX_PATTERN}{_ENTRY_CODE_SWAP_VERB_PATTERN}\s*"
     r"[「“]?(?P<first>[\u3400-\u9fff]{1,16}?)[」”]?\s+"
     r"[「“]?(?P<second>[\u3400-\u9fff]{1,16}?)[」”]?\s*"
-    r"(?:吧|啦|了)?$"
+    r"(?:吧|啦|(?<=[」”\s])了)?$"
 )
 _ENTRY_CODE_SWAP_PREFIX_RE = re.compile(
     rf"^{_COMMAND_PREFIX_PATTERN}(?:调整)?{_ENTRY_CODE_SWAP_VERB_PATTERN}\s*(?:把|将)?\s*"
     r"[「“]?(?P<first>[\u3400-\u9fff]{1,16}?)[」”]?\s*"
+    r"(?:的\s*(?P<first_code_subject>编码|码位|码))?\s*"
     r"(?:和|与|跟|、)\s*"
     r"[「“]?(?P<second>[\u3400-\u9fff]{1,16}?)[」”]?\s*"
-    r"(?:的\s*)?(?:编码|码位|位置|顺序|优先级|词条)?(?:吧|啦|了)?$"
+    r"(?:(?:(?P<short_code_subject>的\s*码)|(?:的\s*)?(?P<subject>编码|码位|位置|顺序|优先级|词条))"
+    r"(?:吧|啦|了)?|吧|啦|(?<=[」”\s])了)?$"
 )
 _ENTRY_CODE_SWAP_SUFFIX_RE = re.compile(
     rf"^{_COMMAND_PREFIX_PATTERN}(?:把|将)?\s*"
@@ -1211,10 +1220,14 @@ _CHINESE_COUNT_VALUES = {
 }
 
 
-def _safe_whole_entry_command_source(message: str) -> str:
+def _safe_whole_entry_command_source(message: str, *, normalize_swap_quotes: bool = False) -> str:
     source = _LEADING_MENTION_RE.sub(
         "", trusted_mutation_source(message), count=1
     ).strip()
+    if normalize_swap_quotes:
+        source = _ENTRY_SWAP_QUOTED_WORD_RE.sub(
+            lambda quoted: f"「{quoted.group(0)[1:-1].strip()}」", source,
+        )
     if (
         not source
         or veto_on_match("G3.whole_entry_command", r"[?？\"'“”‘’『』]", source)
@@ -1230,7 +1243,7 @@ def _safe_whole_entry_command_source(message: str) -> str:
 
 def parse_entry_swap(message: str) -> Optional[EntrySwapCommand]:
     """Parse one positive whole-message pair swap."""
-    source = _safe_whole_entry_command_source(message)
+    source = _safe_whole_entry_command_source(message, normalize_swap_quotes=True)
     if not source or _QUESTION_RE.search(source):
         return None
     match = (
@@ -1245,11 +1258,15 @@ def parse_entry_swap(message: str) -> Optional[EntrySwapCommand]:
         return None
     first = match.group("first").strip()
     second = match.group("second").strip()
-    return (
-        EntrySwapCommand(first, second)
-        if first and second and first != second
-        else None
+    groups = match.groupdict()
+    exchange_codes = (
+        match.re is _ENTRY_CODE_SWAP_SUFFIX_RE
+        or groups.get("first_code_subject") is not None
+        or groups.get("short_code_subject") is not None
+        or groups.get("subject") in {"编码", "码位", "码"}
+        or groups.get("destination") in {"编码", "码位", "码"}
     )
+    return EntrySwapCommand(first, second, exchange_codes) if first and second and first != second else None
 
 
 def parse_dictionary_delete_command(
@@ -6371,7 +6388,7 @@ def _validate_current_message_binding(
         lookup_codes = context.trusted_word_lookup_codes_by_word or {}
         swap = parse_entry_swap(raw_message)
         swap_bound = False
-        if swap is not None and word == swap.first_word:
+        if swap is not None and swap.exchange_codes and word == swap.first_word:
             first_codes = lookup_codes.get(swap.first_word, frozenset())
             second_codes = lookup_codes.get(swap.second_word, frozenset())
             swap_bound = bool(

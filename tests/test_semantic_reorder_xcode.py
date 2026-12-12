@@ -135,14 +135,14 @@ class SemanticReorderXcodeTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(args["word"], "前摇")
         self.assertEqual(args["target_code"], "qmyz")
         self.assertEqual(args["ordered_words"], ["前摇", "前要"])
-        self.assertEqual(args["expected_codes"], ["qmyz", "qmyzo"])
-        self.assertEqual(args["expected_weights"], [100, 101])
+        self.assertNotIn("expected_codes", args)
+        self.assertEqual(args["expected_weights"], [101, 100])
         for value in ("前摇", "前要", "qmyz", "qmyzo", "https://offline.invalid/draft/offline-batch"):
             self.assertIn(value, response)
         self.assertNotIn("回复「确认」", response)
         self.assertIsNone(self.store.get_record(self.author), response)
 
-    async def test_production_direct_reorder_swaps_exact_codes_once_with_receipt_and_no_ticket(self):
+    async def test_production_direct_reorder_uses_own_candidate_codes_once_with_receipt(self):
         self.assert_swap_write(await self.stage())
 
     async def test_reorder_plan_keeps_the_validated_direction_without_a_second_lookup(self):
@@ -189,7 +189,8 @@ class SemanticReorderXcodeTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(record.state.confirmation_source, "server_warning")
         self.assertTrue(self.commands.server_warning_ticket_is_complete(record.state))
         self.assertEqual(record.state.args["ordered_words"], ["前摇", "前要"])
-        self.assertEqual(record.state.args["expected_codes"], ["qmyz", "qmyzo"])
+        self.assertNotIn("expected_codes", record.state.args)
+        self.assertEqual(record.state.args["expected_weights"], [101, 100])
         self.assertIn("确认", response)
 
     async def test_dispatcher_without_direct_context_seals_native_swap_ticket(self):

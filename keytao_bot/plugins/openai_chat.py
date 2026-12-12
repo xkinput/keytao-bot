@@ -7586,6 +7586,7 @@ async def _stage_understand_operation(ctx: TurnContext) -> bool:
                         *resolved.operands, ctx.platform, ctx.user_id,
                         ctx.space_key, ctx.owner_label,
                         **({"keep_card": True} if question_card is not None else {}),
+                        exchange_codes=resolved.relation == "exchange_codes",
                     )
                     if swappable else None
                 )

@@ -41,7 +41,10 @@ def understand_message(
         return OperationRequest()
     command = grammar.parse_entry_swap(message)
     if command is not None:
-        return matched("parse_entry_swap", "swap", (command.first_word, command.second_word))
+        return matched(
+            "parse_entry_swap", "swap", (command.first_word, command.second_word),
+            relation="exchange_codes" if command.exchange_codes else "",
+        )
     command = grammar.parse_dictionary_delete_command(message)
     if command is not None:
         return matched("parse_dictionary_delete_command", "delete", (command.word,), (command.code,))
@@ -57,7 +60,14 @@ def understand_message(
         )
     command = parse_same_code_reorder(message)
     if command is not None:
-        return matched("parse_same_code_reorder", "reorder", (command.first_word, command.second_word), (command.first_code, command.second_code))
+        words = (command.first_word, command.second_word)
+        codes = (command.first_code, command.second_code)
+        if command.swap and not any(codes):
+            return matched("parse_same_code_reorder", "swap", words)
+        return matched(
+            "parse_same_code_reorder", "reorder", words, codes,
+            relation="exchange_order" if command.swap and all(codes) else "",
+        )
     command = routing._parse_explicit_order_reorder_command(message)
     if command is not None:
         return matched(

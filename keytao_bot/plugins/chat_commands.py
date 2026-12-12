@@ -9844,6 +9844,7 @@ async def _try_handle_entry_swap_command(
     return await try_handle_model_entry_swap(
         command.first_word, command.second_word,
         platform, user_id, space_key, owner_label,
+        exchange_codes=command.exchange_codes,
     )
 
 
@@ -9856,6 +9857,7 @@ async def try_handle_model_entry_swap(
     owner_label: str,
     *,
     keep_card: bool = False,
+    exchange_codes: bool = False,
 ) -> Optional[str]:
     """Resolve a validated pair into the existing author-confirmed swap plan.
 
@@ -9882,6 +9884,7 @@ async def try_handle_model_entry_swap(
         return "原候选无法安全释放，本次未执行。"
     return await _execute_entry_swap_plan(
         expected_words, resolved, platform, user_id, space_key, owner_label,
+        exchange_codes=exchange_codes,
     )
 
 
@@ -9892,6 +9895,8 @@ async def _execute_entry_swap_plan(
     user_id: str,
     space_key: Optional[Tuple[str, str]],
     owner_label: str,
+    *,
+    exchange_codes: bool = False,
 ) -> str:
     """Build the shared swap plan from the same snapshot used to decide intent."""
     set_turn_flow("draft-op")
@@ -9912,29 +9917,22 @@ async def _execute_entry_swap_plan(
             or isinstance(first_weight, bool)
             or not isinstance(second_weight, int)
             or isinstance(second_weight, bool)
-            or first_weight == second_weight
+            or (exchange_codes and first_weight == second_weight)
         ):
             return render_remediation_reply(
                 "两个词当前权重无法形成唯一互换计划"
             )
-        return await _execute_shift_to_code(
-            first_word,
-            first_code,
-            platform,
-            user_id,
-            space_key,
-            owner_label,
-            ordered_words=list(expected_words),
-            listed_words=list(expected_words),
-            expected_codes=[first_code, first_code],
-            expected_weights=[second_weight, first_weight],
-            evidence_lines=["按本轮指令互换这两个词的现有优先级"],
-        )
+        from ..utils.same_code_reorder import try_handle_same_code_reorder
+
+        return await try_handle_same_code_reorder(
+            f"调换「{first_word} {first_code}」和「{second_word} {second_code}」的顺序",
+            platform, user_id, space_key, owner_label,
+        ) or render_remediation_reply("无法核验同码词条的完整顺序，未生成换位计划")
     first_weight = first.get("weight")
     second_weight = second.get("weight")
     target_root = min((first_code, second_code), key=lambda value: (len(value), value))
     if (
-        not second_code.startswith(target_root)
+        not all(code.startswith(target_root) for code in (first_code, second_code))
         or not isinstance(first_weight, int)
         or isinstance(first_weight, bool)
         or not isinstance(second_weight, int)
@@ -9942,6 +9940,14 @@ async def _execute_entry_swap_plan(
     ):
         return render_remediation_reply(
             "两个词不在同一条可验证候选链，不能共用一张换位计划"
+        )
+    if not exchange_codes:
+        ordered_words = list(reversed(expected_words)) if first_code == target_root else list(expected_words)
+        return await _execute_shift_to_code(
+            ordered_words[0], target_root, platform, user_id, space_key, owner_label,
+            ordered_words=ordered_words,
+            expected_weights=[resolved[word]["weight"] for word in ordered_words],
+            evidence_lines=[f"调换后顺序：{' > '.join(ordered_words)}（按各词候选链重新编码）"],
         )
     return await _execute_shift_to_code(
         first_word,
@@ -14175,7 +14181,7 @@ async def execute_understood_command(request, command, platform, user_id, conv_k
         if first_code != second_code:
             if not (first_code.startswith(second_code) or second_code.startswith(first_code)):
                 return f"{code_labels}；两个词不在同一编码链，本次未修改。"
-            if len(first_code) < len(second_code):
+            if len(first_code) < len(second_code) and request.relation != "exchange_order":
                 return (
                     f"「{words[0]}」已经排在「{words[1]}」前面"
                     f"（{words[0]} {first_code} / {words[1]} {second_code}），本次未修改。"
@@ -14296,7 +14302,10 @@ async def execute_model_command_direct(request, named_words, platform, user_id, 
         if request.op == "swap":
             if len(request.operands) != 2 or len(set(request.operands)) != 2 or request.codes or request.submit_after:
                 return "还没有核对出唯一换位方案；本次未写入。"
-            response = await try_handle_model_entry_swap(*request.operands, platform, user_id, space_key, owner_label)
+            response = await try_handle_model_entry_swap(
+                *request.operands, platform, user_id, space_key, owner_label,
+                exchange_codes=request.relation == "exchange_codes",
+            )
         else:
             command = render_understood_command(request)
             if not command:
