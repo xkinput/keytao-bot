@@ -273,7 +273,7 @@ class CodeListReorderTests(unittest.IsolatedAsyncioTestCase):
             os.environ["KEYTAO_SEMANTIC_SHADOW"] = "1"
             self.assertFalse(self.chat.enabled_semantic_routes(msg))
 
-    async def followup(self, message, reply, history, model):
+    async def followup(self, message, reply, history, model, *, mentioned=()):
         self.client.create.return_value.choices[0].message.content = json.dumps(model, ensure_ascii=False)
         ctx = self.chat.TurnContext(
             bot=None, event=None, platform="qq", user_id=self.author.actor_id,
@@ -281,15 +281,179 @@ class CodeListReorderTests(unittest.IsolatedAsyncioTestCase):
             space_key=self.author.space_key, owner_label="Rea",
             reply_reference=self.chat.ReplyReferenceInfo(
                 is_reply=bool(reply), is_to_bot=bool(reply), text=reply, message_id="42",
+                mentioned_user_ids=mentioned,
             ),
         )
         with patch.object(self.chat, "get_history", return_value=history), patch.dict(
-            os.environ, {"KEYTAO_SEMANTIC_ROUTE_OPS": "query,reorder,chat,direct_exec"},
+            os.environ, {"KEYTAO_SEMANTIC_ROUTE_OPS": "query,reorder,delete,chat,direct_exec"},
         ):
             for stage in self.chat.STAGES[self.chat.STAGES.index(self.chat._stage_understand_operation_early):]:
                 if await stage(ctx):
                     break
         return ctx.response
+
+    async def family_receipt(self):
+        self.use_prefix_dictionary(ranked=False)
+        message = "那你重新排一下 xfbj 系列的这些词条的优先级"
+        with patch.object(keytao_review, "compare_word_commonness", AsyncMock(return_value={
+            "success": True, "verdict": "not_enough_evidence", "decisionReason": "local_signal_insufficient",
+        })):
+            reply = await self.followup(message, "", [], raw_operation(
+                op="reorder", operands=[], codes=["xfbj"], code_scope="prefix",
+            ))
+        self.assertIn("范围内共 3 条", reply)
+        self.calls.clear()
+        return reply, [{"role": "user", "content": message}, {"role": "assistant", "content": reply}]
+
+    async def test_quoted_order_and_deletion_are_one_confirmed_batch(self):
+        reply, history = await self.family_receipt()
+        message = "暗部 > 安瓿 删除 按不吧"
+        preview = await self.followup(message, reply, history, raw_operation(
+            op="delete", operands=["按不"], codes=[],
+        ))
+        token = self.chat._current_turn_message.set(message)
+        try:
+            self.assertEqual(self.chat._enforce_advertised_reply_contract(preview, self.author), preview)
+        finally:
+            self.chat._current_turn_message.reset(token)
+        self.assertIn("删除「按不」", preview)
+        self.assertIn("暗部：xfbjo / 100（词库）→ xfbj / 100", preview)
+        self.assertIn("安瓿：xfbjoo / 100（词库）→ xfbjo / 100", preview)
+        self.assertIn("回复「确认」执行", preview)
+        self.assertIsNone(await self.answer("确认", self.other))
+        self.assertEqual(self.writes, [])
+        confirmed = await self.answer("确认")
+        self.assertEqual(len(self.writes), 1, confirmed)
+        self.assertCountEqual([(i["action"], i["word"], i["code"]) for i in self.writes[0]], [
+            ("Delete", "按不", "xfbj"), ("Delete", "暗部", "xfbjo"), ("Delete", "安瓿", "xfbjoo"),
+            ("Create", "暗部", "xfbj"), ("Create", "安瓿", "xfbjo"),
+        ])
+
+    async def test_explicit_order_stays_complete_when_the_model_cannot_express_both_clauses(self):
+        self.store.set(self.author, create_pending_trusted_word_record("按不", "xfbj", "Phrase"))
+        reply, history = await self.family_receipt()
+        preview = await self.followup("暗部 > 安瓿 删除 按不吧", reply, history, raw_operation(
+            op="other", operands=[], codes=[], frame="none", confidence="low",
+        ))
+        self.assertIn("删除「按不」", preview)
+        self.assertIn("回复「确认」执行", preview)
+        self.assertEqual(self.writes, [])
+
+    async def test_spoken_order_uses_the_model_but_requires_an_explicit_deletion_target(self):
+        reply, history = await self.family_receipt()
+        model = raw_operation(
+            op="reorder", relation="explicit_order", operands=["暗部", "安瓿"], codes=[], removed_words=["按不"],
+        )
+        for text in (
+            "别删除按不，安瓿排在暗部后面", "删除暗部，安瓿排在按不后面", "安瓿排在暗部后面，按不先留着",
+            "删除按不，安瓿排在暗部后面再添加甲词", "删除按不，安瓿排在暗部后面并清空草稿",
+            "删除按不，安瓿瓶排在暗部后面", "删除按不，安瓿排在暗部前面",
+        ):
+            with self.subTest(text=text):
+                result = await self.followup(text, reply, history, model)
+                self.assertIn("未写入", result)
+                self.assertIsNone(self.store.get_record(self.author))
+                self.assertEqual(self.calls, [])
+        preview = await self.followup("把按不删掉，安瓿就放在暗部后面吧", reply, history, model)
+        self.assertIn("删除「按不」", preview)
+        self.assertIn("暗部：xfbjo / 100（词库）→ xfbj / 100", preview)
+        self.assertIn("安瓿：xfbjoo / 100（词库）→ xfbjo / 100", preview)
+        self.assertEqual(self.writes, [])
+
+    async def test_family_order_rechecks_all_members_and_draft_version_before_writing(self):
+        reply, history = await self.family_receipt()
+        message = "暗部 > 安瓿 删除 按不吧"
+        model = raw_operation(op="reorder", operands=["暗部", "安瓿"], codes=[], removed_words=["按不"])
+        for change in ("removed_word", "conflicting_draft", "new_draft", "missing_destination"):
+            with self.subTest(change=change):
+                self.store.delete(self.author)
+                self.page.json.return_value["phrases"][0]["weight"] = 100
+                self.draft_items.clear()
+                self.candidates["安瓿"] = ["xfbj", "xfbjo", "xfbjoo"]
+                preview = await self.followup(message, reply, history, model)
+                self.assertIn("删除「按不」", preview)
+                if change == "removed_word":
+                    self.page.json.return_value["phrases"][0]["weight"] = 101
+                elif change == "missing_destination":
+                    self.candidates["安瓿"] = ["xfbj", "xfbjoo"]
+                else:
+                    self.draft_items.append({
+                        "id": 9, "action": "Create", "type": "Phrase", "word": "另词",
+                        "code": "xfbj" if change == "conflicting_draft" else "abcd", "weight": 100,
+                    })
+                result = await self.answer("确认")
+                self.assertEqual(self.writes, [], result)
+                self.assertNotIn("操作已完成", result)
+
+    async def test_family_order_never_deletes_by_omission_or_unmatched_quote(self):
+        reply, history = await self.family_receipt()
+        for text, quote in (
+            ("暗部 > 安瓿 删除 按不吧", reply + "伪造"),
+            ("暗部 > 安瓿 删除 暗部", reply),
+            ("暗部 > 安瓿 删除 其他", reply),
+            ("暗部 > 安瓿 不要删除按不", reply),
+            ("暗部 > 安瓿 删除 按不 并提交", reply),
+            ("他说暗部 > 安瓿 删除 按不吧", reply),
+        ):
+            with self.subTest(text=text):
+                result = await self.followup(text, quote, history, raw_operation(
+                    op="delete", operands=[], codes=[],
+                ))
+                self.assertIn("未写入", result)
+                self.assertIsNone(self.store.get_record(self.author))
+                self.assertEqual(self.calls, [])
+                self.assertEqual(self.writes, [])
+
+    async def test_retry_can_quote_the_same_family_after_a_rejected_turn(self):
+        reply, history = await self.family_receipt()
+        message = "暗部 > 安瓿 删除 按不吧"
+        history.extend([
+            {"role": "user", "content": message},
+            {"role": "assistant", "content": "看到了操作请求，但还没有核对出可执行的词条和编码；本次未写入。\n可发送「查看草稿」。"},
+        ])
+        model = raw_operation(op="reorder", operands=["暗部", "安瓿"], codes=[])
+        rejected = await self.followup("安瓿 > 暗部 删除 按不吧", reply, history, model)
+        self.assertIn("未写入", rejected)
+        self.assertEqual(self.calls, [])
+        preview = await self.followup(message, reply, history, model)
+        self.assertIn("删除「按不」", preview)
+        self.assertIn("回复「确认」执行", preview)
+        self.assertEqual(self.writes, [])
+
+    async def test_incomplete_draft_snapshot_never_advances_to_a_family_preview(self):
+        reply, history = await self.family_receipt()
+        for fields in ({"count": 3}, {"itemsTruncationNotice": "truncated"}):
+            with self.subTest(fields=fields):
+                draft = await self._list_draft_items("qq", self.author.actor_id)
+                with patch.object(self, "_list_draft_items", AsyncMock(return_value={**draft, **fields})):
+                    response = await self.followup("暗部 > 安瓿 删除 按不吧", reply, history, raw_operation(
+                        op="reorder", operands=["暗部", "安瓿"], codes=[],
+                    ))
+                self.assertIn("未写入", response)
+                self.assertIsNone(self.store.get_record(self.author))
+                self.assertEqual(self.writes, [])
+
+    async def test_group_order_accepts_only_the_authors_reply_mention(self):
+        from keytao_bot.plugins.chat_adapters import extract_onebot_mentioned_user_ids, extract_onebot_plaintext
+
+        reply, history = await self.family_receipt()
+        for owner in (self.other.actor_id, self.author.actor_id):
+            segments = [
+                {"type": "at", "data": {"qq": owner}},
+                {"type": "text", "data": {"text": " " + reply}},
+            ]
+            result = await self.followup(
+                "暗部 > 安瓿 删除 按不吧", extract_onebot_plaintext(segments), history,
+                raw_operation(op="reorder", operands=["暗部", "安瓿"], codes=[]),
+                mentioned=extract_onebot_mentioned_user_ids(segments),
+            )
+            if owner == self.other.actor_id:
+                self.assertIn("未写入", result)
+                self.assertEqual(self.calls, [])
+                self.assertIsNone(self.store.get_record(self.author))
+            else:
+                self.assertIn("删除「按不」", result)
+            self.assertEqual(self.writes, [])
 
     async def test_extend_last_noop_result_after_the_ticketless_turn(self):
         self.use_prefix_dictionary()

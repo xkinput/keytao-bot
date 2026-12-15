@@ -6871,17 +6871,29 @@ async def _handle_explicit_single_word_lookup(
 
 def _entry_reference(ctx: TurnContext, record: Optional[PendingStateRecord]) -> Optional[dict]:
     from ..harness.entry_targets import needs_previous_result, previous_result
+    from ..harness.family_order import order_and_removal
 
     if ctx.conv_key is None or not (ctx.reply_reference.is_reply or needs_previous_result(ctx.normalized_message_text)):
         return None
-    if record is None:
-        return previous_result(get_history(ctx.conv_key), ctx.reply_reference)
+    owner = normalize_conversation_key(ctx.conv_key, ctx.space_key)
+    if owner.actor_id != str(ctx.user_id) or owner.platform != ctx.platform:
+        return None
+    if record is None or (
+        isinstance(record.state, PendingTrustedWordRecord) and not record.execution_id
+        and record.owner_key == owner and order_and_removal(ctx.normalized_message_text)
+    ):
+        reply = ctx.reply_reference
+        if ctx.platform == "qq" and reply.is_reply and reply.mentioned_user_ids:
+            if reply.mentioned_user_ids != (str(ctx.user_id),):
+                return None
+            # OneBot arrays include the transport mention, while stored history contains only the body.
+            reply = replace(reply, text=re.sub(rf"^@{re.escape(str(ctx.user_id))}\s+", "", reply.text, count=1))
+        return previous_result(get_history(ctx.conv_key), reply, ctx.normalized_message_text)
     state = record.state
     if (
         not isinstance(state, PendingTrustedWordRecord) or state.context_only or record.execution_id
         or not _chat_commands.trusted_word_record_is_complete(state)
-        or record.owner_key != normalize_conversation_key(ctx.conv_key, ctx.space_key)
-        or record.owner_key.actor_id != str(ctx.user_id) or record.owner_key.platform != ctx.platform
+        or record.owner_key != owner
         or not record.origin_prompt_digest
         or ctx.reply_reference.is_reply and not _verified_pending_reply(ctx, record)
     ):
@@ -6894,7 +6906,7 @@ def _entry_reference(ctx: TurnContext, record: Optional[PendingStateRecord]) -> 
 
 async def _stage_understand_operation(ctx: TurnContext) -> bool:
     """Understand once before command parsers, then stage author-owned plans."""
-    from ..harness.entry_targets import CodeScope, needs_target_resolution, resolve_entry_target
+    from ..harness.entry_targets import CodeScope, FamilyOrder, needs_target_resolution, resolve_entry_target
 
     if ctx.operation_understood_early:
         return False
@@ -7088,6 +7100,10 @@ async def _stage_understand_operation(ctx: TurnContext) -> bool:
         if target is not None:
             if isinstance(target, str):
                 ctx.response = target
+            elif isinstance(target, FamilyOrder):
+                ctx.response = await _chat_commands.preview_family_order(
+                    target, ctx.platform, ctx.user_id, ctx.conv_key, ctx.space_key, ctx.owner_label,
+                )
             elif isinstance(target, CodeScope):
                 ctx.response = await _chat_commands.handle_code_scope(
                     target, ctx.platform, ctx.user_id, ctx.space_key, ctx.owner_label,

@@ -1261,7 +1261,7 @@ class ToolExecutor:
                 parameters.update({
                     "_reviewed_pinyin", "_reviewed_candidate_codes", "_pending_submitted_confirmed",
                     "_allow_same_code", "_expected_occupants_by_code", "_source_code",
-                    "_expected_displaced_word",
+                    "_expected_displaced_word", "_family_edit",
                 })
         call_args = {key: value for key, value in arguments.items()
                      if not key.startswith("_") or key in parameters}
@@ -1866,6 +1866,7 @@ class ToolExecutor:
         if context.current_message:
             call_args.pop("_source_code", None)
             call_args.pop("_expected_displaced_word", None)
+            call_args.pop("_family_edit", None)
         internal_same_code = call_args.pop("_allow_same_code", None) is True
 
         def inject_reviewed_validation(

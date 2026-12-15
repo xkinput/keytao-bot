@@ -6132,6 +6132,84 @@ async def _validate_ranked_explicit_destination(word: str, phrase_type: str, cod
     }
 
 
+async def _prepare_family_order(platform, platform_id, ordered_words, root, edit):
+    """Revalidate the entire displayed family on preview and again on confirmation."""
+    from keytao_bot.utils.dictionary_status import lookup_code_prefix
+
+    stale = {"success": False, "message": "编码列表已变化或不能唯一核实，请重新查询后再排序和删除。本次未写入。"}
+    if not isinstance(edit, dict):
+        return stale
+    members, removed = edit.get("members"), edit.get("removed")
+    if (
+        not isinstance(removed, list) or not removed or not isinstance(members, list)
+        or any(not isinstance(w, str) or not w for w in removed)
+        or len(ordered_words + removed) != len(members) or not 3 <= len(members) <= 20
+        or len(set(ordered_words + removed)) != len(members)
+    ):
+        return stale
+    rows = await lookup_code_prefix(root, 20)
+    if not rows or len(rows) != len(members) or any(
+        r["type"] != "Phrase" or type(r["weight"]) is not int or r["weight"] < PHRASE_TYPE_BASE_WEIGHTS["Phrase"]
+        for r in rows
+    ):
+        return stale
+    rows.sort(key=lambda row: (len(row["code"]), row["code"]))
+    by_word = {row["word"]: row for row in rows}
+    if (
+        [[r["word"], r["code"], r["weight"]] for r in rows] != members
+        or set(by_word) != set(ordered_words + removed)
+        or rows[0]["code"] != root
+        or any(not b["code"].startswith(a["code"]) or a["code"] == b["code"] for a, b in zip(rows, rows[1:]))
+    ):
+        return stale
+    draft = await keytao_list_draft_items(platform, platform_id)
+    items = draft.get("items")
+    batch_id, version = draft.get("batchId") or "", draft.get("contentVersion")
+    if (
+        draft.get("success") is not True or not isinstance(items, list)
+        or draft.get("itemsTruncationNotice") or draft.get("count", len(items)) != len(items)
+        or draft.get("batchStatus", draft.get("status", "Draft")) not in {None, "Draft"}
+        or not isinstance(batch_id, str) or type(version) is not int or version < 0
+        or (not batch_id and (items or version)) or _ranked_reorder_draft_projection(items) is None
+    ):
+        return stale
+    if any(
+        str(item.get("code")).strip().lower().startswith(root)
+        or item.get("word") in by_word or (item.get("oldWord") or item.get("old_word")) in by_word
+        for item in items
+    ):
+        return {"success": False, "message": "草稿中已有冲突词条，请先核对草稿。本次未写入。"}
+
+    # Only reuse the original slots. No other occupant can be shifted implicitly.
+    candidates, assignments = {}, []
+    for word, slot in zip(ordered_words, rows):
+        encoded = await _fetch_encode_candidates(word, slot["code"])
+        codes = _clean_code_list(encoded.get("candidateCodes"))
+        if encoded.get("success") is not True or slot["code"] not in codes or by_word[word]["code"] not in codes:
+            return {"success": False, "message": f"无法核实「{word}」的原编码或目标编码，本次未写入。"}
+        candidates[word] = codes
+        assignments.append({
+            "word": word, "type": "Phrase", "current": by_word[word],
+            "targetCode": slot["code"], "targetWeight": slot["weight"],
+        })
+    plan = _build_code_shift_plan(
+        word=ordered_words[0], target_code=root, target_candidate_codes=candidates[ordered_words[0]],
+        current_phrase=by_word[ordered_words[0]], code_phrase_map={},
+        word_candidate_code_map=candidates, ordered_assignments=assignments,
+    )
+    if not plan.get("success"):
+        return plan
+    dropped = [by_word[word] for word in removed]
+    plan["items"][:0] = [
+        {"action": "Delete", "type": row["type"], "code": row["code"], "word": row["word"]}
+        for row in dropped
+    ]
+    return {
+        **plan, "removedEntries": dropped, "scope": "prefix_chain",
+        "candidateCodes": candidates[ordered_words[0]], "batchId": batch_id, "contentVersion": version,
+    }
+
+
 async def _prepare_ranked_reorder_plan(
     platform: str,
     platform_id: str,
@@ -6632,12 +6710,17 @@ async def keytao_shift_phrase_code(
     _expected_occupants_by_code: Optional[Dict[str, List[str]]] = None,
     _source_code: str = "",
     _expected_displaced_word: str = "",
+    _family_edit: Optional[Dict] = None,
 ) -> Dict:
     """Preview, bind, then CAS-write a complete code-shift plan."""
     word = word.strip()
     target_code = target_code.strip().lower()
     if not word or not target_code:
         return {"success": False, "message": "必须提供词条和目标编码"}
+    if _family_edit is not None and (
+        not ordered_words or expected_codes is not None or expected_weights is not None or listed_words
+    ):
+        return {"success": False, "message": "排序与删除的目标不完整，本次未写入。"}
     _source_code = str(_source_code or "").strip().lower()
     if _source_code and (
         re.fullmatch(r"[a-z]{1,12}", _source_code) is None
@@ -6807,14 +6890,17 @@ async def keytao_shift_phrase_code(
             or any(not value for value in normalized_evidence)
         ):
             return {"success": False, "message": "常用度重排参数不完整"}
-        prepared = await _prepare_ranked_reorder_plan(
-            platform,
-            platform_id,
-            normalized_order,
-            target_code,
-            expected_codes=normalized_expected_codes,
-            expected_weights=normalized_expected_weights,
-        )
+        if _family_edit is not None:
+            prepared = await _prepare_family_order(platform, platform_id, normalized_order, target_code, _family_edit)
+        else:
+            prepared = await _prepare_ranked_reorder_plan(
+                platform,
+                platform_id,
+                normalized_order,
+                target_code,
+                expected_codes=normalized_expected_codes,
+                expected_weights=normalized_expected_weights,
+            )
         if not prepared.get("success"):
             return prepared
         if prepared.get("draftReplacements"):
@@ -6838,6 +6924,7 @@ async def keytao_shift_phrase_code(
             "draftReplacements": [],
             "currentState": prepared.get("currentState", []),
             "proposedState": prepared.get("proposedState", []),
+            **({"removedEntries": prepared["removedEntries"]} if _family_edit is not None else {}),
             "listedWords": normalized_listed,
             "evidenceLines": [*normalized_evidence, *prepared.get("explicitDestinationReviewNotes", [])],
         }

@@ -63,7 +63,7 @@ def _looks_like_glued_keytao_code(word: str, code: str) -> bool:
 # Frozen LABEL_SPEC semantics, without row identifiers or request-specific data.
 SYSTEM_PROMPT = """You interpret messages to 喵喵, the KeyTao Chinese dictionary bot.
 Return one JSON object only, never execute an operation or answer the user.
-Fields: op, operands, codes, code_selector, code_scope, scope_text, target_ref, query_mode, submit_after, refers_to_pending, frame, confidence, note, relation.
+Fields: op, operands, codes, code_selector, code_scope, scope_text, target_ref, removed_words, query_mode, submit_after, refers_to_pending, frame, confidence, note, relation.
 operands: exact words in the user's order; codes: lowercase letter codes named by the user.
 新增/加/添加 X 的飞键编码/飞键码/飞键 and 给 X 加飞键 mean add, operands [X], codes [], code_selector fly_key.
 Quotes around X delimit the literal word. Otherwise code_selector is an empty string.
@@ -145,6 +145,11 @@ Two words moved onto each other's codes mean swap. 添加 X code，挤掉 Y mean
 A conversational bare 是/好的 without a live ticket means chat.
 加入并提交 without a live ticket means draft_submit.
 A new complete command mentioning a ticket word is NOT a ticket answer.
+One supported combined operation is ordering survivors and explicitly deleting other words
+from previous_result.members (word, code, weight). Return op reorder, relation explicit_order,
+operands in the desired surviving order, removed_words naming only explicitly deleted words,
+codes [], refers_to_pending false. Example: 删除甲词，丙词放在乙词后面 -> operands ["乙词","丙词"],
+removed_words ["甲词"]. Never infer deletion from omission. For other requests use removed_words [].
 For multiple operations that cannot be represented together, use other, list every operation in note,
 and set confidence low. Never discard a clause or select only the primary write operation.
 Never invent operands or codes: copy literal message content; only select/confirm may copy an omitted

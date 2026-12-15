@@ -4,6 +4,7 @@ import re
 from dataclasses import dataclass, replace
 
 from .operation_request import OperationRequest
+from .family_order import CLARIFY_ORDER, FamilyOrder, order_and_removal, receipt_members, resolve_family_order
 
 
 @dataclass(frozen=True)
@@ -35,11 +36,19 @@ _EXCLUDES_FAMILY = re.compile(
 _PREVIOUS = re.compile(r"^编码 ([a-z]{2,6}) (顺序不变[。：]|的词条有 |系列共 |的长码共 |范围内不足|范围内共 )")
 
 
-def previous_result(history, reply) -> dict | None:
+def previous_result(history, reply, message: str = "") -> dict | None:
     """Use only the last result from the server's actor-and-space-specific history."""
     if not history or history[-1].get("role") != "assistant":
         return None
     content = str(history[-1].get("content") or "").strip()
+    if (
+        reply.is_reply and reply.is_to_bot and len(history) >= 3
+        and history[-2].get("role") == "user" and history[-2].get("content") == message
+        and history[-3].get("role") == "assistant" and history[-3].get("content") == reply.text.strip()
+        and "本次未写入" in content and order_and_removal(message) and receipt_members(reply.text.strip())
+    ):
+        # An identical retry can cite the original list across one rejected turn.
+        content = reply.text.strip()
     if reply.is_reply and (not reply.is_to_bot or reply.text.strip() != content):
         return None
     # Read-only lookups deliberately leave no ticket. Accept only the precise single-row
@@ -54,6 +63,9 @@ def previous_result(history, reply) -> dict | None:
         return None
     if match[2] in {"系列共 ", "的长码共 "}:
         return {"op": "query", "code": match[1], "code_scope": "prefix" if match[2] == "系列共 " else "extensions"}
+    members = receipt_members(content)
+    if members:
+        return {"op": "reorder", "code": match[1], "members": members}
     action = "reorder" if match[2].startswith(("顺序不变", "范围内")) else "query"
     return {"op": action, "code": match[1]}
 
@@ -67,13 +79,13 @@ def is_scope_followup(message: str) -> bool:
 
 
 def needs_previous_result(message: str) -> bool:
-    return bool(_REFERENCE.search(message) or _CONTINUE.search(message) or _FAMILY.search(message) or _GROUP.search(message))
+    return bool(order_and_removal(message) or _REFERENCE.search(message) or _CONTINUE.search(message) or _FAMILY.search(message) or _GROUP.search(message))
 
 
 def needs_target_resolution(message: str) -> bool:
     """Protect references and families from earlier literal-word command parsers."""
     return bool(
-        is_scope_followup(message)
+        order_and_removal(message) or is_scope_followup(message)
         or _CODE.search(message) and _FAMILY.search(message) and re.search(r"查|排|调序|优先|编码|列出|删|移|改|添加", message)
         or _REFERENCE.search(message) and (
             re.search(r"改到|改成|改码|换码|移到|调到|删(?:除|掉)?\s*(?:它|这|那|该词|刚才|上面|上一)", message)
@@ -86,8 +98,12 @@ def needs_target_resolution(message: str) -> bool:
 def resolve_entry_target(
     message: str, request: OperationRequest, *, decision, violations, routes,
     busy: bool, mixed: bool, previous: dict | None,
-) -> CodeScope | OperationRequest | str | None:
+) -> CodeScope | FamilyOrder | OperationRequest | str | None:
     """None defers to exact commands. An unresolved range must never become an exact write."""
+    if order_and_removal(message) or isinstance(decision, dict) and decision.get("removed_words"):
+        if mixed:
+            return CLARIFY_ORDER
+        return resolve_family_order(message, request, decision, previous, routes, busy, violations)
     codes = tuple(token.lower() for token in _CODE.findall(message))
     scope = request.code_scope
     expands = _FAMILY.search(message)

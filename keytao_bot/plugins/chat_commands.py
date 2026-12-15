@@ -6704,6 +6704,8 @@ def _format_server_warning_confirmation(function_name: str, data: Dict) -> str:
                 and str(entry.get("word") or "").strip()
             }
             displayed_words: set[str] = set()
+            for removed in shift_plan.get("removedEntries", []):
+                lines.append(f"• 删除「{removed['word']}」：{removed['code']} / {removed['weight']}（词库）")
             for entry in proposed_state:
                 if not isinstance(entry, dict):
                     continue
@@ -6790,7 +6792,7 @@ def _format_server_warning_confirmation(function_name: str, data: Dict) -> str:
                 for warning in warnings
             ]
             lines.extend(f"提示：{message}" for message, _resolved in rendered_warnings)
-        if current_state and proposed_state and not add_with_eviction and len(proposed_words) >= 2:
+        if current_state and proposed_state and not add_with_eviction and len(proposed_words) >= 2 and not shift_plan.get("removedEntries"):
             lines.append(
                 f"如需手动排序，可引用本条回复「重新排序为 {' > '.join(proposed_words)}」（按你想要的顺序）。"
             )
@@ -7009,6 +7011,7 @@ def _format_ranked_shift_success(data: Dict[str, Any]) -> str:
         }:
             continue
         if receipt.get("step") == "dictionary":
+            changes.extend(f"删除「{row['word']}」 {row['code']}" for row in shift_plan.get("removedEntries", []))
             changes.extend(
                 f"{str(change.get('word') or '').strip()} "
                 f"{str(change.get('fromCode') or '').strip()}→"
@@ -12344,6 +12347,24 @@ async def _try_handle_word_list_reorder_command(
         user_id=user_id,
         space_key=space_key,
         owner_label=owner_label,
+    )
+
+
+async def preview_family_order(order, platform, user_id, conv_key, space_key, owner_label):
+    """Send both clauses through the same strict shift preview and confirmation."""
+    set_turn_flow("draft-op")
+    return await _execute_confirmed_tool(
+        PendingToolConfirm(
+            function_name="keytao_shift_phrase_code",
+            args={
+                "word": order.ordered[0], "target_code": order.root,
+                "ordered_words": list(order.ordered),
+                "_family_edit": {"members": [list(row) for row in order.members], "removed": list(order.removed)},
+                "evidence_lines": ["按你指定的顺序：" + " > ".join(order.ordered)],
+            },
+            confirmation_source="local_preview",
+        ),
+        platform, user_id, conv_key, space_key, owner_label, require_new_confirmation=True,
     )
 
 

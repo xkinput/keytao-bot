@@ -111,6 +111,7 @@ def interpretation_schema(op_enum: Sequence[str], frame_enum: Sequence[str]) -> 
     properties = {
         "op": {"type": "string", "enum": sorted(op_enum)},
         "operands": {"type": "array", "items": {"type": "string"}},
+        "removed_words": {"type": "array", "items": {"type": "string"}},
         "codes": {"type": "array", "items": {"type": "string"}},
         "code_selector": {"type": "string"},
         "code_scope": {"type": "string", "enum": ["", "prefix", "extensions"]},
