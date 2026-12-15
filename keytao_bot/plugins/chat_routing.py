@@ -392,13 +392,23 @@ def _parse_explicit_order_reorder_command(
         or veto_on_match("G3.explicit_order_reorder", r"[?？\"'“”‘’「」『』]", source)
         or re.search(r"^(?:不要|别|无需|不用|不必|先不要|暂不|不要再)", source)
         or re.search(r"^(?:他说|她说|他们说|有人说|引用|转述|例如|比如)[：:]?", source)
-        or _NEGATIVE_MODAL_RE.search(source)
         or _POSITIONAL_REPORTED_CONTEXT_RE.search(source)
         or re.search(r"(?:吗|嘛|么|呢|好不好|行不行|可以吗|行吗|好吗)[。.!！~～]?$", source)
     ):
         return None
     source = re.sub(r"[。.!！~～]+$", "", source).strip()
     match = _EXPLICIT_ORDER_REORDER_TO_RE.fullmatch(source)
+    if _NEGATIVE_MODAL_RE.search(source):
+        # A final 不 in a delimited multi-character operand cannot negate a
+        # preceding order verb. Keep the modal veto for all other positions.
+        if not match or not re.search(_EXPLICIT_ORDER_STRICT_SEP_PATTERN, match["words"]):
+            return None
+        tokens = re.split(_EXPLICIT_ORDER_STRICT_SEP_PATTERN, match["words"])
+        if any(
+            _NEGATIVE_MODAL_RE.search(token[:-1] if len(token) > 1 and token.endswith("不") else token)
+            for token in tokens
+        ):
+            return None
     if match is not None:
         words = _split_explicit_order_words(
             match.group("words"),

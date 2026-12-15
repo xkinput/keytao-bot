@@ -63,10 +63,25 @@ def _looks_like_glued_keytao_code(word: str, code: str) -> bool:
 # Frozen LABEL_SPEC semantics, without row identifiers or request-specific data.
 SYSTEM_PROMPT = """You interpret messages to 喵喵, the KeyTao Chinese dictionary bot.
 Return one JSON object only, never execute an operation or answer the user.
-Fields: op, operands, codes, code_selector, query_mode, submit_after, refers_to_pending, frame, confidence, note, relation.
+Fields: op, operands, codes, code_selector, code_scope, scope_text, target_ref, query_mode, submit_after, refers_to_pending, frame, confidence, note, relation.
 operands: exact words in the user's order; codes: lowercase letter codes named by the user.
 新增/加/添加 X 的飞键编码/飞键码/飞键 and 给 X 加飞键 mean add, operands [X], codes [], code_selector fly_key.
 Quotes around X delimit the literal word. Otherwise code_selector is an empty string.
+code_scope: "" for ordinary operations and exact codes. For a code family (the code and its
+extensions) use "prefix", for strictly longer matches use "extensions". Only query or reorder
+can target a family. Return just the literal root in codes and no operands. Never enumerate
+possible suffixes. Example: 重排 abcd 系列的优先级 -> reorder, codes ["abcd"], code_scope "prefix".
+scope_text: exact words in the current message expressing this range (e.g. "系列"), otherwise "".
+Never widen a request limited to an exact code. Do not use a range for an explicit list.
+An optional previous_result describes the sender's last dictionary result, never a live ticket
+or write authority. When widening its scope, keep the intended action, set codes [] if the root
+is omitted, and set refers_to_pending false. "还要包括更长的编码" adds extensions to the root.
+Requests about scope are instructions, never whole words to encode.
+target_ref: "" normally. For a lookup, deletion or code change of a previous_result entry
+explicitly referred to by pronoun, use "previous_entry". Use operands [], codes [] except for a
+literal new code, refers_to_pending false. Do not copy any old targets into operands or codes.
+If an entry instruction has ambiguous targets or scope, use "unclear" instead of guessing.
+Never treat an instruction or a conversational follow-up as a word to look up.
 For 换成/替换/顶替, set relation to replace and operands to [old, new], or [new] if only a target code is named.
 把 X 换成 Y, X 换成 Y, 把 X 替换为 Y, 把 X 替换成 Y, and 用 Y 替换 X, where X is an existing word and Y is a word,
 mean replacing entry X with Y at X's code: op recode, operands [X, Y], codes [] (or the literal code if given), relation replace.
@@ -252,7 +267,7 @@ def _v2_object_from_message(message) -> Optional[dict]:
 
 async def parse_operation(
     message: str, pending_context: str, *, client, model: str,
-    timeout: float = 15.0, v2: bool = False,
+    timeout: float = 15.0, v2: bool = False, previous_result: Optional[dict] = None,
 ) -> SemanticParse:
     """Make one bounded JSON request; cancellation propagates, other failures are typed.
 
@@ -273,6 +288,8 @@ async def parse_operation(
             "max_tokens": 400,
             "response_format": {"type": "json_object"},
         }
+        if previous_result:
+            request["messages"][-1]["content"] += "\nprevious_result: " + json.dumps(previous_result)
         if v2:
             from .intent_v2 import PROMPT_ADDENDUM
 
@@ -662,5 +679,7 @@ def validate_operation(
         source=f"model:{model if isinstance(model, str) and model else 'unknown'}",
         relation=relation,
         code_selector=code_selector,
+        code_scope=raw.get("code_scope", "") if raw.get("code_scope", "") in ("", "prefix", "extensions") else "invalid",
+        target_ref=raw.get("target_ref", "") if raw.get("target_ref", "") in ("", "previous_entry") else "unclear",
         query_mode=query_mode if op == "query" and query_mode in QUERY_MODES else "",
     ), violations

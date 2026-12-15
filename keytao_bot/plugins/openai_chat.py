@@ -6443,6 +6443,20 @@ async def _stage_understand_operation_early(ctx: TurnContext) -> bool:
         ctx.operation_understood_early = True
         return False
     entry_source = _strip_command_message_prefixes(ctx.normalized_message_text)
+    from ..harness.entry_targets import ASK_ENTRY, CLARIFY, is_scope_followup, needs_target_resolution
+
+    if needs_target_resolution(entry_source):
+        if enabled_semantic_routes(entry_source):
+            handled = await _stage_understand_operation(ctx)
+            ctx.operation_understood_early = True
+            if handled:
+                return True
+        ctx.response = CLARIFY if is_scope_followup(entry_source) else ASK_ENTRY
+        remember_conversation(ctx.conv_key, ctx.memory_context, ctx.normalized_message_text, ctx.response)
+        await _finish_ai_chat_response(
+            ctx.bot, ctx.event, ctx.user_id, ctx.memory_context, ctx.response, ctx.QQMessageSegment,
+        )
+        return True
     if (
         _authorization_grammar.parse_entry_displacement(ctx.normalized_message_text) is not None
         or _authorization_grammar.parse_compound_entry_command(entry_source) is not None
@@ -6855,8 +6869,33 @@ async def _handle_explicit_single_word_lookup(
     return ServerBackedQueryReply(_format_readonly_encode_supplement(word, encoding))
 
 
+def _entry_reference(ctx: TurnContext, record: Optional[PendingStateRecord]) -> Optional[dict]:
+    from ..harness.entry_targets import needs_previous_result, previous_result
+
+    if ctx.conv_key is None or not (ctx.reply_reference.is_reply or needs_previous_result(ctx.normalized_message_text)):
+        return None
+    if record is None:
+        return previous_result(get_history(ctx.conv_key), ctx.reply_reference)
+    state = record.state
+    if (
+        not isinstance(state, PendingTrustedWordRecord) or state.context_only or record.execution_id
+        or not _chat_commands.trusted_word_record_is_complete(state)
+        or record.owner_key != normalize_conversation_key(ctx.conv_key, ctx.space_key)
+        or record.owner_key.actor_id != str(ctx.user_id) or record.owner_key.platform != ctx.platform
+        or not record.origin_prompt_digest
+        or ctx.reply_reference.is_reply and not _verified_pending_reply(ctx, record)
+    ):
+        return None
+    latest = _get_latest_assistant_message(get_history(ctx.conv_key))
+    if not latest or _chat_routing._prompt_capability_digest(latest) != record.origin_prompt_digest:
+        return None
+    return {"op": "query", "word": state.word, "code": state.code}
+
+
 async def _stage_understand_operation(ctx: TurnContext) -> bool:
     """Understand once before command parsers, then stage author-owned plans."""
+    from ..harness.entry_targets import CodeScope, needs_target_resolution, resolve_entry_target
+
     if ctx.operation_understood_early:
         return False
     current_record = ctx.current_pending_record or (
@@ -6885,6 +6924,7 @@ async def _stage_understand_operation(ctx: TurnContext) -> bool:
     route_ops = enabled_semantic_routes(ctx.normalized_message_text, fast_op=fast_op)
     if (
         fast_request is not None and fast_request.op == "delete" and "delete" in route_ops
+        and not needs_target_resolution(ctx.normalized_message_text)
         and not ctx.reply_reference.is_reply
         and _chat_commands.semantic_direct_exec_allowed(fast_request)
     ):
@@ -6910,6 +6950,7 @@ async def _stage_understand_operation(ctx: TurnContext) -> bool:
                 pending_snapshot = None
             message = ctx.normalized_message_text
             pending_context = _pending_context_for_command_intent(pending_snapshot)
+            previous = _entry_reference(ctx, current_record)
             shadow_v2 = os.getenv("KEYTAO_INTENT_V2_SHADOW") == "1"
             async with AsyncOpenAI(
                 api_key=OPENAI_API_KEY, base_url=OPENAI_BASE_URL,
@@ -6918,6 +6959,7 @@ async def _stage_understand_operation(ctx: TurnContext) -> bool:
                 parsed = await parse_operation(
                     message, pending_context, client=client,
                     model=WORD_QUERY_INTENT_MODEL, timeout=8.0,
+                    **({"previous_result": previous} if previous else {}),
                     **({"v2": True} if shadow_v2 else {}),
                 )
             if shadow_v2:
@@ -6944,7 +6986,10 @@ async def _stage_understand_operation(ctx: TurnContext) -> bool:
             logger.warning(f"[semantic_shadow] failed={type(error).__name__}")
             return False
         failure_route = ""
-        explicit_lookup_word = _explicit_single_word_lookup(message)
+        explicit_lookup_word = (
+            None if validated.target_ref or validated.code_scope or needs_target_resolution(message)
+            else _explicit_single_word_lookup(message)
+        )
         if parsed.unavailable:
             ctx.semantic_failure = parsed.failure or ""
             failure_route = "read_only" if explicit_lookup_word else _semantic_failure_route(
@@ -7033,6 +7078,29 @@ async def _stage_understand_operation(ctx: TurnContext) -> bool:
                 except ValueError:
                     pending_decision = None
         high_confidence = isinstance(pending_decision, dict) and pending_decision.get("confidence") == "high"
+        target = resolve_entry_target(
+            message, validated, decision=pending_decision, violations=violations,
+            routes=route_ops, mixed=mixed_operations, previous=previous,
+            busy=bool(current_record and (
+                current_record.execution_id or not isinstance(current_record.state, PendingTrustedWordRecord)
+            )),
+        )
+        if target is not None:
+            if isinstance(target, str):
+                ctx.response = target
+            elif isinstance(target, CodeScope):
+                ctx.response = await _chat_commands.handle_code_scope(
+                    target, ctx.platform, ctx.user_id, ctx.space_key, ctx.owner_label,
+                )
+            else:
+                ctx.response = await _chat_commands.preview_previous_entry(
+                    target, current_record, ctx.platform, ctx.user_id, ctx.conv_key, ctx.space_key, ctx.owner_label,
+                )
+            remember_conversation(ctx.conv_key, ctx.memory_context, message, ctx.response)
+            await _finish_ai_chat_response(
+                ctx.bot, ctx.event, ctx.user_id, ctx.memory_context, ctx.response, ctx.QQMessageSegment,
+            )
+            return True
         candidate_ticket = isinstance(pending_snapshot, PendingAddWord) or (
             isinstance(pending_snapshot, PendingToolConfirm) and bool(pending_snapshot.args.get("_candidate_scopes"))
         )

@@ -5,7 +5,7 @@ import copy
 import json
 import os
 import unittest
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 from tests import test_state_machine as harness
 from tests.test_semantic_parser import FakeClient, raw_operation
@@ -16,6 +16,7 @@ from keytao_bot.harness.state import (
     DraftOperationCoordinator,
     MemoryConversationStateStore,
     PendingToolConfirm,
+    create_pending_trusted_word_record,
 )
 from keytao_bot.skills import __name__ as _skills_pkg  # noqa: F401
 from keytao_bot.utils import keytao_review
@@ -183,6 +184,277 @@ class CodeListReorderTests(unittest.IsolatedAsyncioTestCase):
             message, "qq", actor.actor_id, actor,
             space_key=actor.space_key, allow_intent_model=False,
         )
+
+    def use_prefix_dictionary(self, *, ranked=True):
+        self.rows = [
+            {"word": word, "code": code, "type": "Phrase", "weight": 100}
+            for word, code in (("按不", "xfbj"), ("暗部", "xfbjo"), ("安瓿", "xfbjoo"))
+        ]
+        self.candidates = {row["word"]: ["xfbj", "xfbjo", "xfbjoo"] for row in self.rows}
+        self.page = MagicMock()
+        self.page.json.return_value = {
+            "phrases": [dict(row, id=i + 1) for i, row in enumerate(self.rows)],
+            "pagination": {"page": 1, "pageSize": 6, "total": 3, "totalPages": 1},
+        }
+        self.get = AsyncMock(return_value=self.page)
+        client = MagicMock(get=self.get)
+        self.enterContext(patch("keytao_bot.utils.http_client.get_keytao_client", AsyncMock(return_value=client)))
+        if ranked:
+            self.enterContext(patch.object(keytao_review, "rank_code_chain_by_commonness", AsyncMock(
+                return_value={"status": "reorder", "proposedOrder": [self.rows[1], self.rows[2], self.rows[0]]},
+            )))
+
+    async def test_partial_comparison_evidence_lists_all_matches_and_asks_for_an_order(self):
+        self.use_prefix_dictionary(ranked=False)
+        with patch.object(keytao_review, "compare_word_commonness", AsyncMock(return_value={
+            "success": True, "verdict": "not_enough_evidence", "decisionReason": "local_signal_insufficient",
+        })):
+            handled, response = await self.run_semantic_stage(
+                "那你重新排一下 xfbj 系列的这些词条的优先级",
+                raw_operation(op="reorder", operands=[], codes=["xfbj"]),
+            )
+        self.assertTrue(handled)
+        for code in ("xfbj", "xfbjo", "xfbjoo"):
+            self.assertIn(code, response)
+        self.assertIn("重新排序为", response)
+        token = self.chat._current_turn_message.set("那你重新排一下 xfbj 系列的这些词条的优先级")
+        try:
+            self.assertEqual(self.chat._enforce_advertised_reply_contract(response, self.author), response)
+        finally:
+            self.chat._current_turn_message.reset(token)
+        self.assertIsNone(self.store.get_record(self.author))
+        self.assertEqual(self.writes, [])
+
+    async def test_series_reorder_previews_the_whole_verified_prefix(self):
+        self.use_prefix_dictionary()
+        handled, response = await self.run_semantic_stage(
+            "那你重新排一下 xfbj 系列的这些词条的优先级",
+            raw_operation(op="reorder", operands=[], codes=["xfbj"], code_scope="prefix"),
+        )
+        self.assertTrue(handled)
+        self.assertIn("暗部：xfbjo / 100（词库）→ xfbj / 100", response)
+        self.assertIn("安瓿", response)
+        self.assertIn("按不", response)
+        self.assertIn("回复「确认」执行", response)
+        self.assertEqual(self.get.await_count, 1)
+        self.assertEqual(self.get.await_args.kwargs["params"], {"code": "xfbj", "page": 1})
+        self.assertEqual(self.writes, [])
+        self.assertIsInstance(self.store.get_record(self.author).state, PendingToolConfirm)
+        self.assertIsNone(await self.answer("确认", self.other))
+        self.assertEqual(self.writes, [])
+        confirmed = await self.answer("确认")
+        self.assertEqual(len(self.writes), 1, confirmed)
+
+    async def test_explicit_order_allows_a_negative_character_in_a_dictionary_word(self):
+        self.use_prefix_dictionary(ranked=False)
+        words = ["暗部", "安瓿", "按不"]
+        message = "重新排序为 " + " > ".join(words)
+        for rejected in ("不要" + message, message + "，别排了", "重新排序为 暗部 > 不 > 按不", "重新排序为 暗部 > 不要排 > 按不"):
+            self.assertIsNone(self.routing._parse_explicit_order_reorder_command(rejected))
+        preview = await self.followup(
+            message, "", [], raw_operation(op="reorder", operands=words, codes=[], relation="explicit_order"),
+        )
+        self.assertIn("回复「确认」执行", preview)
+        self.assertIn("按不：xfbj / 100（词库）→ xfbjoo / 100", preview)
+        self.assertEqual(self.writes, [])
+        confirmed = await self.answer("确认")
+        self.assertEqual(len(self.writes), 1, confirmed)
+
+    async def test_family_is_resolved_without_opt_in_but_respects_an_explicit_opt_out(self):
+        self.use_prefix_dictionary()
+        msg = "重排 xfbj 系列"
+        with patch.dict(os.environ):
+            os.environ.pop("KEYTAO_SEMANTIC_ROUTE_OPS", None)
+            self.assertIn("reorder", self.chat.enabled_semantic_routes(msg))
+            self.assertNotIn("direct_exec", self.chat.enabled_semantic_routes(msg))
+            os.environ["KEYTAO_SEMANTIC_ROUTE_OPS"] = ""
+            self.assertFalse(self.chat.enabled_semantic_routes(msg))
+            os.environ.pop("KEYTAO_SEMANTIC_ROUTE_OPS")
+            os.environ["KEYTAO_SEMANTIC_SHADOW"] = "1"
+            self.assertFalse(self.chat.enabled_semantic_routes(msg))
+
+    async def followup(self, message, reply, history, model):
+        self.client.create.return_value.choices[0].message.content = json.dumps(model, ensure_ascii=False)
+        ctx = self.chat.TurnContext(
+            bot=None, event=None, platform="qq", user_id=self.author.actor_id,
+            message_text=message, normalized_message_text=message, conv_key=self.author,
+            space_key=self.author.space_key, owner_label="Rea",
+            reply_reference=self.chat.ReplyReferenceInfo(
+                is_reply=bool(reply), is_to_bot=bool(reply), text=reply, message_id="42",
+            ),
+        )
+        with patch.object(self.chat, "get_history", return_value=history), patch.dict(
+            os.environ, {"KEYTAO_SEMANTIC_ROUTE_OPS": "query,reorder,chat,direct_exec"},
+        ):
+            for stage in self.chat.STAGES[self.chat.STAGES.index(self.chat._stage_understand_operation_early):]:
+                if await stage(ctx):
+                    break
+        return ctx.response
+
+    async def test_extend_last_noop_result_after_the_ticketless_turn(self):
+        self.use_prefix_dictionary()
+        message = "重排 xfbj"
+        with patch.object(keytao_review, "rank_code_chain_by_commonness", AsyncMock(return_value={
+            "status": "already_ordered", "proposedOrder": self.rows[:1],
+        })):
+            _, reply = await self.run_semantic_stage(
+                message, raw_operation(op="reorder", operands=[], codes=["xfbj"]),
+            )
+        self.assertEqual(reply, "编码 xfbj 顺序不变。\n• 按不(100)")
+        self.assertIsNone(self.store.get_record(self.author))
+        self.client.create.reset_mock()
+        response = await self.followup(
+            "还有更长的一些编码的都要", reply,
+            [{"role": "user", "content": message}, {"role": "assistant", "content": reply}],
+            raw_operation(op="reorder", operands=[], codes=[], code_scope="prefix"),
+        )
+        self.assertIn("暗部：xfbjo / 100（词库）→ xfbj / 100", response)
+        self.assertEqual(self.client.create.await_count, 1)
+        prompt = self.client.create.await_args.kwargs["messages"][-1]["content"]
+        self.assertIn("previous_result", prompt)
+        self.assertIn("xfbj", prompt)
+        self.assertNotIn("按不", prompt)
+        self.assertEqual(self.writes, [])
+
+    async def test_scope_followup_never_becomes_a_new_word(self):
+        self.use_prefix_dictionary()
+        message = "还有更长的一些编码的都要"
+        reply = "编码 xfbj 顺序不变。\n• 按不(100)"
+        history = [{"role": "assistant", "content": reply}]
+        for model, context in (
+            (raw_operation(op="other", operands=[], codes=[], frame="none"), history),
+            (raw_operation(op="query", operands=[message], codes=[], frame="none"), history),
+            (raw_operation(op="reorder", operands=[], codes=[], code_scope="prefix"), []),
+            (raw_operation(op="reorder", operands=[], codes=[], code_scope="prefix"),
+             [{"role": "assistant", "content": "编码 jdt 顺序不变。"}]),
+        ):
+            with self.subTest(model=model, context=context):
+                response = await self.followup(message, reply, context, model)
+                self.assertIn("编码范围", response)
+                self.assertEqual(self.calls, [])
+                self.get.assert_not_awaited()
+                self.assertIsNone(self.store.get_record(self.author))
+
+    async def test_scope_can_replace_a_lookup_but_not_a_confirmation(self):
+        self.use_prefix_dictionary()
+        self.store.set(self.author, create_pending_trusted_word_record("午时", "wj", "Phrase"))
+        operation = raw_operation(op="reorder", operands=[], codes=["xfbj"], code_scope="prefix")
+        response = await self.followup("重排 xfbj 系列", "", [], operation)
+        self.assertIn("回复「确认」执行", response)
+        ticket = self.store.get_record(self.author)
+        self.assertIsInstance(ticket.state, PendingToolConfirm)
+        self.calls.clear()
+        response = await self.followup("重排 xfbj 系列", "", [], operation)
+        self.assertIn("待确认", response)
+        self.assertIs(self.store.get_record(self.author), ticket)
+        self.assertEqual(self.get.await_count, 1)
+        self.assertEqual(self.calls, [])
+        self.assertEqual(self.writes, [])
+
+    async def test_prefix_lookup_filters_without_touching_a_draft(self):
+        self.use_prefix_dictionary()
+        reply = await self.followup(
+            "只查 xfbj 开头的长码", "", [],
+            raw_operation(op="query", operands=[], codes=["xfbj"], frame="none", code_scope="extensions"),
+        )
+        self.assertIn("暗部(xfbjo)", reply)
+        self.assertIn("安瓿(xfbjoo)", reply)
+        self.assertNotIn("按不", reply)
+        self.assertEqual(self.calls, [])
+        self.assertIsNone(self.store.get_record(self.author))
+
+    async def test_reorder_after_a_family_lookup_reuses_scope_and_refreshes_the_records(self):
+        self.use_prefix_dictionary()
+        message = "列出 xfbj 系列"
+        reply = await self.followup(message, "", [], raw_operation(
+            op="query", frame="none", operands=[], codes=["xfbj"], code_scope="prefix",
+        ))
+        self.assertEqual(self.calls, [])
+        preview = await self.followup(
+            "把这组按常用程度排一下", reply,
+            [{"role": "user", "content": message}, {"role": "assistant", "content": reply}],
+            raw_operation(op="reorder", operands=[], codes=[], code_scope="prefix", scope_text="这组"),
+        )
+        self.assertIn("回复「确认」执行", preview)
+        self.assertEqual(self.get.await_count, 2)
+        self.assertEqual(self.writes, [])
+
+    async def test_prefix_batch_is_complete_or_fails_closed_before_draft_reads(self):
+        self.use_prefix_dictionary()
+        page_one = self.page.json.return_value
+        page_one["pagination"].update(total=7, totalPages=2)
+        page_one["phrases"] += [dict(self.rows[0], word="例" + str(i), id=i) for i in (4, 5, 6)]
+        last = dict(self.rows[1], word="末词", id=7)
+        second = MagicMock()
+        for item, total in (
+            (dict(last, id=1), 7), (dict(last, code="abc"), 7), (dict(last, code="xfbj?"), 7),
+            (dict(last, word=7), 7), (last, 8), (last, 7),
+        ):
+            with self.subTest(row=item, total=total):
+                self.get.reset_mock()
+                self.get.side_effect = [self.page, second]
+                second.json.return_value = {
+                    "phrases": [item], "pagination": dict(page_one["pagination"], page=2, total=total),
+                }
+                reply = await self.followup(
+                    "列出以 xfbj 开头的编码", "", [],
+                    raw_operation(op="query", operands=[], codes=["xfbj"], frame="none", code_scope="prefix"),
+                )
+                if item == last and total == 7:
+                    self.assertIn("末词(xfbjo)", reply)
+                    self.assertIn("共 7 条", reply)
+                else:
+                    self.assertIn("无法核实", reply)
+                    self.assertNotIn("按不", reply)
+                self.assertEqual(self.calls, [])
+                self.assertEqual(self.get.await_count, 2)
+
+    async def test_family_scope_rejects_invented_codes_and_out_of_scope_proposals(self):
+        self.use_prefix_dictionary()
+        for text, changes in (
+            ("重排 xfbj 系列", {"codes": ["xfbj", "xfbjo"]}),
+            ("不要重排 xfbj 系列", {}),
+            ("只重排 xfbj 这个编码的词条", {}),
+            ("重排 xfbj 系列并提交", {}),
+            ("只排 xfbj 本码，不含该系列的长码", {}),
+            ("重排 xfbj", {"scope_text": "重排"}),
+            ("重排 xfbj 系列", {"confidence": "low"}),
+            ("重排 xfbj 系列", {"code_scope": "all"}),
+            ("重排 xfbj 系列", {"op": "delete"}),
+        ):
+            with self.subTest(text=text, changes=changes):
+                model = raw_operation(op="reorder", operands=[], codes=["xfbj"], code_scope="prefix")
+                _, reply = await self.run_semantic_stage(text, {**model, **changes})
+                self.assertIn("未写入", reply)
+                self.get.assert_not_awaited()
+                self.assertEqual(self.calls, [])
+        self.candidates["安瓿"] = ["xf", "xfbjoo"]
+        _, reply = await self.run_semantic_stage(
+            "重排 xfbj 系列", raw_operation(op="reorder", operands=[], codes=["xfbj"], code_scope="prefix"),
+        )
+        self.assertIn("未生成排序计划", reply)
+        self.assertIsNone(self.store.get_record(self.author))
+        self.assertEqual(self.writes, [])
+
+    async def test_exact_reorder_does_not_expand_an_explicit_code(self):
+        self.rows = [{"word": "按不", "code": "xfbj", "type": "Phrase", "weight": 100}]
+        reply = await self.followup(
+            "重排 xfbj 这个编码的词条", "", [],
+            raw_operation(op="reorder", operands=[], codes=["xfbj"]),
+        )
+        self.assertIn("编码 xfbj 顺序不变", reply)
+        self.assertEqual(self.calls[0], ("keytao_lookup_by_code", {"code": "xfbj"}))
+
+    async def test_model_can_ground_a_new_paraphrase_in_the_users_own_words(self):
+        self.use_prefix_dictionary()
+        message = "xfbj 后面接了字母的也算进去，按常用程度排排看"
+        model = raw_operation(op="reorder", operands=[], codes=["xfbj"], code_scope="prefix")
+        _, rejected = await self.run_semantic_stage(message, {**model, "scope_text": "同一系列"})
+        self.assertIn("未写入", rejected)
+        self.get.assert_not_awaited()
+        _, reply = await self.run_semantic_stage(message, {**model, "scope_text": "后面接了字母的也算进去"})
+        self.assertIn("暗部：xfbjo / 100（词库）→ xfbj / 100", reply)
+        self.assertEqual(self.writes, [])
 
     def test_code_list_reorder_parser_accepts_natural_forms_and_rejects_unsafe_frames(self):
         parse_list = self.routing._parse_code_list_reorder_command

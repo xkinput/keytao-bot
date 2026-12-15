@@ -10,7 +10,7 @@ from tests import test_state_machine as harness
 from tests.test_semantic_parser import FakeClient, raw_operation
 
 from keytao_bot.harness.conversation import ConversationAddress
-from keytao_bot.harness.state import MemoryConversationStateStore, PendingToolConfirm
+from keytao_bot.harness.state import MemoryConversationStateStore, PendingToolConfirm, create_pending_trusted_word_record
 
 
 class SemanticModelFirstTests(unittest.IsolatedAsyncioTestCase):
@@ -70,6 +70,95 @@ class SemanticModelFirstTests(unittest.IsolatedAsyncioTestCase):
             raw_operation(op=op, operands=list(operands), codes=list(codes), **changes),
             ensure_ascii=False,
         )
+
+    async def test_previous_entry_requires_fresh_lookup_and_an_explicit_confirmation(self):
+        prompt = "「午时」已在词库（wj）。"
+        self.enterContext(patch.dict(os.environ, {"KEYTAO_SEMANTIC_ROUTE_OPS": "delete,recode,query,direct_exec"}))
+        self.enterContext(patch.object(self.chat, "get_history", return_value=[{"role": "assistant", "content": prompt}]))
+        self.enterContext(patch.object(self.commands, "conversation_state_store", self.store))
+        self.enterContext(patch.object(self.commands, "call_tool_function", self.tool))
+        self.tool.side_effect = None
+        self.tool.return_value = json.dumps({"success": True, "phrases": [
+            {"word": "午时", "code": "wj", "type": "Phrase", "weight": 100},
+        ]})
+        for op, message, codes in (
+            ("recode", "那把这个词改到 wja", ("wja",)), ("delete", "帮我删掉刚才那个词", ()),
+        ):
+            with self.subTest(op=op):
+                self.store.set(self.author, create_pending_trusted_word_record("午时", "wj", "Phrase"))
+                self.store.bind_origin_prompt_digest(self.author, self.chat._chat_routing._prompt_capability_digest(prompt))
+                self.set_model(op, codes=codes, target_ref="previous_entry")
+                ctx = self.context(message)
+                self.tool.reset_mock()
+                self.assertTrue(await self.chat._stage_understand_operation_early(ctx))
+                self.tool.assert_awaited_once_with("keytao_lookup_by_word", {"word": "午时"}, "qq", self.author.actor_id)
+                self.assertIn("确认", ctx.response)
+                self.assertIn("午时", ctx.response)
+                ticket = self.store.get_record(self.author).state
+                self.assertEqual(ticket.function_name, "keytao_understood_command")
+                self.assertEqual(ticket.args["codes"], ["wj", *codes])
+                self.store.delete(self.author)
+
+    async def test_unresolved_pronoun_cannot_reach_a_literal_delete_even_when_model_omits_reference(self):
+        with (
+            patch.dict(os.environ, {"KEYTAO_SEMANTIC_ROUTE_OPS": "delete,query,direct_exec"}),
+            patch.object(self.chat, "get_history", return_value=[]),
+            patch.object(self.commands, "call_tool_function", self.tool),
+        ):
+            for op in ("delete", "query", "other"):
+                self.set_model(op, operands=("它",))
+                ctx = self.context("删除 它")
+                self.assertTrue(await self.chat._stage_understand_operation_early(ctx))
+                self.assertIn("请写明", ctx.response)
+                self.tool.assert_not_awaited()
+                self.assertIsNone(self.store.get_record(self.author))
+
+    async def test_lookup_pronoun_does_not_authorize_a_model_invented_deletion(self):
+        history = [{"role": "user", "content": "查词 午时"}, {"role": "assistant", "content": "「午时」已在词库（wj）。"}]
+        with (
+            patch.dict(os.environ, {"KEYTAO_SEMANTIC_ROUTE_OPS": "delete,query,direct_exec"}),
+            patch.object(self.chat, "get_history", return_value=history),
+            patch.object(self.commands, "call_tool_function", self.tool),
+        ):
+            self.set_model("delete", target_ref="previous_entry")
+            ctx = self.context("查它的编码")
+            self.assertTrue(await self.chat._stage_understand_operation_early(ctx))
+            self.assertIn("未写入", ctx.response)
+            self.tool.assert_not_awaited()
+            self.assertIsNone(self.store.get_record(self.author))
+
+    async def test_explicit_lookup_then_recode_uses_the_fresh_result_and_rejects_drift(self):
+        history = []
+
+        def remember(_owner, _memory, message, reply):
+            history.extend([{"role": "user", "content": message}, {"role": "assistant", "content": reply}])
+
+        self.enterContext(patch.dict(os.environ, {"KEYTAO_SEMANTIC_ROUTE_OPS": "query,recode,direct_exec"}))
+        self.enterContext(patch.object(self.chat, "get_history", return_value=history))
+        self.enterContext(patch.object(self.chat, "remember_conversation", side_effect=remember))
+        self.enterContext(patch.object(self.commands, "conversation_state_store", self.store))
+        self.enterContext(patch.object(self.commands, "call_tool_function", self.tool))
+        self.tool.side_effect = None
+        for current in ("wjo", "wj"):
+            with self.subTest(current=current):
+                row = {"word": "午时", "code": "wj", "type": "Phrase", "weight": 100}
+                self.tool.return_value = json.dumps({"success": True, "phrases": [row]})
+                lookup = self.context("查词 午时")
+                self.assertTrue(await self.chat._stage_understand_operation_early(lookup))
+                self.assertIn("午时", lookup.response)
+                self.assertIsNone(self.store.get_record(self.author))
+                self.tool.reset_mock()
+                self.tool.return_value = json.dumps({"success": True, "phrases": [dict(row, code=current)]})
+                self.set_model("recode", codes=("wja",), target_ref="previous_entry")
+                ctx = self.context("那把这个词改到 wja")
+                self.assertTrue(await self.chat._stage_understand_operation_early(ctx))
+                self.tool.assert_awaited_once_with("keytao_lookup_by_word", {"word": "午时"}, "qq", self.author.actor_id)
+                if current != "wj":
+                    self.assertIsNone(self.store.get_record(self.author))
+                    self.assertIn("未写入", ctx.response)
+                else:
+                    self.assertIn("确认", ctx.response)
+                    self.assertEqual(self.store.get_record(self.author).state.args["codes"], ["wj", "wja"])
 
     async def test_reported_keyword_chat_is_silent_unless_addressed_or_requested(self):
         message = "你得   说 查词 或者文字里带 喵喵 才行   像 喵喵查词淅"

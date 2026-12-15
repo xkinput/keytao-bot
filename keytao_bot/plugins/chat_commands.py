@@ -11417,6 +11417,11 @@ def _validated_word_lookup_entries(
 
 def _candidate_codes_from_encode(data: Dict[str, Any], word: str) -> Tuple[str, ...]:
     """Read the ordered candidate chain returned for one exact word."""
+    if not isinstance(data, dict) or any(
+        data.get(key) is not None and not isinstance(data[key], (list, tuple))
+        for key in ("codes", "candidateCodes", "altCodes", "candidateStatuses")
+    ):
+        return ()
     returned_word = str(data.get("word") or data.get("input") or word).strip()
     if data.get("success") is not True or returned_word != word:
         return ()
@@ -11442,6 +11447,8 @@ def _candidate_codes_from_encode(data: Dict[str, Any], word: str) -> Tuple[str, 
 def _shared_candidate_chain_root(
     entries: List[Dict[str, Any]],
     candidate_codes_by_word: Dict[str, Tuple[str, ...]],
+    *,
+    scope=None,
 ) -> Optional[str]:
     """Find the shortest shared candidate prefix while validating each current code."""
     common_codes: Optional[set[str]] = None
@@ -11458,7 +11465,8 @@ def _shared_candidate_chain_root(
     roots = [
         code
         for code in common_codes or set()
-        if all(current_code.startswith(code) for current_code in current_codes)
+        if (scope is None or scope.includes(code))
+        and all(current_code.startswith(code) for current_code in current_codes)
     ]
     return min(roots, key=lambda code: (len(code), code)) if roots else None
 
@@ -12339,6 +12347,50 @@ async def _try_handle_word_list_reorder_command(
     )
 
 
+async def handle_code_scope(scope, platform, user_id, space_key, owner_label) -> str:
+    """Resolve a family from public records, then use the ordinary draft and reorder checks."""
+    from ..utils.dictionary_status import lookup_code_prefix
+
+    root = scope.root
+    set_turn_flow("word-query" if scope.action == "query" else "draft-op")
+    rows = await lookup_code_prefix(root, MAX_REPLACE_CHAR_ITEMS)
+    incomplete = f"无法核实 {root} 的完整编码范围，请缩小前缀或列出具体编码。本次未写入。"
+    if rows is None:
+        return incomplete
+    groups = {}
+    for row in rows:
+        groups.setdefault(row["code"], []).append(row)
+    live = []
+    for code, phrases in groups.items():
+        group = _validated_code_chain_entries({"success": True, "phrases": phrases}, code)
+        if group is None:
+            return incomplete
+        live.extend(group)
+    if scope.action == "query":
+        matches = [row for row in live if scope.includes(row["code"])]
+        matches.sort(key=lambda row: (len(row["code"]), row["code"], row["weight"], row["word"]))
+        detail = "、".join(f"{row['word']}({row['code']})" for row in matches)
+        label = "的长码" if scope.extensions_only else "系列"
+        return ServerBackedQueryReply(f"编码 {root} {label}共 {len(matches)} 条。" + detail)
+
+    try:
+        data = json.loads(await call_tool_function("keytao_list_draft_items", {}, platform, user_id))
+    except (ValueError, TypeError):
+        return incomplete
+    snapshot = _validated_draft_reorder_snapshot(data) if isinstance(data, dict) else None
+    merged = _merge_live_and_draft_reorder_entries(live, snapshot) if snapshot is not None else None
+    if merged is None:
+        return incomplete
+    entries = [row for row in merged if scope.includes(row["code"])]
+    codes = tuple(dict.fromkeys(row["code"] for row in entries))
+    if len(entries) < 2:
+        detail = _format_word_resolution_rows(entries) if entries else "没有符合条件的词条"
+        return f"编码 {root} 范围内不足两个词条，无法重排。{detail}"
+    return await _rank_code_entries(
+        entries, codes, platform, user_id, space_key, owner_label, scope=scope,
+    )
+
+
 async def _try_handle_code_list_reorder_command(
     message_text: str,
     command_intent: MessageCommandIntent,
@@ -12393,6 +12445,11 @@ async def _try_handle_code_list_reorder_command(
         )
     code_set = set(codes)
     entries = [entry for entry in merged if entry.get("code") in code_set]
+    return await _rank_code_entries(entries, codes, platform, user_id, space_key, owner_label)
+
+
+async def _rank_code_entries(entries, codes, platform, user_id, space_key, owner_label, *, scope=None):
+    codes_label = "、".join(codes)
     entries.sort(key=lambda entry: (
         len(str(entry.get("code") or "")),
         str(entry.get("code") or ""),
@@ -12454,7 +12511,7 @@ async def _try_handle_code_list_reorder_command(
             encode_data,
             word,
         )
-    shared_root = _shared_candidate_chain_root(entries, candidate_codes_by_word)
+    shared_root = _shared_candidate_chain_root(entries, candidate_codes_by_word, scope=scope)
     if shared_root is None:
         return _assert_plain_user_facing_reply(
             "这些编码的词条不在同一候选前缀链："
@@ -12470,6 +12527,16 @@ async def _try_handle_code_list_reorder_command(
         semantic_review_loader=load_semantic_review,
     )
     if not isinstance(ranking, dict) or ranking.get("status") == "ask":
+        if scope is not None:
+            reason = (
+                "常用度证据冲突" if isinstance(ranking, dict) and ranking.get("reason") == "conflicting_evidence"
+                else "常用度证据不足"
+            )
+            return _assert_plain_user_facing_reply(
+                f"编码 {scope.root} 范围内共 {len(entries)} 条，{reason}，还不能确定顺序。\n"
+                + _format_word_resolution_rows(entries)
+                + "\n请用实际词条写出希望的顺序，格式如「重新排序为 词甲 > 词乙 > 词丙」。本次未写入。"
+            )
         return _chain_reorder_ask(
             shared_root,
             str((ranking or {}).get("reason") or "常用度证据不足"),
@@ -13917,6 +13984,27 @@ async def resolve_model_replace(request, platform, user_id, *, message="", origi
     # Only an occupant found by code and absent from the user's text is the bot's own pick.
     _semantic_unnamed_occupant.set((target["word"], code) if old is None and target["word"] not in re.sub(r"\s+", "", message) else None)
     return resolved, (), ""
+
+
+async def preview_previous_entry(request, record, platform, user_id, conv_key, space_key, owner_label):
+    """Re-read the unique referenced row before sealing a confirmation, even in direct mode."""
+    from ..harness.entry_targets import ASK_ENTRY
+
+    word, code = request.operands[0], request.codes[0]
+    try:
+        data = json.loads(await call_tool_function("keytao_lookup_by_word", {"word": word}, platform, user_id))
+    except (TypeError, ValueError, OSError):
+        return ASK_ENTRY
+    entries = _validated_dictionary_delete_entries(data, word) if isinstance(data, dict) else None
+    if (
+        conversation_state_store.get_record(conv_key) is not record
+        or not entries or len(entries) != 1 or entries[0]["code"] != code
+        or record is not None and (record.execution_id or entries[0]["type"] != record.state.phrase_type)
+    ):
+        return f"无法核实「{word}」仍唯一对应 {code}，请重新查词。本次未写入。"
+    if request.op == "query":
+        return ServerBackedQueryReply(f"「{word}」已在词库（{code}）。")
+    return await try_handle_model_command(request, platform, user_id, conv_key, space_key, owner_label) or ASK_ENTRY
 
 
 async def try_handle_model_command(request, platform, user_id, conv_key, space_key, owner_label):

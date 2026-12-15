@@ -137,6 +137,19 @@ def comparison_fields(result):
 
 
 class CommonnessGoldenTests(unittest.IsolatedAsyncioTestCase):
+    async def test_ranking_reads_one_reference_snapshot_and_does_not_reuse_it_next_turn(self):
+        rows = [
+            {"word": word, "weight": index + 100, "code": "ab"}
+            for index, word in enumerate(("平词甲", "平词乙", "平词丙"))
+        ]
+        with patch.object(sqlite3, "connect", wraps=sqlite3.connect) as connect:
+            first = await review.rank_code_chain_by_commonness(rows, offline_only=True)
+            self.assertEqual(len(first["comparisons"]), 3)
+            self.assertEqual(connect.call_count, 1)
+            second = await review.rank_code_chain_by_commonness(rows, offline_only=True)
+            self.assertEqual(connect.call_count, 2)
+            self.assertEqual(first, second)
+
     def setUp(self):
         directory = self.enterContext(tempfile.TemporaryDirectory())
         path = Path(directory) / "reference.sqlite"

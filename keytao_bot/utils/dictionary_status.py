@@ -34,6 +34,45 @@ async def _public_json(path: str, **params) -> dict:
     return data if isinstance(data, dict) else {}
 
 
+async def lookup_code_prefix(root: str, limit: int) -> list[dict] | None:
+    """Read a bounded, complete public prefix result. Never rank a partial page."""
+    if not re.fullmatch(r"[a-z]{2,6}", root):
+        return None
+    rows = []
+    seen = set()
+    total = None
+    page = 1
+    try:
+        async with asyncio.timeout(8):
+            while True:
+                result = await _public_json("/api/phrases/by-code", code=root, page=page)
+                info, items = result.get("pagination"), result.get("phrases")
+                if not isinstance(info, dict) or not isinstance(items, list) or not all(
+                    _count(info.get(k)) for k in ("total", "pageSize", "page", "totalPages")
+                ):
+                    return None
+                if total is None:
+                    total = info["total"]
+                if (info["page"] != page or info["pageSize"] != 6 or info["total"] != total
+                        or total > limit or info["totalPages"] != (total + 5) // 6
+                        or len(items) != min(6, total - len(rows))):
+                    return None
+                for row in items:
+                    if (not isinstance(row, dict) or not _count(row.get("id"))
+                            or not row["id"] or row["id"] in seen
+                            or not isinstance(row.get("word"), str) or not row["word"].strip()
+                            or not isinstance(row.get("code"), str) or not row["code"].startswith(root)
+                            or not re.fullmatch(r"[a-z]{2,12}", row["code"])):
+                        return None
+                    seen.add(row["id"])
+                    rows.append({k: row.get(k) for k in ("word", "code", "type", "weight")})
+                if len(rows) == total:
+                    return rows
+                page += 1
+    except TimeoutError:
+        return None
+
+
 def _timestamp(value: object) -> datetime | None:
     if isinstance(value, str):
         try:

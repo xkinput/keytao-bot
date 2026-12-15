@@ -16,6 +16,7 @@ import sys
 import time
 import unicodedata
 from collections import OrderedDict
+from contextlib import closing
 from contextvars import ContextVar, Token
 from dataclasses import dataclass
 from pathlib import Path
@@ -5792,8 +5793,23 @@ async def _estimate_entity_knowledge_signal(word: str) -> Dict[str, Any]:
     }
 
 
+_rank_references: ContextVar[dict | None] = ContextVar("rank_references", default=None)
+
+
+def _open_commonness_reference() -> sqlite3.Connection:
+    path = reference_db_path().resolve()
+    return sqlite3.connect(f"{path.as_uri()}?mode=ro&immutable=1", uri=True, timeout=0.1)
+
+
 def _query_commonness_reference(word: str) -> Dict[str, Any]:
     key = str(word or "").strip()
+    snapshot = _rank_references.get()
+    if snapshot is not None and key in snapshot:
+        return snapshot[key]
+    return _read_commonness_reference(key)
+
+
+def _read_commonness_reference(key: str, connection: sqlite3.Connection | None = None) -> Dict[str, Any]:
     standards = {"generalLevel": None, "hskLevel": None, "available": False}
     bcc = {"available": False, "attested": False, "perMillion": None,
            "tokenType": "char" if len(key) == 1 else "word", "channels": [],
@@ -5812,14 +5828,11 @@ def _query_commonness_reference(word: str) -> Dict[str, Any]:
             "standards": standards,
         }
 
-    path = reference_db_path().resolve()
+    own_connection = connection is None
     try:
-        connection = sqlite3.connect(
-            f"{path.as_uri()}?mode=ro&immutable=1",
-            uri=True,
-            timeout=0.1,
-        )
-        connection.execute("PRAGMA query_only = ON")
+        if own_connection:
+            connection = _open_commonness_reference()
+            connection.execute("PRAGMA query_only = ON")
         row = connection.execute(
             """
             SELECT corpus_frequency, part_of_speech, dictionary_presence_count
@@ -5862,7 +5875,7 @@ def _query_commonness_reference(word: str) -> Dict[str, Any]:
         except sqlite3.Error as error:
             logger.warning(f"Standards reference unavailable for {key}: {error}")
     finally:
-        if "connection" in locals():
+        if own_connection and connection is not None:
             connection.close()
 
     if row is None:
@@ -7039,6 +7052,21 @@ async def rank_code_chain_by_commonness(
             "evidenceLines": [],
         }
 
+    # Read each word once and close SQLite before any asynchronous web fallback.
+    try:
+        with closing(_open_commonness_reference()) as connection:
+            connection.execute("PRAGMA query_only = ON")
+            snapshot = {word: _read_commonness_reference(word, connection) for word in words}
+    except sqlite3.Error:
+        snapshot = {}
+    token = _rank_references.set(snapshot)
+    try:
+        return await _rank_comparisons(normalized, words, tie_break_order, offline_only)
+    finally:
+        _rank_references.reset(token)
+
+
+async def _rank_comparisons(normalized, words, tie_break_order, offline_only):
     comparisons: List[Dict[str, Any]] = []
     evidence_by_word: Dict[str, str] = {}
     edges: Dict[str, set[str]] = {word: set() for word in words}
@@ -7058,14 +7086,10 @@ async def rank_code_chain_by_commonness(
                 "frontWord": left_word,
                 "behindWord": right_word,
             }
-            evidence_by_word.setdefault(
-                left_word,
-                _comparison_evidence_line(left_word, comparison.get("front")),
-            )
-            evidence_by_word.setdefault(
-                right_word,
-                _comparison_evidence_line(right_word, comparison.get("behind")),
-            )
+            if left_word not in evidence_by_word:
+                evidence_by_word[left_word] = _comparison_evidence_line(left_word, comparison.get("front"))
+            if right_word not in evidence_by_word:
+                evidence_by_word[right_word] = _comparison_evidence_line(right_word, comparison.get("behind"))
 
             verdict = str(comparison.get("verdict") or "not_enough_evidence")
             if (
@@ -7092,7 +7116,7 @@ async def rank_code_chain_by_commonness(
                         "comparisons": [*comparisons, comparison],
                         "evidenceLines": [
                             evidence_by_word[word] for word in words
-                            if not offline_only or word in evidence_by_word
+                            if word in evidence_by_word
                         ],
                     }
             comparisons.append(comparison)
@@ -7105,7 +7129,7 @@ async def rank_code_chain_by_commonness(
                         "comparisons": comparisons,
                         "evidenceLines": [
                             evidence_by_word[word] for word in words
-                            if not offline_only or word in evidence_by_word
+                            if word in evidence_by_word
                         ],
                     }
                 continue

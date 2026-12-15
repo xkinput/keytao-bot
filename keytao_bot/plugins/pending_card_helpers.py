@@ -267,7 +267,8 @@ def _message_authorizes_multiword_subset(
 
 def semantic_direct_exec_allowed(request, violations=()) -> bool:
     return bool(
-        "direct_exec" in {token.strip() for token in os.getenv("KEYTAO_SEMANTIC_ROUTE_OPS", "").split(",")}
+        not request.code_scope and not request.target_ref
+        and "direct_exec" in {token.strip() for token in os.getenv("KEYTAO_SEMANTIC_ROUTE_OPS", "").split(",")}
         and request.frame == "direct" and request.refers_to_pending is False
         and not violations
     )
@@ -394,7 +395,11 @@ def model_add_literal_pair(message: str) -> Optional[Tuple[str, str]]:
 
 
 def enabled_semantic_routes(message: str, *, fast_op: str = "none") -> frozenset[str]:
+    from ..harness.entry_targets import needs_target_resolution
+
     configured = os.getenv("KEYTAO_SEMANTIC_ROUTE_OPS")
+    if configured is None and os.getenv("KEYTAO_SEMANTIC_SHADOW") != "1" and needs_target_resolution(message):
+        return frozenset({"query", "reorder", "recode", "delete"})
     if (
         configured is None and fast_op == "none" and os.getenv("KEYTAO_SEMANTIC_SHADOW") != "1"
         and model_add_literal_pair(message) is not None
@@ -543,6 +548,8 @@ def _render_understood_pending_answer_rule(request, state, prompt: str, message:
 
 def render_understood_command(request) -> str:
     """Render model fields only when the existing grammar preserves them exactly."""
+    if request.code_scope or request.target_ref:
+        return ""
     from ..harness.operation_request import understand_message
 
     op, words, codes = request.op, request.operands, request.codes

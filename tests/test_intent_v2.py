@@ -777,7 +777,7 @@ class VerifierBatchE1Tests(unittest.TestCase):
 class PromptAndSchemaBatchE2Tests(unittest.IsolatedAsyncioTestCase):
     def test_system_prompt_sha256_and_addendum_budget(self):
         digest = hashlib.sha256(SYSTEM_PROMPT.encode("utf-8")).hexdigest()
-        self.assertTrue(digest.startswith("ac5c943e"), digest)
+        self.assertTrue(digest.startswith("70befd22"), digest)
         self.assertLess(len(intent_v2.PROMPT_ADDENDUM), 1000)
         self.assertNotIn("needs_confirmation", intent_v2.PROMPT_ADDENDUM)
         self.assertIn("candidate_index=null", intent_v2.PROMPT_ADDENDUM)
