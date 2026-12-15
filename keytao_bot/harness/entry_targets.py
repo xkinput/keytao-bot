@@ -4,7 +4,10 @@ import re
 from dataclasses import dataclass, replace
 
 from .operation_request import OperationRequest
-from .family_order import CLARIFY_ORDER, FamilyOrder, order_and_removal, receipt_members, resolve_family_order
+from .family_order import (
+    CLARIFY_ORDER, FamilyEdits, FamilyOrder, names_family, order_and_removal,
+    plan_edits, receipt_members, resolve_family_order, standalone_list_edit,
+)
 
 
 @dataclass(frozen=True)
@@ -62,7 +65,11 @@ def previous_result(history, reply, message: str = "") -> dict | None:
     if not match:
         return None
     if match[2] in {"系列共 ", "的长码共 "}:
-        return {"op": "query", "code": match[1], "code_scope": "prefix" if match[2] == "系列共 " else "extensions"}
+        result = {"op": "query", "code": match[1], "code_scope": "prefix" if match[2] == "系列共 " else "extensions"}
+        members = receipt_members(content)
+        if members:
+            result["members"] = members
+        return result
     members = receipt_members(content)
     if members:
         return {"op": "reorder", "code": match[1], "members": members}
@@ -85,7 +92,7 @@ def needs_previous_result(message: str) -> bool:
 def needs_target_resolution(message: str) -> bool:
     """Protect references and families from earlier literal-word command parsers."""
     return bool(
-        order_and_removal(message) or is_scope_followup(message)
+        order_and_removal(message) or is_scope_followup(message) or names_family(message)
         or _CODE.search(message) and _FAMILY.search(message) and re.search(r"查|排|调序|优先|编码|列出|删|移|改|添加", message)
         or _REFERENCE.search(message) and (
             re.search(r"改到|改成|改码|换码|移到|调到|删(?:除|掉)?\s*(?:它|这|那|该词|刚才|上面|上一)", message)
@@ -98,12 +105,17 @@ def needs_target_resolution(message: str) -> bool:
 def resolve_entry_target(
     message: str, request: OperationRequest, *, decision, violations, routes,
     busy: bool, mixed: bool, previous: dict | None,
-) -> CodeScope | FamilyOrder | OperationRequest | str | None:
+) -> CodeScope | FamilyEdits | FamilyOrder | OperationRequest | str | None:
     """None defers to exact commands. An unresolved range must never become an exact write."""
+    if isinstance(decision, dict) and decision.get("edits", []) != []:
+        return plan_edits(message, request, decision, previous, routes, busy or mixed or violations)
     if order_and_removal(message) or isinstance(decision, dict) and decision.get("removed_words"):
         if mixed:
             return CLARIFY_ORDER
         return resolve_family_order(message, request, decision, previous, routes, busy, violations)
+    standalone = standalone_list_edit(message, previous, request, decision, routes, busy or mixed or violations)
+    if standalone is not None:
+        return standalone
     codes = tuple(token.lower() for token in _CODE.findall(message))
     scope = request.code_scope
     expands = _FAMILY.search(message)

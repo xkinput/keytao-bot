@@ -12351,8 +12351,19 @@ async def _try_handle_word_list_reorder_command(
 
 
 async def preview_family_order(order, platform, user_id, conv_key, space_key, owner_label):
-    """Send both clauses through the same strict shift preview and confirmation."""
+    """Bind a named scope once, then revalidate it in the strict shift tool."""
+    from ..harness.family_order import CLARIFY_EDIT, FamilyEdits, compile_edits
+    from ..utils.dictionary_status import lookup_code_prefix
+
     set_turn_flow("draft-op")
+    if isinstance(order, FamilyEdits):
+        rows = await lookup_code_prefix(order.root, 20)
+        if not rows or any(row["type"] != "Phrase" or type(row["weight"]) is not int for row in rows):
+            return CLARIFY_EDIT
+        rows.sort(key=lambda row: (len(row["code"]), row["code"]))
+        order = compile_edits(order, tuple((row["word"], row["code"], row["weight"]) for row in rows))
+        if isinstance(order, str):
+            return order
     return await _execute_confirmed_tool(
         PendingToolConfirm(
             function_name="keytao_shift_phrase_code",
@@ -12368,7 +12379,7 @@ async def preview_family_order(order, platform, user_id, conv_key, space_key, ow
     )
 
 
-async def handle_code_scope(scope, platform, user_id, space_key, owner_label) -> str:
+async def handle_code_scope(scope, platform, user_id, space_key, owner_label, *, message: str) -> str:
     """Resolve a family from public records, then use the ordinary draft and reorder checks."""
     from ..utils.dictionary_status import lookup_code_prefix
 
@@ -12390,10 +12401,20 @@ async def handle_code_scope(scope, platform, user_id, space_key, owner_label) ->
     if scope.action == "query":
         matches = [row for row in live if scope.includes(row["code"])]
         matches.sort(key=lambda row: (len(row["code"]), row["code"], row["weight"], row["word"]))
+        if (
+            not scope.extensions_only and 2 <= len(matches) <= 20
+            and len(groups) == len(matches) and all(row["type"] == "Phrase" for row in matches)
+        ):
+            return ServerBackedQueryReply(
+                f"编码 {root} 系列共 {len(matches)} 条。\n" + _format_word_resolution_rows(matches)
+            )
         detail = "、".join(f"{row['word']}({row['code']})" for row in matches)
         label = "的长码" if scope.extensions_only else "系列"
         return ServerBackedQueryReply(f"编码 {root} {label}共 {len(matches)} 条。" + detail)
 
+    from ..harness.family_order import CLARIFY_EDIT, mentions_entry
+    if mentions_entry(message, live):
+        return CLARIFY_EDIT
     try:
         data = json.loads(await call_tool_function("keytao_list_draft_items", {}, platform, user_id))
     except (ValueError, TypeError):

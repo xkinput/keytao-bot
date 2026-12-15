@@ -6444,14 +6444,18 @@ async def _stage_understand_operation_early(ctx: TurnContext) -> bool:
         return False
     entry_source = _strip_command_message_prefixes(ctx.normalized_message_text)
     from ..harness.entry_targets import ASK_ENTRY, CLARIFY, is_scope_followup, needs_target_resolution
+    from ..harness.family_order import CLARIFY_EDIT, references_members, unbound_list_edit
 
-    if needs_target_resolution(entry_source):
-        if enabled_semantic_routes(entry_source):
-            handled = await _stage_understand_operation(ctx)
+    previous = _entry_reference(ctx, record)
+    family_reference = references_members(entry_source, previous)
+    unbound = unbound_list_edit(ctx.reply_reference, previous)
+    if needs_target_resolution(entry_source) or family_reference or unbound:
+        if not unbound and enabled_semantic_routes(entry_source, family_reference=family_reference):
+            handled = await _stage_understand_operation(ctx, previous=previous)
             ctx.operation_understood_early = True
             if handled:
                 return True
-        ctx.response = CLARIFY if is_scope_followup(entry_source) else ASK_ENTRY
+        ctx.response = CLARIFY_EDIT if unbound else CLARIFY if is_scope_followup(entry_source) else ASK_ENTRY
         remember_conversation(ctx.conv_key, ctx.memory_context, ctx.normalized_message_text, ctx.response)
         await _finish_ai_chat_response(
             ctx.bot, ctx.event, ctx.user_id, ctx.memory_context, ctx.response, ctx.QQMessageSegment,
@@ -6546,7 +6550,7 @@ async def _stage_understand_operation_early(ctx: TurnContext) -> bool:
         response = await _chat_commands.try_handle_advertised_shift(
             ctx.normalized_message_text, ctx.platform, ctx.user_id, ctx.conv_key,
             ctx.space_key, ctx.owner_label, reply_reference=ctx.reply_reference,
-            require_bound_operand=True, history=get_history(ctx.conv_key),
+            require_bound_operand=True, history=ctx.history if ctx.history is not None else get_history(ctx.conv_key),
         )
     if response is not None:
         ctx.operation_understood_early = True
@@ -6871,16 +6875,16 @@ async def _handle_explicit_single_word_lookup(
 
 def _entry_reference(ctx: TurnContext, record: Optional[PendingStateRecord]) -> Optional[dict]:
     from ..harness.entry_targets import needs_previous_result, previous_result
-    from ..harness.family_order import order_and_removal
+    from ..harness.family_order import references_members
 
-    if ctx.conv_key is None or not (ctx.reply_reference.is_reply or needs_previous_result(ctx.normalized_message_text)):
+    if ctx.conv_key is None:
         return None
     owner = normalize_conversation_key(ctx.conv_key, ctx.space_key)
     if owner.actor_id != str(ctx.user_id) or owner.platform != ctx.platform:
         return None
     if record is None or (
         isinstance(record.state, PendingTrustedWordRecord) and not record.execution_id
-        and record.owner_key == owner and order_and_removal(ctx.normalized_message_text)
+        and record.owner_key == owner
     ):
         reply = ctx.reply_reference
         if ctx.platform == "qq" and reply.is_reply and reply.mentioned_user_ids:
@@ -6888,7 +6892,17 @@ def _entry_reference(ctx: TurnContext, record: Optional[PendingStateRecord]) -> 
                 return None
             # OneBot arrays include the transport mention, while stored history contains only the body.
             reply = replace(reply, text=re.sub(rf"^@{re.escape(str(ctx.user_id))}\s+", "", reply.text, count=1))
-        return previous_result(get_history(ctx.conv_key), reply, ctx.normalized_message_text)
+        if ctx.history is None:
+            ctx.history = get_history(ctx.conv_key)
+        previous = previous_result(ctx.history, reply, ctx.normalized_message_text)
+        if previous and previous.get("members") and (
+            reply.is_reply or references_members(ctx.normalized_message_text, previous)
+        ):
+            return previous
+        if record is None:
+            return previous if reply.is_reply or needs_previous_result(ctx.normalized_message_text) else None
+        if not reply.is_reply and not needs_previous_result(ctx.normalized_message_text):
+            return None
     state = record.state
     if (
         not isinstance(state, PendingTrustedWordRecord) or state.context_only or record.execution_id
@@ -6904,9 +6918,9 @@ def _entry_reference(ctx: TurnContext, record: Optional[PendingStateRecord]) -> 
     return {"op": "query", "word": state.word, "code": state.code}
 
 
-async def _stage_understand_operation(ctx: TurnContext) -> bool:
+async def _stage_understand_operation(ctx: TurnContext, *, previous=None) -> bool:
     """Understand once before command parsers, then stage author-owned plans."""
-    from ..harness.entry_targets import CodeScope, FamilyOrder, needs_target_resolution, resolve_entry_target
+    from ..harness.entry_targets import CodeScope, FamilyEdits, FamilyOrder, needs_target_resolution, resolve_entry_target
 
     if ctx.operation_understood_early:
         return False
@@ -6933,10 +6947,12 @@ async def _stage_understand_operation(ctx: TurnContext) -> bool:
 
     fast_request = ctx.operation_request
     fast_op = fast_request.op if fast_request is not None else "none"
-    route_ops = enabled_semantic_routes(ctx.normalized_message_text, fast_op=fast_op)
+    from ..harness.family_order import references_members
+    family_reference = references_members(ctx.normalized_message_text, previous)
+    route_ops = enabled_semantic_routes(ctx.normalized_message_text, fast_op=fast_op, family_reference=family_reference)
     if (
         fast_request is not None and fast_request.op == "delete" and "delete" in route_ops
-        and not needs_target_resolution(ctx.normalized_message_text)
+        and not family_reference and not needs_target_resolution(ctx.normalized_message_text)
         and not ctx.reply_reference.is_reply
         and _chat_commands.semantic_direct_exec_allowed(fast_request)
     ):
@@ -6962,7 +6978,8 @@ async def _stage_understand_operation(ctx: TurnContext) -> bool:
                 pending_snapshot = None
             message = ctx.normalized_message_text
             pending_context = _pending_context_for_command_intent(pending_snapshot)
-            previous = _entry_reference(ctx, current_record)
+            if previous is None:
+                previous = _entry_reference(ctx, current_record)
             shadow_v2 = os.getenv("KEYTAO_INTENT_V2_SHADOW") == "1"
             async with AsyncOpenAI(
                 api_key=OPENAI_API_KEY, base_url=OPENAI_BASE_URL,
@@ -7100,13 +7117,13 @@ async def _stage_understand_operation(ctx: TurnContext) -> bool:
         if target is not None:
             if isinstance(target, str):
                 ctx.response = target
-            elif isinstance(target, FamilyOrder):
+            elif isinstance(target, (FamilyEdits, FamilyOrder)):
                 ctx.response = await _chat_commands.preview_family_order(
                     target, ctx.platform, ctx.user_id, ctx.conv_key, ctx.space_key, ctx.owner_label,
                 )
             elif isinstance(target, CodeScope):
                 ctx.response = await _chat_commands.handle_code_scope(
-                    target, ctx.platform, ctx.user_id, ctx.space_key, ctx.owner_label,
+                    target, ctx.platform, ctx.user_id, ctx.space_key, ctx.owner_label, message=message,
                 )
             else:
                 ctx.response = await _chat_commands.preview_previous_entry(

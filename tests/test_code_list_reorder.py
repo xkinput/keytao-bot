@@ -273,7 +273,7 @@ class CodeListReorderTests(unittest.IsolatedAsyncioTestCase):
             os.environ["KEYTAO_SEMANTIC_SHADOW"] = "1"
             self.assertFalse(self.chat.enabled_semantic_routes(msg))
 
-    async def followup(self, message, reply, history, model, *, mentioned=()):
+    async def followup(self, message, reply, history, model, *, mentioned=(), default_routes=False):
         self.client.create.return_value.choices[0].message.content = json.dumps(model, ensure_ascii=False)
         ctx = self.chat.TurnContext(
             bot=None, event=None, platform="qq", user_id=self.author.actor_id,
@@ -287,6 +287,8 @@ class CodeListReorderTests(unittest.IsolatedAsyncioTestCase):
         with patch.object(self.chat, "get_history", return_value=history), patch.dict(
             os.environ, {"KEYTAO_SEMANTIC_ROUTE_OPS": "query,reorder,delete,chat,direct_exec"},
         ):
+            if default_routes:
+                os.environ.pop("KEYTAO_SEMANTIC_ROUTE_OPS")
             for stage in self.chat.STAGES[self.chat.STAGES.index(self.chat._stage_understand_operation_early):]:
                 if await stage(ctx):
                     break
@@ -358,6 +360,345 @@ class CodeListReorderTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("删除「按不」", preview)
         self.assertIn("暗部：xfbjo / 100（词库）→ xfbj / 100", preview)
         self.assertIn("安瓿：xfbjoo / 100（词库）→ xfbjo / 100", preview)
+        self.assertEqual(self.writes, [])
+
+    async def test_edit_steps_compose_and_keep_unmentioned_words(self):
+        reply, history = await self.family_receipt()
+        message = "把安瓿提到最前面，按不这条麻烦删掉，其他照旧"
+        model = raw_operation(op="reorder", operands=[], codes=[], edits=[
+            {"action": "first", "refs": ["安瓿"], "text": "把安瓿提到最前面"},
+            {"action": "remove", "refs": ["按不"], "text": "按不这条麻烦删掉"},
+        ])
+        preview = await self.followup(message, reply, history, model)
+        self.assertIn("安瓿：xfbjoo / 100（词库）→ xfbj / 100", preview)
+        self.assertIn("删除「按不」", preview)
+        self.assertIn("回复「确认」执行", preview)
+        self.assertEqual(self.writes, [])
+        await self.answer("确认")
+        self.assertEqual(len(self.writes), 1)
+        self.assertCountEqual([(i["action"], i["word"], i["code"]) for i in self.writes[0]], [
+            ("Delete", "按不", "xfbj"), ("Delete", "安瓿", "xfbjoo"), ("Create", "安瓿", "xfbj"),
+        ])
+
+    async def test_position_edits_use_original_indices_and_preserve_all_other_members(self):
+        reply, history = await self.family_receipt()
+        for text, steps, expected in (
+            ("第二个跟最后一个换个位置", [("swap", ["第二个", "最后一个"])], ["按不", "安瓿", "暗部"]),
+            ("暗部往后放，排到最后", [("last", ["暗部"])], ["按不", "安瓿", "暗部"]),
+            ("安瓿紧挨着按不后边", [("after", ["安瓿", "按不"])], ["按不", "安瓿", "暗部"]),
+            ("让安瓿跑到暗部前边", [("before", ["安瓿", "暗部"])], ["按不", "安瓿", "暗部"]),
+            ("在暗部前面放安瓿", [("before", ["安瓿", "暗部"])], ["按不", "安瓿", "暗部"]),
+            ("把安瓿放在第一位", [("first", ["安瓿"])], ["安瓿", "按不", "暗部"]),
+            ("先把第三条挪到开头，再把第一条移到末尾", [
+                ("first", ["第三条"]), ("last", ["第一条"]),
+            ], ["安瓿", "暗部", "按不"]),
+        ):
+            with self.subTest(text=text):
+                self.store.delete(self.author)
+                clauses = text.split("，") if len(steps) > 1 else [text]
+                preview = await self.followup(text, "", history, raw_operation(
+                    op="reorder", operands=[], codes=[], edits=[
+                        {"action": action, "refs": refs, "text": clause}
+                        for (action, refs), clause in zip(steps, clauses)
+                    ],
+                ))
+                self.assertIn(" > ".join(expected), preview)
+                self.assertIn("回复「确认」执行", preview)
+                self.assertIn("members", self.client.create.await_args.kwargs["messages"][-1]["content"])
+                self.assertEqual(self.writes, [])
+        await self.answer("确认")
+        self.assertEqual(len(self.writes), 1)
+        self.assertCountEqual([(i["action"], i["word"], i["code"]) for i in self.writes[0]], [
+            ("Delete", "按不", "xfbj"), ("Delete", "安瓿", "xfbjoo"),
+            ("Create", "安瓿", "xfbj"), ("Create", "按不", "xfbjoo"),
+        ])
+
+    async def test_public_prefix_lookup_supports_implicit_followup_without_route_override(self):
+        self.use_prefix_dictionary()
+        message = "列出 xfbj 系列"
+        reply = await self.followup(message, "", [], raw_operation(
+            op="query", frame="none", operands=[], codes=["xfbj"], code_scope="prefix",
+        ), default_routes=True)
+        history = [{"role": "user", "content": message}, {"role": "assistant", "content": reply}]
+        self.client.create.reset_mock()
+        preview = await self.followup("最后一条置顶", "", history, raw_operation(
+            op="reorder", operands=[], codes=[], edits=[
+                {"action": "first", "refs": ["最后一条"], "text": "最后一条置顶"},
+            ],
+        ), default_routes=True)
+        self.assertIn("安瓿 > 按不 > 暗部", preview)
+        self.assertEqual(self.client.create.await_count, 1)
+        self.assertEqual(self.writes, [])
+        self.page.json.return_value["phrases"][2]["weight"] = 110
+        await self.answer("确认")
+        self.assertEqual(self.writes, [])
+
+    async def test_unsupported_or_contradictory_edits_never_create_partial_tickets(self):
+        reply, history = await self.family_receipt()
+        front = {"action": "first", "refs": ["安瓿"], "text": "安瓿置顶"}
+        for clause, action, refs in (
+            ("按不留着", "remove", ["按不"]),
+            ("别删按不", "remove", ["按不"]),
+            ("按不先别删了", "remove", ["按不"]),
+            ("删掉按不然", "remove", ["按不"]),
+            ("删除按不词", "remove", ["按不"]),
+            ("删倒数第二条", "remove", ["第二条"]),
+            ("删除第二条", "remove", ["第一条"]),
+            ("删除按不和新词", "remove", ["按不"]),
+            ("删掉按不顺带提交", "remove", ["按不"]),
+            ("安瓿放最后", "last", ["安瓿"]),
+            ("暗部放第一", "first", ["暗部"]),
+            ("暗部放到按不后面", "before", ["暗部", "按不"]),
+            ("暗部放在安瓿前面", "before", ["暗部", "安瓿"]),
+            ("按不和新词垫底", "last", ["按不"]),
+            ("暗部瓶放到末尾", "last", ["暗部"]),
+            ("在暗部后面放按不", "after", ["暗部", "按不"]),
+            ("按不最后", "first", ["按不"]),
+            ("暗部也置顶", "last", ["暗部"]),
+            ("按不很少用", "last", ["按不"]),
+            ("暗部和按不对调", "swap", ["暗部", "暗部"]),
+            ("删除第九个", "remove", ["第九个"]),
+            ("删掉按不", "remove", ["按不", 42]),
+            ("清空草稿", "clear", ["暗部"]),
+        ):
+            with self.subTest(clause=clause):
+                self.store.delete(self.author)
+                preview = await self.followup("安瓿置顶，" + clause, reply, history, raw_operation(
+                    op="reorder", operands=[], codes=[], edits=[
+                        front, {"action": action, "refs": refs, "text": clause},
+                    ],
+                ))
+                self.assertIn("未写入", preview)
+                self.assertIsNone(self.store.get_record(self.author))
+        self.assertEqual(self.writes, [])
+
+    async def test_one_turn_scope_and_edits_fetch_the_list_instead_of_guessing_its_contents(self):
+        self.use_prefix_dictionary()
+        message = "xfbj 系列，安瓿置顶，删掉按不"
+        model = raw_operation(op="reorder", operands=[], codes=["xfbj"], code_scope="prefix",
+                              scope_text="xfbj 系列", edits=[
+            {"action": "first", "refs": ["安瓿"], "text": "安瓿置顶"},
+            {"action": "remove", "refs": ["按不"], "text": "删掉按不"},
+        ])
+        for invalid in (
+            {"codes": ["jdt"]}, {"scope_text": "xfbj"}, {"code_scope": "extensions"},
+            {"submit_after": True}, {"confidence": "low"},
+        ):
+            with self.subTest(invalid=invalid):
+                reply = await self.followup(message, "", [], {**model, **invalid}, default_routes=True)
+                self.assertIn("未写入", reply)
+                self.assertIsNone(self.store.get_record(self.author))
+        self.get.assert_not_awaited()
+        self.client.create.reset_mock()
+        preview = await self.followup(message, "", [], model, default_routes=True)
+        self.assertIn("安瓿：xfbjoo / 100（词库）→ xfbj / 100", preview)
+        self.assertIn("删除「按不」", preview)
+        self.assertIn("暗部", preview)
+        self.assertEqual(self.writes, [])
+        self.assertEqual(self.client.create.await_count, 1)
+        self.assertIn("edits", self.client.create.await_args.kwargs["messages"][0]["content"])
+        await self.answer("确认")
+        self.assertEqual(len(self.writes), 1)
+
+    async def test_compound_request_never_falls_through_to_a_single_model_operation(self):
+        reply, history = await self.family_receipt()
+        single = self.enterContext(patch.object(self.commands, "execute_model_command_direct",
+                                                new=AsyncMock(return_value="unexpected isolated operation")))
+        for model in (
+            raw_operation(op="delete", operands=["按不"], codes=[]),
+            raw_operation(op="other", operands=[], codes=[], confidence="low", frame="none"),
+            raw_operation(op="reorder", operands=["安瓿"], codes=[]),
+            raw_operation(op="reorder", operands=[], codes=[], edits=[
+                {"action": "first", "refs": ["安瓿"], "text": "安瓿置顶"},
+            ]),
+        ):
+            for quote in (reply, ""):
+                with self.subTest(op=model["op"], quoted=bool(quote)):
+                    self.store.delete(self.author)
+                    result = await self.followup("安瓿置顶，删掉按不", quote, history, model)
+                    self.assertIn("未写入", result)
+                    self.assertIsNone(self.store.get_record(self.author))
+        single.assert_not_awaited()
+        self.assertEqual(self.writes, [])
+        self.assertEqual(self.calls, [])
+
+    async def test_final_position_and_source_reference_are_different(self):
+        reply, history = await self.family_receipt()
+        for text, refs, expected in (
+            ("我习惯让安瓿占第二位", ["安瓿", "第二位"], "按不 > 安瓿 > 暗部"),
+            ("第三条给我挪去第1个", ["第三条", "第1个"], "安瓿 > 按不 > 暗部"),
+            ("第二个词放最后一位", ["第二个", "最后一位"], "按不 > 安瓿 > 暗部"),
+        ):
+            with self.subTest(text=text):
+                self.store.delete(self.author)
+                preview = await self.followup(text, reply, history, raw_operation(
+                    op="reorder", operands=[], codes=[], edits=[
+                        {"action": "at", "refs": refs, "text": text},
+                    ],
+                ))
+                self.assertIn(expected, preview)
+                self.assertEqual(self.writes, [])
+
+    async def test_single_delete_prediction_cannot_write_part_of_a_family_instruction(self):
+        reply, history = await self.family_receipt()
+        async def call(name, args, platform, user_id, **kwargs):
+            if name == "keytao_lookup_by_word":
+                return json.dumps({"success": True, "word": "安瓿", "phrases": [self.rows[2]]})
+            if name == "keytao_batch_add_to_draft":
+                return json.dumps(await self._strict_batch_add(platform, user_id, **args))
+            if name == "keytao_get_batch_preview":
+                return json.dumps({"success": False})
+            return await self.call(name, args, platform, user_id, **kwargs)
+
+        self.commands.call_tool_function.side_effect = call
+        self.chat.call_tool_function.side_effect = call
+        for text in ("暗部置顶，删掉安瓿", "按不和暗部对调，删掉安瓿", "安瓿删掉，暗部垫底",
+                     "让暗部坐头把交椅，删掉安瓿", "删掉安瓿，剩下的倒过来", "暗部挪到第1位，删掉安瓿",
+                     "删掉安瓿，暗部先于按不", "暗部紧跟按不，删掉安瓿", "删掉安瓿，暗部占第1位",
+                     "暗部置顶，安瓿拿掉", "暗部置顶，剔除安瓿", "暗部挪到第1位，去除安瓿",
+                     "暗部置顶，安瓿清掉", "暗部置顶，安瓿先留着", "把暗部放到第一，安瓿不要了"):
+            for quote in (reply, ""):
+                with self.subTest(text=text, quoted=bool(quote)):
+                    self.store.delete(self.author)
+                    self.writes.clear()
+                    result = await self.followup(text, quote, history, raw_operation(
+                        op="delete", operands=["安瓿"], codes=[],
+                    ))
+                    self.assertEqual(self.writes, [])
+                    self.assertIsNone(self.store.get_record(self.author))
+                    self.assertIn("未写入", result)
+
+    async def test_unbound_or_partial_family_edit_does_not_take_another_route(self):
+        reply, history = await self.family_receipt()
+        single = self.enterContext(patch.object(self.commands, "execute_model_command_direct",
+                                                new=AsyncMock(return_value="unexpected isolated operation")))
+        for quote, context, mentioned in (
+            (reply, [], ()), (reply, history, ("someone-else",)), (reply + "伪造", history, ()),
+        ):
+            with self.subTest(quote=quote, mentioned=mentioned):
+                for text in ("暗部挪到第1位，删掉安瓿", "暗部先于按不，安瓿拿掉"):
+                    result = await self.followup(text, quote, context, raw_operation(
+                        op="delete", operands=["安瓿"], codes=[],
+                    ), mentioned=mentioned)
+                    self.assertIn("未写入", result)
+                    self.assertIsNone(self.store.get_record(self.author))
+        single.assert_not_awaited()
+        for text in ("xfbj 系列，暗部挪到第1位，删掉安瓿", "xfbj 系列，暗部置顶，安瓿拿掉"):
+            result = await self.followup(text, "", [], raw_operation(
+                op="reorder", operands=[], codes=["xfbj"], code_scope="prefix",
+            ))
+            self.assertIn("未写入", result)
+        self.assertEqual(self.writes, [])
+        self.assertIsNone(self.store.get_record(self.author))
+
+    async def test_position_after_removal_counts_remaining_slots_only(self):
+        reply, history = await self.family_receipt()
+        for clause in ("暗部排在第二位", "暗部排在倒数第一位"):
+            with self.subTest(clause=clause):
+                self.store.delete(self.author)
+                preview = await self.followup("删掉按不，" + clause, reply, history, raw_operation(
+                    op="reorder", operands=[], codes=[], edits=[
+                        {"action": "remove", "refs": ["按不"], "text": "删掉按不"},
+                        {"action": "at", "refs": ["暗部", clause[4:]], "text": clause},
+                    ],
+                ))
+                self.assertIn("安瓿：xfbjoo / 100（词库）→ xfbj / 100", preview)
+                self.assertIn("删除「按不」", preview)
+                self.assertEqual(self.writes, [])
+
+    async def test_explicit_order_can_precede_or_follow_a_complete_removal(self):
+        reply, history = await self.family_receipt()
+        model = raw_operation(op="reorder", relation="explicit_order", operands=["暗部", "安瓿"],
+                              codes=[], removed_words=["按不"])
+        for text in (
+            "暗部 > 安瓿，按不删掉吧", "把按不删掉，暗部 > 安瓿", "暗部 > 安瓿，麻烦删掉按不",
+            "按不这条请删除。暗部 > 安瓿", "请把按不删掉，暗部优先于安瓿",
+        ):
+            with self.subTest(text=text):
+                self.store.delete(self.author)
+                result = await self.followup(text, reply, history, model)
+                self.assertIn("删除「按不」", result)
+                self.assertIn("暗部：xfbjo / 100（词库）→ xfbj / 100", result)
+                self.assertIn("回复「确认」执行", result)
+                self.assertEqual(self.writes, [])
+
+    async def test_unfamiliar_position_cue_is_grounded_and_cannot_authorize_removal(self):
+        reply, history = await self.family_receipt()
+        for text, cue, action, ref in (
+            ("请让「安瓿」坐头把交椅", "坐头把交椅", "first", "安瓿"),
+            ("麻烦让第一条替大家收个尾", "替大家收个尾", "last", "第一条"),
+        ):
+            with self.subTest(text=text):
+                self.store.delete(self.author)
+                result = await self.followup(text, reply, history, raw_operation(
+                    op="reorder", operands=[], codes=[], edits=[
+                        {"action": action, "refs": [ref], "text": text, "cue": cue},
+                    ],
+                ))
+                self.assertIn("回复「确认」执行", result)
+                self.assertIn("安瓿 > 按不 > 暗部" if action == "first" else "暗部 > 安瓿 > 按不", result)
+                self.assertEqual(self.writes, [])
+        for phrase in ("不要置顶", "往末尾挪", "删掉", "提到前面并提交", "替换成新词", "放最后", "坐头把交椅吗"):
+            text = "请让「安瓿」" + phrase
+            with self.subTest(phrase=phrase):
+                self.store.delete(self.author)
+                result = await self.followup(text, reply, history, raw_operation(
+                    op="reorder", operands=[], codes=[], edits=[
+                        {"action": "first", "refs": ["安瓿"], "text": text, "cue": phrase},
+                    ],
+                ))
+                self.assertIn("未写入", result)
+                self.assertIsNone(self.store.get_record(self.author))
+
+    async def test_longer_chain_only_checks_new_encodings_for_entries_that_move(self):
+        self.use_prefix_dictionary()
+        new_row = {"word": "安保", "code": "xfbjooo", "type": "Phrase", "weight": 100}
+        self.page.json.return_value["phrases"].append(dict(new_row, id=4))
+        self.page.json.return_value["pagination"]["total"] = 4
+        self.candidates = {"安瓿": ["xfbjo", "xfbjoo"], "暗部": ["xfbjo", "xfbjoo"]}
+        lookups = []
+        original = self._fetch_encode_candidates
+
+        async def fetch(word, requested_code):
+            lookups.append(word)
+            return await original(word, requested_code)
+
+        self._fetch_encode_candidates = fetch
+        reply = await self.followup("列出 xfbj 系列", "", [], raw_operation(
+            op="query", frame="none", operands=[], codes=["xfbj"], code_scope="prefix",
+        ))
+        preview = await self.followup("把第二个和第三个对调", reply,
+            [{"role": "assistant", "content": reply}], raw_operation(
+                op="reorder", operands=[], codes=[], edits=[
+                    {"action": "swap", "refs": ["第二个", "第三个"], "text": "把第二个和第三个对调"},
+                ],
+            ))
+        self.assertIn("按不 > 安瓿 > 暗部 > 安保", preview)
+        self.assertCountEqual(lookups, ["安瓿", "暗部"])
+        self.assertEqual(self.writes, [])
+        await self.answer("确认")
+        self.assertCountEqual(lookups, ["安瓿", "暗部"] * 2)
+        self.assertEqual(len(self.writes), 1)
+        self.assertEqual({item["word"] for item in self.writes[0]}, {"暗部", "安瓿"})
+
+    async def test_complete_standalone_list_commands_keep_their_author_preview(self):
+        reply, history = await self.family_receipt()
+        preview = await self.followup("重新排序为 安瓿 > 暗部 > 按不", reply, history, raw_operation(
+            op="reorder", operands=["安瓿", "暗部", "按不"], codes=[], relation="explicit_order",
+        ))
+        self.assertIn("安瓿 > 暗部 > 按不", preview)
+        self.assertIn("回复「确认」执行", preview)
+        self.store.delete(self.author)
+        self.commands.call_tool_function.side_effect = None
+        self.commands.call_tool_function.return_value = json.dumps({
+            "success": True, "word": "安瓿", "phrases": [self.rows[2]],
+        })
+        preview = await self.followup("删除安瓿", reply, history, raw_operation(
+            op="delete", operands=["安瓿"], codes=[],
+        ))
+        self.assertIn("确认", preview)
+        self.assertIn("安瓿", preview)
+        self.assertIsInstance(self.store.get_record(self.author).state, PendingToolConfirm)
         self.assertEqual(self.writes, [])
 
     async def test_family_order_rechecks_all_members_and_draft_version_before_writing(self):

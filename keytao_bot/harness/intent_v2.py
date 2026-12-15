@@ -89,6 +89,8 @@ Ex (ticket 秋雨, "加入2，顺延“春风”"): [{"op":"select_candidate","w
 
 def interpretation_schema(op_enum: Sequence[str], frame_enum: Sequence[str]) -> Dict[str, Any]:
     """JSON schema of the whole v2 object: the v1 fields plus compact v2 fields."""
+    from .family_order import EDIT_ARITY
+
     nullable_string = {"type": ["string", "null"]}
     operation = {
         "type": "object",
@@ -112,6 +114,15 @@ def interpretation_schema(op_enum: Sequence[str], frame_enum: Sequence[str]) -> 
         "op": {"type": "string", "enum": sorted(op_enum)},
         "operands": {"type": "array", "items": {"type": "string"}},
         "removed_words": {"type": "array", "items": {"type": "string"}},
+        "edits": {"type": "array", "maxItems": 20, "items": {
+            "type": "object", "required": ["action", "refs", "text"], "additionalProperties": False,
+            "properties": {
+                "action": {"type": "string", "enum": list(EDIT_ARITY)},
+                "refs": {"type": "array", "items": {"type": "string"}},
+                "text": {"type": "string"},
+                "cue": {"type": "string"},
+            },
+        }},
         "codes": {"type": "array", "items": {"type": "string"}},
         "code_selector": {"type": "string"},
         "code_scope": {"type": "string", "enum": ["", "prefix", "extensions"]},

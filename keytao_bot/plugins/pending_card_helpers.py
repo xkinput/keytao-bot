@@ -394,11 +394,13 @@ def model_add_literal_pair(message: str) -> Optional[Tuple[str, str]]:
     return (words[0], code) if len(words) == 1 and re.fullmatch(_HAN_WORD, words[0]) else None
 
 
-def enabled_semantic_routes(message: str, *, fast_op: str = "none") -> frozenset[str]:
+def enabled_semantic_routes(message: str, *, fast_op: str = "none", family_reference: bool = False) -> frozenset[str]:
     from ..harness.entry_targets import needs_target_resolution
 
     configured = os.getenv("KEYTAO_SEMANTIC_ROUTE_OPS")
-    if configured is None and os.getenv("KEYTAO_SEMANTIC_SHADOW") != "1" and needs_target_resolution(message):
+    if configured is None and os.getenv("KEYTAO_SEMANTIC_SHADOW") != "1" and (
+        needs_target_resolution(message) or family_reference
+    ):
         return frozenset({"query", "reorder", "recode", "delete"})
     if (
         configured is None and fast_op == "none" and os.getenv("KEYTAO_SEMANTIC_SHADOW") != "1"

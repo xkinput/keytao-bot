@@ -6141,9 +6141,9 @@ async def _prepare_family_order(platform, platform_id, ordered_words, root, edit
         return stale
     members, removed = edit.get("members"), edit.get("removed")
     if (
-        not isinstance(removed, list) or not removed or not isinstance(members, list)
+        not isinstance(removed, list) or not isinstance(members, list)
         or any(not isinstance(w, str) or not w for w in removed)
-        or len(ordered_words + removed) != len(members) or not 3 <= len(members) <= 20
+        or len(ordered_words + removed) != len(members) or not 2 <= len(members) <= 20
         or len(set(ordered_words + removed)) != len(members)
     ):
         return stale
@@ -6183,10 +6183,14 @@ async def _prepare_family_order(platform, platform_id, ordered_words, root, edit
     # Only reuse the original slots. No other occupant can be shifted implicitly.
     candidates, assignments = {}, []
     for word, slot in zip(ordered_words, rows):
-        encoded = await _fetch_encode_candidates(word, slot["code"])
-        codes = _clean_code_list(encoded.get("candidateCodes"))
-        if encoded.get("success") is not True or slot["code"] not in codes or by_word[word]["code"] not in codes:
-            return {"success": False, "message": f"无法核实「{word}」的原编码或目标编码，本次未写入。"}
+        if by_word[word]["code"] == slot["code"]:
+            # The complete live snapshot already established this unchanged slot and weight.
+            codes = [slot["code"]]
+        else:
+            encoded = await _fetch_encode_candidates(word, slot["code"])
+            codes = _clean_code_list(encoded.get("candidateCodes"))
+            if encoded.get("success") is not True or slot["code"] not in codes or by_word[word]["code"] not in codes:
+                return {"success": False, "message": f"无法核实「{word}」的原编码或目标编码，本次未写入。"}
         candidates[word] = codes
         assignments.append({
             "word": word, "type": "Phrase", "current": by_word[word],
