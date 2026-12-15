@@ -17,6 +17,7 @@ from keytao_bot.harness.state import (
     MemoryConversationStateStore,
     PendingToolConfirm,
     create_pending_trusted_word_record,
+    server_warning_pending_state,
 )
 from keytao_bot.skills import __name__ as _skills_pkg  # noqa: F401
 from keytao_bot.utils import keytao_review
@@ -99,6 +100,10 @@ class CodeListReorderTests(unittest.IsolatedAsyncioTestCase):
             ],
         }
 
+    async def _lookup_code_prefix(self, code):
+        rows = [dict(r) for r in self.rows if r["code"].startswith(code)]
+        return rows, len(rows)
+
     async def _fetch_encode_candidates(self, word, requested_code=None):
         codes = list(self.candidates.get(word, []))
         return {"success": bool(codes), "word": word, "candidateCodes": codes}
@@ -158,6 +163,7 @@ class CodeListReorderTests(unittest.IsolatedAsyncioTestCase):
                 patch.object(_DRAFT_TOOLS, "_fetch_encode_candidates", side_effect=self._fetch_encode_candidates),
                 patch.object(_DRAFT_TOOLS, "_lookup_words_raw", side_effect=self._lookup_words_raw),
                 patch.object(_DRAFT_TOOLS, "_lookup_codes_raw", side_effect=self._lookup_codes_raw),
+                patch.object(_DRAFT_TOOLS, "_lookup_code_prefix", side_effect=self._lookup_code_prefix),
                 patch.object(_DRAFT_TOOLS, "keytao_list_draft_items", side_effect=self._list_draft_items),
                 patch.object(_DRAFT_TOOLS, "_keytao_strict_batch_add_to_draft", side_effect=self._strict_batch_add),
             ):
@@ -273,7 +279,7 @@ class CodeListReorderTests(unittest.IsolatedAsyncioTestCase):
             os.environ["KEYTAO_SEMANTIC_SHADOW"] = "1"
             self.assertFalse(self.chat.enabled_semantic_routes(msg))
 
-    async def followup(self, message, reply, history, model, *, mentioned=(), default_routes=False):
+    async def followup(self, message, reply, history, model, *, mentioned=(), default_routes=False, early=False):
         self.client.create.return_value.choices[0].message.content = json.dumps(model, ensure_ascii=False)
         ctx = self.chat.TurnContext(
             bot=None, event=None, platform="qq", user_id=self.author.actor_id,
@@ -289,10 +295,294 @@ class CodeListReorderTests(unittest.IsolatedAsyncioTestCase):
         ):
             if default_routes:
                 os.environ.pop("KEYTAO_SEMANTIC_ROUTE_OPS")
+            if early:
+                self.assertTrue(await self.chat._stage_understand_operation_early(ctx), message)
+                return ctx.response
             for stage in self.chat.STAGES[self.chat.STAGES.index(self.chat._stage_understand_operation_early):]:
                 if await stage(ctx):
                     break
         return ctx.response
+
+    def use_recode_dictionary(self):
+        self.rows = [
+            {"word": word, "code": code, "type": "Phrase", "weight": 100}
+            for word, code in (("践行", "jmxgo"), ("减刑", "jmxgov"), ("饯行", "jmxg"))
+        ]
+        self.candidates = {
+            "践行": ["jmxg", "jmxgo"], "减刑": ["jmxg", "jmxgo", "jmxgov"],
+            "饯行": ["jmxg", "jmxgo", "jmxgu"],
+        }
+
+    async def recode_turn(self, message="“践行”的编码改为jmxg，“减刑”的编码改为jmxgo，“饯行”顺延"):
+        return await self.followup(message, "", [], raw_operation(
+            op="recode", operands=["践行"], codes=["jmxg"],
+        ), default_routes=True, early=True)
+
+    async def test_recode_with_named_shift_keeps_every_assignment_despite_partial_model(self):
+        self.use_recode_dictionary()
+        preview = await self.recode_turn()
+        for change in ("践行：jmxgo / 100（词库）→ jmxg", "减刑：jmxgov / 100（词库）→ jmxgo",
+                       "饯行：jmxg / 100（词库）→ jmxgu", "回复「确认」执行"):
+            self.assertIn(change, preview)
+        self.assertNotIn("手动排序", preview)
+        self.assertIsNone(await self.answer("确认", self.other))
+        self.assertEqual(self.writes, [])
+        confirmed = await self.answer("确认")
+        self.assertEqual(len(self.writes), 1, confirmed)
+        self.assertCountEqual([(i["action"], i["word"], i["code"]) for i in self.writes[0]], [
+            ("Delete", "践行", "jmxgo"), ("Delete", "减刑", "jmxgov"), ("Delete", "饯行", "jmxg"),
+            ("Create", "践行", "jmxg"), ("Create", "减刑", "jmxgo"), ("Create", "饯行", "jmxgu"),
+        ])
+
+    async def test_revise_same_recode_card_with_full_request_or_just_the_occupant(self):
+        self.use_recode_dictionary()
+        for amendment in ("把减刑调到 jmxgo，践行改成 jmxg，顺延饯行", "饯行顺延"):
+            with self.subTest(amendment=amendment):
+                first = await self.recode_turn("“践行”的编码改为jmxg，“减刑”的编码改为jmxgo")
+                self.assertIn("减刑：jmxgov", first)
+                self.assertIn("重码", first)
+                original = self.store.get_record(self.author)
+                preview = await self.recode_turn(amendment)
+                self.assertIn("饯行：jmxg / 100（词库）→ jmxgu", preview)
+                self.assertIn("减刑：jmxgov / 100（词库）→ jmxgo", preview)
+                self.assertNotEqual(self.store.get_record(self.author).nonce, original.nonce)
+                self.assertEqual(self.writes, [])
+                await self.answer("确认")
+                self.assertEqual([len(rows) for rows in self.writes], [6])
+                self.writes.clear()
+                self.store.delete(self.author)
+
+    async def test_spoken_recode_plan_grounds_each_model_pair_and_shift_in_its_own_clause(self):
+        self.use_recode_dictionary()
+        message = "jmxg 留给「践行」，减刑就用 jmxgo，饯行往后挪一位"
+        model = raw_operation(op="recode", operands=["践行", "减刑"], codes=["jmxg", "jmxgo"], shifted_words=["饯行"])
+        for changes in ({"operands": ["减刑", "践行"]}, {"codes": ["jmxgo", "jmxg"]},
+                        {"shifted_words": []}, {"operands": ["践行"], "codes": ["jmxg"]},
+                        {"frame": "reported"}, {"submit_after": True}):
+            with self.subTest(changes=changes):
+                response = await self.followup(message, "", [], {**model, **changes}, default_routes=True, early=True)
+                self.assertIn("未写入", response)
+                self.assertIsNone(self.store.get_record(self.author))
+        self.client.create.reset_mock()
+        preview = await self.followup(message, "", [], model, default_routes=True, early=True)
+        self.assertIn("减刑：jmxgov / 100（词库）→ jmxgo", preview)
+        self.assertIn("饯行：jmxg / 100（词库）→ jmxgu", preview)
+        self.assertEqual(self.client.create.await_count, 1)
+        self.assertEqual(self.writes, [])
+
+    async def test_recode_keeps_literal_word_boundaries_and_replaces_only_receipt_pointer(self):
+        self.use_recode_dictionary()
+        self.rows.extend([
+            {"word": "再见", "code": "zjv", "type": "Phrase", "weight": 108},
+            {"word": "见", "code": "zji", "type": "Phrase", "weight": 100},
+        ])
+        self.candidates.update({"再见": ["zj", "zjv"], "见": ["zj", "zji"]})
+        self.store.set(self.author, PendingToolConfirm("keytao_submit_batch", {"_recent_own_write": True}))
+        response = await self.recode_turn("再见改为zj，践行改为jmxg，减刑改为jmxgo，饯行顺延")
+        self.assertIn("再见：zjv / 108（词库）→ zj / 108", response)
+        self.assertNotIn("见：zji", response)
+        self.assertEqual(self.writes, [])
+
+    async def test_two_code_first_clauses_and_no_displacement_are_one_card(self):
+        self.use_recode_dictionary()
+        model = raw_operation(op="recode", operands=["践行", "减刑"], codes=["jmxg", "jmxgo"], shifted_words=[])
+        response = await self.followup("jmxg 留给「践行」，jmxgo 留给「减刑」", "", [], model,
+                                       default_routes=True, early=True)
+        self.assertIn("减刑：jmxgov", response)
+        self.assertIn("重码", response)
+        self.assertEqual(self.writes, [])
+
+    async def test_shift_can_use_a_vacated_slot_and_never_moves_an_unmentioned_entry(self):
+        self.use_recode_dictionary()
+        self.rows[0]["code"] = "jmxgu"
+        self.candidates["践行"] = ["jmxg", "jmxgu"]
+        self.rows.append({"word": "余词", "code": "jmxgi", "type": "Phrase", "weight": 100})
+        self.candidates["饯行"] = ["jmxg", "jmxgi", "jmxgo", "jmxgu"]
+        preview = await self.recode_turn("饯行顺延，减刑改用jmxgo，践行就用jmxg")
+        self.assertIn("饯行：jmxg / 100（词库）→ jmxgu", preview)
+        await self.answer("确认")
+        self.assertEqual([len(rows) for rows in self.writes], [6])
+        self.assertNotIn("余词", [row["word"] for row in self.writes[0]])
+
+    async def test_recode_rechecks_live_rows_candidates_gaps_and_draft_at_confirmation(self):
+        for change in ("weight", "occupant", "candidate", "gap", "draft"):
+            with self.subTest(change=change):
+                self.use_recode_dictionary()
+                self.draft_items.clear()
+                self.assertIn("回复「确认」执行", await self.recode_turn())
+                if change == "weight":
+                    self.rows[1]["weight"] += 1
+                elif change == "occupant":
+                    self.rows.append(dict(self.rows[0], word="别词", code="jmxgu"))
+                elif change == "candidate":
+                    self.candidates["饯行"].remove("jmxgu")
+                elif change == "gap":
+                    self.rows.append(dict(self.rows[0], word="长码词", code="jmxgova"))
+                else:
+                    self.draft_items.append(dict(self.rows[0], action="Create", id=7, word="别词", code="abcd"))
+                await self.answer("确认")
+                self.assertEqual(self.writes, [])
+                self.store.delete(self.author)
+
+    async def test_recode_refuses_partial_requests_including_ambiguous_sources_and_negation(self):
+        self.use_recode_dictionary()
+        self.candidates["饯行"] = ["jmxg", "jmxgu"]
+        for message in (
+            "践行改为jmxg，饯行顺延",
+            "践行改为jmxg，减刑改为jmxgo，顺延其他词",
+            "践行改为jmxg，减刑改为jmxg，饯行顺延",
+            "践行改为jmxg，践行改为jmxgo，饯行顺延",
+            "践行改为jmxg，减刑改为jmxgo，饯行顺延，另删一个词",
+            "践行改为jmxg，减刑改为jmxgo，饯行不要顺延",
+            "践行改为jmxg，减刑改为jmxgo，饯行顺延？",
+            "他说践行改为jmxg，减刑改为jmxgo，饯行顺延",
+        ):
+            with self.subTest(message=message):
+                response = await self.recode_turn(message)
+                self.assertNotIn("回复「确认」执行", response)
+                self.assertIsNone(self.store.get_record(self.author))
+        self.rows.append(dict(self.rows[1], code="jmxgua"))
+        self.assertNotIn("回复「确认」执行", await self.recode_turn())
+        self.assertIsNone(self.store.get_record(self.author))
+        self.assertEqual(self.writes, [])
+
+    async def test_legacy_recode_ticket_can_be_extended_only_with_matching_targets(self):
+        self.use_recode_dictionary()
+        items = [
+            {"action": action, "word": word, "type": "Phrase", "code": code}
+            for word, old, target in (("践行", "jmxgo", "jmxg"), ("减刑", "jmxgov", "jmxgo"))
+            for action, code in (("Delete", old), ("Create", target))
+        ]
+        state = server_warning_pending_state(PendingToolConfirm("keytao_batch_add_to_draft", {"items": items}),
+                                             {"batchId": "old", "contentVersion": 0, "warningDigest": "e" * 64})
+        self.store.set(self.author, state)
+        self.store.set(self.other, copy.deepcopy(state))
+        original, other = self.store.get_record(self.author), self.store.get_record(self.other)
+        await self.recode_turn("践行改为jmxg，减刑改为jmxgu，饯行顺延")
+        self.assertIs(self.store.get_record(self.author), original)
+        await self.followup("饯行顺延", "不匹配的旧卡", [], {}, default_routes=True, early=True)
+        self.assertIs(self.store.get_record(self.author), original)
+        preview = await self.recode_turn()
+        self.assertIn("减刑：jmxgov", preview)
+        self.assertIsNot(self.store.get_record(self.author), original)
+        self.assertIs(self.store.get_record(self.other), other)
+        self.assertEqual(self.writes, [])
+
+    async def test_pending_recode_amendment_cannot_overwrite_a_new_or_executing_card(self):
+        self.use_recode_dictionary()
+        for action in ("replace", "execute"):
+            with self.subTest(action=action):
+                await self.recode_turn("践行改为jmxg，减刑改为jmxgo")
+                previous = self.store.get_record(self.author)
+                strict = self._strict_batch_add
+
+                async def racing_preview(*args, **kwargs):
+                    if action == "replace":
+                        self.store.set(self.author, PendingToolConfirm("keytao_submit_batch", {}))
+                    else:
+                        self.assertTrue(self.store.begin_execution(previous))
+                    return await strict(*args, **kwargs)
+
+                with patch.object(self, "_strict_batch_add", side_effect=racing_preview):
+                    self.assertIn("已变化", await self.recode_turn("饯行顺延"))
+                record = self.store.get_record(self.author)
+                if action == "replace":
+                    self.assertEqual(record.state.function_name, "keytao_submit_batch")
+                else:
+                    self.assertIs(record, previous)
+                    self.assertTrue(record.execution_id)
+                self.assertEqual(self.writes, [])
+                self.store.delete(self.author)
+
+    async def test_multiple_shifts_reserve_all_explicit_targets_even_when_interleaved(self):
+        self.use_recode_dictionary()
+        self.rows.extend([
+            {"word": "零度天", "code": "jdt", "type": "Phrase", "weight": 100},
+            {"word": "一等天", "code": "jdtv", "type": "Phrase", "weight": 100},
+        ])
+        self.candidates.update({"零度天": ["jdt", "jdtv"], "一等天": ["jdt", "jdtv"]})
+        preview = await self.recode_turn("饯行顺延，减刑改用jmxgo，一等天改为jdt，践行就用jmxg，顺延零度天")
+        self.assertIn("零度天：jdt / 100（词库）→ jdtv", preview)
+        self.assertIn("饯行：jmxg / 100（词库）→ jmxgu", preview)
+        self.assertEqual(self.writes, [])
+        await self.answer("确认")
+        self.assertEqual([len(rows) for rows in self.writes], [10])
+
+    async def test_incomplete_code_lookup_cannot_be_treated_as_a_free_destination(self):
+        self.use_recode_dictionary()
+        real_lookup = self._lookup_codes_raw
+
+        async def failed_lookup(codes):
+            data = await real_lookup(codes)
+            for row in data["results"]:
+                if row["code"] == "jmxgu":
+                    row["success"] = False
+            return data
+
+        with patch.object(self, "_lookup_codes_raw", side_effect=failed_lookup):
+            preview = await self.recode_turn()
+        self.assertNotIn("回复「确认」执行", preview)
+        self.assertIsNone(self.store.get_record(self.author))
+        self.assertEqual(self.writes, [])
+
+    async def test_compact_and_parallel_target_lists_require_complete_pairs(self):
+        self.use_recode_dictionary()
+        for message in (
+            "把践行和减刑分别改为 jmxg 和 jmxgo，饯行顺延",
+            "改码：践行 jmxg、减刑 jmxgo，饯行顺延",
+            "践行改到jmxg 减刑改为jmxgo 饯行顺延",
+        ):
+            with self.subTest(message=message):
+                preview = await self.recode_turn(message)
+                self.assertIn("减刑：jmxgov / 100（词库）→ jmxgo", preview)
+                self.assertIn("饯行：jmxg / 100（词库）→ jmxgu", preview)
+                self.store.delete(self.author)
+        await self.recode_turn("把践行和减刑分别改为 jmxg，饯行顺延")
+        self.assertIsNone(self.store.get_record(self.author))
+        self.assertEqual(self.writes, [])
+
+    async def test_ambiguous_bare_prefix_cannot_silently_shorten_a_word(self):
+        self.use_recode_dictionary()
+        self.rows.extend([
+            {"word": "将军令", "code": "jlov", "type": "Phrase", "weight": 100},
+            {"word": "军令", "code": "jliu", "type": "Phrase", "weight": 100},
+        ])
+        self.candidates.update({"将军令": ["jl", "jlov"], "军令": ["jl", "jliu"]})
+        response = await self.recode_turn("将军令改为jl，践行改为jmxg，减刑改为jmxgo，饯行顺延")
+        self.assertNotIn("军令：jliu", response)
+        self.assertIsNone(self.store.get_record(self.author))
+        quoted = await self.recode_turn("「将军令」改为jl，践行改为jmxg，减刑改为jmxgo，饯行顺延")
+        self.assertIn("将军令：jlov", quoted)
+        self.assertEqual(self.writes, [])
+
+    async def test_old_card_amendment_rejects_a_changed_source(self):
+        self.use_recode_dictionary()
+        await self.recode_turn("践行改为jmxg，减刑改为jmxgo")
+        original = self.store.get_record(self.author)
+        self.rows[1]["code"] = "jmxgoi"
+        self.candidates["减刑"].append("jmxgoi")
+        response = await self.recode_turn("饯行顺延")
+        self.assertNotIn("回复「确认」执行", response)
+        self.assertIs(self.store.get_record(self.author), original)
+        self.assertEqual(self.writes, [])
+
+    async def test_incomplete_server_preview_cannot_mint_a_complete_card(self):
+        self.use_recode_dictionary()
+        strict = self._strict_batch_add
+        for defect in ("partial", "skipped", "failed"):
+            with self.subTest(defect=defect):
+                async def preview(platform, user_id, items, **kwargs):
+                    reply = await strict(platform, user_id, items, **kwargs)
+                    if defect == "partial":
+                        reply["effectiveItems"] = items[:-1]
+                    else:
+                        reply[defect + "Count"] = 1
+                    return reply
+
+                with patch.object(self, "_strict_batch_add", side_effect=preview):
+                    self.assertNotIn("回复「确认」执行", await self.recode_turn())
+                self.assertIsNone(self.store.get_record(self.author))
+                self.assertEqual(self.writes, [])
 
     async def family_receipt(self):
         self.use_prefix_dictionary(ranked=False)

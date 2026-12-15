@@ -1772,12 +1772,17 @@ async def _lookup_code_rows(codes: List[str]) -> Optional[Dict[str, List[Dict]]]
         if result.get("success") is not True or not isinstance(result.get("results"), list):
             return None
         for entry in result["results"]:
-            if not isinstance(entry, dict) or not isinstance(entry.get("phrases"), list):
+            if (not isinstance(entry, dict) or entry.get("success") is False
+                    or not isinstance(entry.get("phrases"), list)):
                 return None
-            rows[str(entry.get("code") or "")] = [
-                phrase for phrase in entry["phrases"]
-                if isinstance(phrase, dict) and str(phrase.get("word") or "").strip()
-            ]
+            code = str(entry.get("code") or "")
+            if code not in codes or code in rows or any(
+                not isinstance(phrase, dict) or not isinstance(phrase.get("word"), str)
+                or not phrase["word"].strip() or phrase.get("code", code) != code
+                for phrase in entry["phrases"]
+            ):
+                return None
+            rows[code] = entry["phrases"]
     return rows if all(code in rows for code in codes) else None
 
 
@@ -6132,6 +6137,144 @@ async def _validate_ranked_explicit_destination(word: str, phrase_type: str, cod
     }
 
 
+def _complete_edit_draft(draft):
+    items = draft.get("items")
+    batch_id, version = draft.get("batchId") or "", draft.get("contentVersion")
+    return (
+        draft.get("success") is True and isinstance(items, list)
+        and not draft.get("itemsTruncationNotice") and draft.get("count", len(items)) == len(items)
+        and draft.get("batchStatus", draft.get("status", "Draft")) in {None, "Draft"}
+        and isinstance(batch_id, str) and type(version) is int and version >= 0
+        and (bool(batch_id) or not (items or version)) and _ranked_reorder_draft_projection(items) is not None
+    )
+
+
+async def _prepare_recodes(platform, platform_id, words, root, edit):
+    """Reserve explicit destinations before choosing any displaced word's next code."""
+    from keytao_bot.harness.recode_plan import CLARIFY, Recodes
+
+    def reject(message=CLARIFY):
+        return {"success": False, "message": message}
+
+    request = Recodes.from_edit(edit)
+    if not request or list(request.words) != words or request.targets[0][1] != root:
+        return reject()
+    targets = dict(request.targets)
+    codes = tuple(targets.values())
+    queries = list(dict.fromkeys([*words, *request.ambiguous_literals]))
+    lookup, draft = await asyncio.gather(
+        _lookup_words_raw(queries), keytao_list_draft_items(platform, platform_id),
+    )
+    if not _complete_edit_draft(draft):
+        return reject("无法核实当前草稿，本次未写入。")
+    results = lookup.get("results")
+    if lookup.get("success") is not True or not isinstance(results, list) or len(results) != len(queries):
+        return reject()
+    live = {}
+    seen = set()
+    for result in results:
+        if not isinstance(result, dict) or result.get("success") is False:
+            return reject()
+        word, rows = result.get("word"), result.get("phrases")
+        if word not in queries or word in seen or not isinstance(rows, list):
+            return reject()
+        seen.add(word)
+        if word in request.ambiguous_literals:
+            if rows or word in words:
+                return reject(f"「{word}」的词条边界有歧义，请用引号标明词条。本次未写入。")
+            continue
+        if len(rows) != 1:
+            return reject("无法唯一确定每个词的原编码，请核对词条和旧码。本次未写入。")
+        row = rows[0]
+        if (not isinstance(row, dict) or row.get("word") != word or row.get("type") != "Phrase"
+                or not re.fullmatch("[a-z]{1,12}", str(row.get("code") or ""))
+                or type(row.get("weight")) is not int or row.get("source", "live") != "live"):
+            return reject()
+        live[word] = row
+
+    limit = asyncio.Semaphore(4)
+
+    async def candidates_for(word):
+        async with limit:
+            return await _fetch_encode_candidates(word, targets.get(word, live[word]["code"]))
+
+    encoded = await asyncio.gather(*(candidates_for(word) for word in words))
+    candidates, continuations = {}, {}
+    relevant = set(codes)
+    for word, data in zip(words, encoded):
+        old = live[word]["code"]
+        chain = _clean_code_list(data.get("candidateCodes"))
+        if (data.get("success") is not True or data.get("word", word) != word or old not in chain
+                or (word in targets and targets[word] not in chain)):
+            return reject(f"无法核实「{word}」的原编码或目标编码，本次未写入。")
+        if targets.get(word) == old:
+            return reject(f"「{word}」已经是 {old}，请核对整组目标。本次未写入。")
+        candidates[word] = chain
+        relevant.add(old)
+        if word in request.shifts:
+            if old not in codes:
+                return reject(f"「{word}」没有占用指定的目标码，请核对顺延对象。本次未写入。")
+            continuations[word] = _shift_continuations(chain, old, True)
+            relevant.update(continuations[word])
+
+    if any(
+        item.get("word") in live or (item.get("oldWord") or item.get("old_word")) in live
+        or any(str(item.get("code")).lower().startswith(code) for code in relevant)
+        for item in draft["items"]
+    ):
+        return reject("草稿已有涉及这些词条或编码的修改，请先核对草稿。本次未写入。")
+    occupants = await _lookup_code_rows(sorted(relevant))
+    if occupants is None:
+        return reject()
+    for word, row in live.items():
+        matching = [r for r in occupants[row["code"]] if r.get("word") == word and r.get("type") == "Phrase"]
+        if len(matching) != 1 or matching[0].get("weight") != row["weight"]:
+            return reject("词库占用情况已变化，请重新核对。本次未写入。")
+    # Only the exact rows in the delete set will vacate their slots.
+    remaining = {}
+    for code, rows in occupants.items():
+        remaining[code] = []
+        for row in rows:
+            if row.get("code", code) != code or not row.get("type"):
+                return reject()
+            if row["type"] == "Phrase" and row["word"] in live:
+                if live[row["word"]]["code"] != code:
+                    return reject()
+            else:
+                remaining[code].append(row["word"])
+    notes = [
+        f"{code} 仍与「{'、'.join(remaining[code])}」重码，未移动这些词。"
+        for code in codes if remaining[code]
+    ]
+    for word, chain in continuations.items():
+        target = next((code for code in chain if code not in targets.values() and not remaining[code]), None)
+        if not target:
+            return reject(f"「{word}」没有可用的后续编码，请指定目标码。本次未写入。")
+        targets[word] = target
+    plan = _build_code_shift_plan(
+        word=words[0], target_code=root, target_candidate_codes=candidates[words[0]],
+        current_phrase=live[words[0]], code_phrase_map={}, word_candidate_code_map=candidates,
+        ordered_assignments=[
+            {"word": word, "type": "Phrase", "current": live[word],
+             "targetCode": targets[word], "targetWeight": live[word]["weight"]}
+            for word in words
+        ],
+    )
+    if not plan.get("success"):
+        return plan
+    checked = await _empty_code_gaps(plan["items"])
+    if not checked.get("success"):
+        return checked
+    if checked["gaps"]:
+        empty = "、".join(gap["code"] for gap in checked["gaps"])
+        return reject(f"这组改码会留下空码 {empty}，下方仍有长码词，请同时指定补位词。本次未写入。")
+    return {
+        **plan, "scope": "recodes", "candidateCodes": candidates[words[0]],
+        "batchId": draft.get("batchId") or "", "contentVersion": draft["contentVersion"],
+        "explicitDestinationReviewNotes": notes,
+    }
+
+
 async def _prepare_family_order(platform, platform_id, ordered_words, root, edit):
     """Revalidate the entire displayed family on preview and again on confirmation."""
     from keytao_bot.utils.dictionary_status import lookup_code_prefix
@@ -6165,13 +6308,7 @@ async def _prepare_family_order(platform, platform_id, ordered_words, root, edit
     draft = await keytao_list_draft_items(platform, platform_id)
     items = draft.get("items")
     batch_id, version = draft.get("batchId") or "", draft.get("contentVersion")
-    if (
-        draft.get("success") is not True or not isinstance(items, list)
-        or draft.get("itemsTruncationNotice") or draft.get("count", len(items)) != len(items)
-        or draft.get("batchStatus", draft.get("status", "Draft")) not in {None, "Draft"}
-        or not isinstance(batch_id, str) or type(version) is not int or version < 0
-        or (not batch_id and (items or version)) or _ranked_reorder_draft_projection(items) is None
-    ):
+    if not _complete_edit_draft(draft):
         return stale
     if any(
         str(item.get("code")).strip().lower().startswith(root)
@@ -6715,12 +6852,18 @@ async def keytao_shift_phrase_code(
     _source_code: str = "",
     _expected_displaced_word: str = "",
     _family_edit: Optional[Dict] = None,
+    _recode_edit: Optional[Dict] = None,
 ) -> Dict:
     """Preview, bind, then CAS-write a complete code-shift plan."""
     word = word.strip()
     target_code = target_code.strip().lower()
     if not word or not target_code:
         return {"success": False, "message": "必须提供词条和目标编码"}
+    if _recode_edit is not None and (
+        not ordered_words or _family_edit is not None or expected_codes is not None
+        or expected_weights is not None or listed_words or evidence_lines
+    ):
+        return {"success": False, "message": "改码目标不完整，本次未写入。"}
     if _family_edit is not None and (
         not ordered_words or expected_codes is not None or expected_weights is not None or listed_words
     ):
@@ -6894,7 +7037,9 @@ async def keytao_shift_phrase_code(
             or any(not value for value in normalized_evidence)
         ):
             return {"success": False, "message": "常用度重排参数不完整"}
-        if _family_edit is not None:
+        if _recode_edit is not None:
+            prepared = await _prepare_recodes(platform, platform_id, normalized_order, target_code, _recode_edit)
+        elif _family_edit is not None:
             prepared = await _prepare_family_order(platform, platform_id, normalized_order, target_code, _family_edit)
         else:
             prepared = await _prepare_ranked_reorder_plan(
@@ -6945,6 +7090,14 @@ async def keytao_shift_phrase_code(
                 batch_id=current_batch_id or None,
                 expected_content_version=current_content_version,
             )
+            if _recode_edit is not None:
+                effective = strict_preview.get("effectiveItems", plan_items)
+                if (strict_preview.get("skippedCount") or strict_preview.get("failedCount")
+                        or strict_preview.get("skipped") or strict_preview.get("failed")
+                        or not isinstance(effective, list) or len(effective) != len(plan_items)
+                        or not all(isinstance(row, dict) and _shift_draft_row_matches_plan(row, planned)
+                                   for row, planned in zip(effective, plan_items))):
+                    return {"success": False, "message": "服务端未核实整组改码，未生成确认卡。本次未写入。"}
             if strict_preview.get("requiresConfirmation") is not True:
                 return _inject_known_batch_url({
                     **strict_preview,
@@ -6977,7 +7130,8 @@ async def keytao_shift_phrase_code(
                 "success": False,
                 "requiresConfirmation": True,
                 "confirmationKind": "rankedShiftPlan",
-                "message": "常用度重排会同时调整编码链和草稿权重，请核对完整计划",
+                "message": ("请核对整组改码及顺延计划" if _recode_edit is not None
+                            else "常用度重排会同时调整编码链和草稿权重，请核对完整计划"),
                 "batchId": current_batch_id,
                 "contentVersion": current_content_version,
                 "planDigest": plan_digest,
@@ -6995,7 +7149,8 @@ async def keytao_shift_phrase_code(
                 "success": False,
                 "staleConfirmation": True,
                 "message": render_remediation_reply(
-                    "常用度重排计划或草稿内容已变化，旧确认已失效",
+                    ("改码计划或草稿内容已变化，旧确认已失效" if _recode_edit is not None
+                     else "常用度重排计划或草稿内容已变化，旧确认已失效"),
                     command="查看草稿",
                 ),
                 "batchId": current_batch_id,

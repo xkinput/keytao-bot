@@ -6754,7 +6754,9 @@ def _format_server_warning_confirmation(function_name: str, data: Dict) -> str:
                 for line in shift_plan.get("evidenceLines") or []
                 if str(line).strip()
             ]
-            if any(line.startswith("将把 ") for line in evidence_lines) and any(
+            if shift_plan.get("scope") == "recodes":
+                lines.extend(evidence_lines)
+            elif any(line.startswith("将把 ") for line in evidence_lines) and any(
                 line.startswith("常用度提示：") for line in evidence_lines
             ):
                 evidence_summary = []
@@ -6792,7 +6794,8 @@ def _format_server_warning_confirmation(function_name: str, data: Dict) -> str:
                 for warning in warnings
             ]
             lines.extend(f"提示：{message}" for message, _resolved in rendered_warnings)
-        if current_state and proposed_state and not add_with_eviction and len(proposed_words) >= 2 and not shift_plan.get("removedEntries"):
+        if (current_state and proposed_state and not add_with_eviction and len(proposed_words) >= 2
+                and not shift_plan.get("removedEntries") and shift_plan.get("scope") != "recodes"):
             lines.append(
                 f"如需手动排序，可引用本条回复「重新排序为 {' > '.join(proposed_words)}」（按你想要的顺序）。"
             )
@@ -7144,6 +7147,7 @@ async def _execute_confirmed_tool(
     on_transport_failure: Optional[Callable[[], None]] = None,
     auto_confirm_shift_plan: bool = False,
     require_new_confirmation: bool = False,
+    preview_record: Optional[PendingStateRecord] = None,
 ) -> str:
     """Execute one staged step without bypassing unseen server warnings."""
     semantic_direct = _semantic_direct_words.get() is not None
@@ -7667,6 +7671,20 @@ async def _execute_confirmed_tool(
                 display_data,
             )
         target_key: ConversationKey = conv_key or (platform, user_id)
+        if "_recode_edit" in args and state.confirmation_source == "local_preview" and (
+            conversation_state_store.get_record(target_key) is not preview_record
+            or (preview_record is not None and preview_record.execution_id)
+        ):
+            return "待确认操作已变化，请重新核对。本次未写入。"
+        if ("_recode_edit" in args and state.confirmation_source == "local_preview" and preview_record
+                and isinstance(preview_record.state, PendingToolConfirm)
+                and preview_record.state.function_name in {"keytao_shift_phrase_code", "keytao_batch_add_to_draft"}):
+            old = preview_record.state.args
+            original_items = old.get("items") or old.get("_pending_display", {}).get("shiftPlan", {}).get("items", [])
+            before = {(i["word"], i["code"]) for i in original_items if i.get("action") == "Delete"}
+            after = {(i["word"], i["code"]) for i in data["shiftPlan"]["items"] if i["action"] == "Delete"}
+            if not before or not before <= after:
+                return "原编码已变化，不能沿用之前的改码计划，请重新核对。本次未写入。"
         saved = conversation_state_store.set(
             target_key,
             pending_state,

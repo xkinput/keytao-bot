@@ -1261,7 +1261,7 @@ class ToolExecutor:
                 parameters.update({
                     "_reviewed_pinyin", "_reviewed_candidate_codes", "_pending_submitted_confirmed",
                     "_allow_same_code", "_expected_occupants_by_code", "_source_code",
-                    "_expected_displaced_word", "_family_edit",
+                    "_expected_displaced_word", "_family_edit", "_recode_edit",
                 })
         call_args = {key: value for key, value in arguments.items()
                      if not key.startswith("_") or key in parameters}
@@ -1543,6 +1543,7 @@ class ToolExecutor:
         source = trusted_mutation_source(message)
         if (
             not _contains_exact_target(source, word)
+            or len(re.findall(r"[a-zA-Z]+", source)) != 1
             or not re.search(r"(?<![A-Za-z0-9_])" + re.escape(code) + r"(?![A-Za-z0-9_])", source)
             or _is_word_protected(source, word)
             or _has_protection_outside_target(source, word)
@@ -1867,6 +1868,7 @@ class ToolExecutor:
             call_args.pop("_source_code", None)
             call_args.pop("_expected_displaced_word", None)
             call_args.pop("_family_edit", None)
+            call_args.pop("_recode_edit", None)
         internal_same_code = call_args.pop("_allow_same_code", None) is True
 
         def inject_reviewed_validation(
@@ -2102,6 +2104,10 @@ class ToolExecutor:
                 or "当前还有待确认的操作，请先处理或取消，本次未写入。",
             )
         message = context.current_message or ""
+        if message and tool_name in MUTATING_TOOL_NAMES:
+            from .recode_plan import CLARIFY, needs_recode_plan
+            if needs_recode_plan(message):
+                return policy_block(BLOCK_REASON_BINDING_INCOMPLETE, CLARIFY)
         multi_add = (
             _multi_add_authorization_contract(message)
             if message and tool_name in MUTATING_TOOL_NAMES

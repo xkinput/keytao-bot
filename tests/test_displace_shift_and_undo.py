@@ -2881,6 +2881,16 @@ class BridgeTests(unittest.IsolatedAsyncioTestCase):
                     self.assertFalse(await chat._stage_claim_offered_answer(ctx))
                     finish.assert_not_awaited()
 
+    async def test_single_move_proposal_cannot_drop_a_second_recode(self):
+        message = "“奈飞”的编码改为nhfw，“减刑”的编码改为jmxgo，“浓厚氛围”顺延"
+        for verb in ("的编码改为", "设为", "迁到"):
+            text = message.replace("的编码改为", verb)
+            with self.subTest(text=text):
+                result = await self.call(context=replace(self.context, current_message=text))
+                self.assertFalse(result.get("grammar_gap_bridged"), result)
+                self.assertFalse(result.get("requiresConfirmation"))
+                self.assertEqual(self.calls, [])
+
     async def test_unknown_verb_builds_only_a_complete_server_proposal(self):
         result = await self.call()
         self.assertTrue(result.get("grammar_gap_bridged"), result)

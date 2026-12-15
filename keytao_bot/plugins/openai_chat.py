@@ -6365,6 +6365,50 @@ async def _is_qq_keyword_only_turn(ctx: TurnContext) -> bool:
         return False
 
 
+async def _try_recode_plan(ctx, record):
+    from ..harness.recode_plan import (
+        CLARIFY, Recodes, direct_clauses, ground_model_recodes, needs_recode_plan, parse_recodes, pending_recodes,
+    )
+
+    message = ctx.normalized_message_text
+    if needs_recode_plan(message):
+        clauses = direct_clauses(message)
+        plan = parse_recodes(clauses)
+        if (clauses and plan is None and os.getenv("KEYTAO_SEMANTIC_SHADOW") != "1"
+                and (os.getenv("KEYTAO_SEMANTIC_ROUTE_OPS") is None or "recode" in enabled_semantic_routes(message))):
+            from ..harness.semantic_parser import parse_operation
+            async with AsyncOpenAI(api_key=OPENAI_API_KEY, base_url=OPENAI_BASE_URL, timeout=8.0, max_retries=1) as client:
+                parsed = await parse_operation(
+                    message, "", client=client, model=WORD_QUERY_INTENT_MODEL, timeout=8.0, recode_plan=True,
+                )
+            plan = ground_model_recodes(clauses, parsed.raw)
+    else:
+        if not record or not (previous := pending_recodes(record.state)):
+            return None
+        shift = _authorization_grammar.parse_standalone_shift(message, allow_unbound_word=True)
+        if not shift or shift.target_code:
+            return None
+        plan = Recodes(previous.targets, (shift.word,), previous.ambiguous_literals)
+    if not plan or not plan.valid():
+        return CLARIFY
+    receipt = (record and isinstance(record.state, PendingToolConfirm)
+               and record.state.function_name == "keytao_submit_batch"
+               and record.state.args.get("_recent_own_write") is True)
+    if record and not receipt and isinstance(record.state, (PendingAddWord, PendingToolConfirm)):
+        previous = pending_recodes(record.state)
+        if (record.execution_id or record.owner_key != normalize_conversation_key(ctx.conv_key, ctx.space_key)
+                or record.owner_key.platform != ctx.platform or record.owner_key.actor_id != str(ctx.user_id)
+                or (ctx.reply_reference.is_reply and not _verified_pending_reply(ctx, record))
+                or not previous or not plan.shifts or dict(plan.targets) != dict(previous.targets)):
+            return _pending_block_reply(record, ctx.history)
+    set_turn_flow("draft-op")
+    return await _execute_confirmed_tool(
+        PendingToolConfirm("keytao_shift_phrase_code", plan.arguments(), confirmation_source="local_preview"),
+        ctx.platform, ctx.user_id, ctx.conv_key, ctx.space_key, ctx.owner_label,
+        require_new_confirmation=True, preview_record=record,
+    )
+
+
 async def _stage_understand_operation_early(ctx: TurnContext) -> bool:
     """Await enabled routing before command stages; retain the legacy shadow slot."""
     if ctx.operation_understood_early:
@@ -6442,6 +6486,12 @@ async def _stage_understand_operation_early(ctx: TurnContext) -> bool:
         )
         ctx.operation_understood_early = True
         return False
+    preview = await _try_recode_plan(ctx, record)
+    if preview is not None:
+        ctx.response = preview
+        remember_conversation(ctx.conv_key, ctx.memory_context, ctx.normalized_message_text, preview)
+        await _finish_ai_chat_response(ctx.bot, ctx.event, ctx.user_id, ctx.memory_context, preview, ctx.QQMessageSegment)
+        return True
     entry_source = _strip_command_message_prefixes(ctx.normalized_message_text)
     from ..harness.entry_targets import ASK_ENTRY, CLARIFY, is_scope_followup, needs_target_resolution
     from ..harness.family_order import CLARIFY_EDIT, references_members, unbound_list_edit
