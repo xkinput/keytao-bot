@@ -647,8 +647,19 @@ def replace_additional_code_template(text, code):
     )
 
 
+PRESERVED_CARD_LOOKUP_NOTICE = (
+    "本次仅展示查询结果，未替换上一张待处理卡片；"
+    "如需改加本次查询的词，请带词名点名选择并注明加入（或加入并提交），或带加词前缀重发。"
+)
+
+
 def candidate_reference_copy(text):
-    return strip_candidate_row_numbers(text).replace("候选编码", "编码参考").replace("候选", "编码参考")
+    stripped = re.sub(
+        r"(?m)^[ \t]*要顺延占位词[：:][^\n]*\n?",
+        "",
+        strip_candidate_row_numbers(text),
+    ).rstrip()
+    return stripped.replace("候选编码", "编码参考").replace("候选", "编码参考")
 
 
 def candidate_diagnostic_header_copy(line, word):

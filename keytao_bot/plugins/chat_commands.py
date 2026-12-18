@@ -1,6 +1,7 @@
 """Execute deterministic chat commands and manage their pending state."""
 
 import asyncio
+import copy
 import hashlib
 import json
 import os
@@ -99,6 +100,7 @@ from ..utils.reply_copy import (
     CANDIDATE_CODE_LINE_RE,
     LEGACY_BATCH_PROMPT_MARKERS,
     OPERATION_COMPLETE_PREFIX,
+    PRESERVED_CARD_LOOKUP_NOTICE,
     UNKNOWN_OCCUPANT_LABEL,
     UNRESOLVED_REVIEW_WORD_RE,
     append_pending_challenge,
@@ -3486,6 +3488,77 @@ def _bare_multi_word_query_words(message_text: str) -> Tuple[str, ...]:
     return words
 
 
+_preserved_readonly_lookups: "OrderedDict[ConversationKey, Dict[str, Any]]" = OrderedDict()
+_MAX_PRESERVED_READONLY_LOOKUPS = 64
+
+
+def _active_preserved_card_record(
+    target_key: Optional[ConversationKey],
+    space_key: Optional[Tuple[str, str]],
+) -> Optional[PendingStateRecord]:
+    if target_key is None:
+        return None
+    address = normalize_conversation_key(target_key, space_key)
+    record = conversation_state_store.get_record(address)
+    if (
+        record is None
+        or record.execution_id
+        or record.owner_key != address
+        or not isinstance(record.state, (PendingAddWord, PendingToolConfirm))
+        or (
+            isinstance(record.state, PendingToolConfirm)
+            and record.state.function_name == "keytao_submit_batch"
+            and record.state.args.get("_recent_own_write") is True
+        )
+    ):
+        return None
+    return record
+
+
+def record_preserved_readonly_lookup(
+    target_key: ConversationKey,
+    space_key: Optional[Tuple[str, str]],
+    preserved_nonce: str,
+    pending_state: PendingState,
+    lookup_words: Tuple[str, ...],
+) -> None:
+    if not preserved_nonce or not lookup_words:
+        return
+    address = normalize_conversation_key(target_key, space_key)
+    _preserved_readonly_lookups.pop(address, None)
+    _preserved_readonly_lookups[address] = {
+        "preserved_nonce": preserved_nonce,
+        "pending_state": copy.deepcopy(pending_state),
+        "lookup_words": tuple(lookup_words),
+        "headers": tuple(f"「{word}」未收录：" for word in lookup_words),
+    }
+    while len(_preserved_readonly_lookups) > _MAX_PRESERVED_READONLY_LOOKUPS:
+        _preserved_readonly_lookups.popitem(last=False)
+
+
+def get_preserved_readonly_lookup(
+    target_key: Optional[ConversationKey],
+    space_key: Optional[Tuple[str, str]],
+    preserved_nonce: str,
+) -> Optional[Dict[str, Any]]:
+    if target_key is None or not preserved_nonce:
+        return None
+    address = normalize_conversation_key(target_key, space_key)
+    entry = _preserved_readonly_lookups.get(address)
+    if entry is None or entry.get("preserved_nonce") != preserved_nonce:
+        return None
+    return entry
+
+
+def clear_preserved_readonly_lookup(
+    target_key: Optional[ConversationKey],
+    space_key: Optional[Tuple[str, str]],
+) -> None:
+    if target_key is None:
+        return
+    _preserved_readonly_lookups.pop(normalize_conversation_key(target_key, space_key), None)
+
+
 def _render_pending_preserving_lookup(
     word, code, candidates, occupied, ordering, *, reviewed_prompt: str = "",
 ) -> str:
@@ -3749,6 +3822,11 @@ async def _prepare_multi_word_query(
         if code:
             reserved[code] = scope["word"]
 
+    target_key = conv_key or (
+        current_memory_context.get().conversation_address
+        if current_memory_context.get() is not None
+        else ConversationAddress.private(platform, user_id)
+    )
     selectable_scopes: List[Dict[str, Any]] = []
     if preserve_pending:
         for scope in scopes:
@@ -3758,6 +3836,56 @@ async def _prepare_multi_word_query(
                 scope["orderingAssessments"],
                 reviewed_prompt=scope["reviewedPrompt"],
             ))
+        preserved_record = _active_preserved_card_record(target_key, space_key)
+        if scopes and not explicit_add and preserved_record is not None:
+            sealed_scopes = [
+                scope for scope in scopes
+                if scope["reviewedState"]["recommendedCode"] or (
+                    scope["candidates"] and all(
+                        occupied or code in scope.get("siblingRecommendations", {})
+                        for code, occupied in scope["candidates"]
+                    )
+                )
+            ]
+            if sealed_scopes:
+                sealed_items: List[Dict[str, Any]] = []
+                for scope in sealed_scopes:
+                    reviewed = scope["reviewedState"]
+                    code = reviewed["recommendedCode"]
+                    if not code:
+                        continue
+                    item = {
+                        "action": "Create", "word": scope["word"], "code": code,
+                        "type": reviewed.get("phraseType", "Phrase"),
+                        "remark": reviewed["codeRemarks"].get(code, ""),
+                    }
+                    review_flags.apply_manual_review_flag(
+                        item,
+                        reviewed["needsManualReview"] is not False,
+                        reviewed["manualReviewReason"],
+                    )
+                    sealed_items.append(item)
+                sealed_state = PendingToolConfirm(
+                    function_name="keytao_batch_add_to_draft",
+                    args={
+                        "items": sealed_items, "_candidate_scopes": copy.deepcopy(sealed_scopes),
+                        "_reviewed_multi_word": True,
+                        "_query_words": [
+                            word for word in combined_words if word not in (present_word_codes or {})
+                        ] if exclude_existing_words else list(combined_words),
+                        "_query_other_blocks": [],
+                        "_explicit_add": False,
+                        "_shown_others_submitted": shown_others,
+                    },
+                )
+                record_preserved_readonly_lookup(
+                    target_key,
+                    space_key,
+                    preserved_record.nonce,
+                    sealed_state,
+                    tuple(scope["word"] for scope in sealed_scopes),
+                )
+            other_blocks.append(PRESERVED_CARD_LOOKUP_NOTICE)
         response = prepend_pending_word_reminders(
             "\n\n".join(other_blocks), shown_others, words=combined_words,
         )
@@ -3834,11 +3962,6 @@ async def _prepare_multi_word_query(
             "_explicit_add": explicit_add,
             "_shown_others_submitted": shown_others,
         },
-    )
-    target_key = conv_key or (
-        current_memory_context.get().conversation_address
-        if current_memory_context.get() is not None
-        else ConversationAddress.private(platform, user_id)
     )
     if explicit_add and not preserve_pending and not previous_scopes and not _void_card_for_new_add(target_key, combined_words):
         return "原候选无法安全释放，本次未执行。"
@@ -4233,6 +4356,11 @@ async def _try_handle_simple_single_word_query(
                     "requestedReading": requested_reading,
                 })
                 return ""
+            target_key = conv_key or (
+                current_memory_context.get().conversation_address
+                if current_memory_context.get() is not None
+                else ConversationAddress.private(platform, user_id)
+            )
             if preserve_pending:
                 response = _render_pending_preserving_lookup(
                     pending.word, pending.recommended_code, pending.server_candidates,
@@ -4240,14 +4368,19 @@ async def _try_handle_simple_single_word_query(
                     pending.server_ordering_assessments,
                     reviewed_prompt=reviewed_prompt,
                 )
+                preserved_record = _active_preserved_card_record(target_key, space_key)
+                if not explicit_add_word and preserved_record is not None:
+                    record_preserved_readonly_lookup(
+                        target_key,
+                        space_key,
+                        preserved_record.nonce,
+                        pending,
+                        (pending.word,),
+                    )
+                    response = f"{response}\n\n{PRESERVED_CARD_LOOKUP_NOTICE}"
                 if include_char_split:
                     response = await _append_single_char_query_split(response, word, platform, user_id)
                 return ServerBackedQueryReply(response)
-            target_key = conv_key or (
-                current_memory_context.get().conversation_address
-                if current_memory_context.get() is not None
-                else ConversationAddress.private(platform, user_id)
-            )
             if explicit_add_word and not _void_card_for_new_add(target_key, (word,)):
                 return "原候选无法安全释放，本次未执行。"
             # Every displayed candidate selector is an executable contract.

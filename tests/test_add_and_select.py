@@ -1364,6 +1364,163 @@ class B17RestRouteTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(intent)
         self.assertIn("当前已进入风险确认", error or "")
 
+    async def test_readonly_lookup_preserves_old_card_strips_shift_hint_and_takes_over_on_explicit_selection(self):
+        from keytao_bot.harness import state as store_module
+
+        self.replay.entries.append({"word": "微火", "code": "wwho", "type": "Phrase"})
+        silent = []
+        with patch.dict(store_module._CARD_REPLACED_HOOKS, {
+            "test.silent": lambda previous, caller: silent.append(caller),
+        }):
+            await self.candidates("饰冠", "冠饰")
+            old_record = self.replay.store.get_record(self.replay.author)
+
+            await self.replay.turn({"message": "名创 尾货 刷头", "to_me": True}, raw_operation(
+                op="query", operands=["名创", "尾货", "刷头"], codes=[], frame="none", query_mode="discovery",
+            ))
+            lookup_reply = self.replay.last_response
+            self.assertIs(self.replay.store.get_record(self.replay.author), old_record)
+            self.assertIn("「名创」未收录：", lookup_reply)
+            self.assertNotIn("要顺延占位词：「加入1", lookup_reply)
+            self.assertIn("本次仅展示查询结果，未替换上一张待处理卡片", lookup_reply)
+
+            await self.replay.turn(
+                {"message": "名创 4，尾货 2，其他用推荐的 加入并提交", "to_me": True},
+                raw_operation(op="select_candidate", operands=["名创", "尾货"], codes=[], refers_to_pending=True, submit_after=True),
+            )
+            self.assertIn("之前那张写入草稿确认（", self.replay.last_response)
+            self.assertIn("）已作废。", self.replay.last_response)
+            self.assertEqual(
+                self.created(),
+                [("名创", "mgwm"), ("尾货", "wwhoi"), ("刷头", "eqtdi")],
+                self.replay.last_response,
+            )
+            self.assertEqual(self.submissions(), 1)
+            self.assertEqual(silent, [])
+
+    async def test_readonly_lookup_takeover_plans_reorder_shift_and_confirms_cleanly(self):
+        self.replay.entries.extend([
+            {"word": "微火", "code": "wwho", "type": "Phrase"},
+            {"word": "占位词", "code": "eqtd", "type": "Phrase"},
+        ])
+        self.replay.candidate_facts["占位词"] = {
+            "recommended": "eqtd", "codes": ["eqtd", "eqtdv"], "pinyin": "zhan wei ci",
+        }
+        self.replay.candidate_facts["刷头"]["recommended"] = "eqtd"
+        self.replay.review_overrides["刷头"] = {
+            "recommendedCode": "eqtd",
+            "candidateOrderingAssessments": [{
+                "verdict": "front_more_common", "newWord": "刷头", "newCode": "eqtd",
+                "occupantWord": "占位词", "occupantCode": "eqtd", "freeCode": "eqtdi",
+                "frontFrequency": "0.55", "behindFrequency": "0.05",
+            }],
+        }
+
+        orig_tool = self.replay.tool
+
+        async def tool_with_shift(name, args, *actor, **kwargs):
+            if name == "keytao_shift_phrase_code":
+                extra = copy.deepcopy(args.get("additional_items") or [])
+                shifted_items = [
+                    {"action": "Create", "word": "刷头", "code": "eqtd", "type": "Phrase"},
+                    {"action": "Change", "oldWord": "占位词", "word": "占位词", "code": "eqtdi", "type": "Phrase"},
+                    *extra,
+                ]
+                result = self.replay.result(shiftPlan={
+                    "shifted": [
+                        {"word": "刷头", "fromCode": "", "toCode": "eqtd"},
+                        {"word": "占位词", "fromCode": "eqtd", "toCode": "eqtdi"},
+                    ],
+                    "items": shifted_items,
+                })
+                if args.get("confirmed_plan_digest"):
+                    self.replay.writes.append((name, copy.deepcopy(args)))
+                    self.replay.draft.extend(shifted_items)
+                    result.update(writtenItems=[
+                        {"id": i, **item} for i, item in enumerate(shifted_items, 1)
+                    ], updatedItems=[])
+                    self.replay.commands._capture_successful_draft_write_delivery(
+                        name, result, "qq", self.replay.author.actor_id,
+                    )
+                else:
+                    result.update(
+                        success=False, requiresConfirmation=True, confirmationKind="shiftPlan",
+                        planDigest="b" * 64, warningDigest="c" * 64, warnings=[],
+                    )
+                return json.dumps(result, ensure_ascii=False)
+            return await orig_tool(name, args, *actor, **kwargs)
+
+        with patch.object(self.replay, "tool", side_effect=tool_with_shift), patch.object(
+            self.replay.chat, "call_tool_function", AsyncMock(side_effect=tool_with_shift),
+        ), patch.object(
+            self.replay.commands, "call_tool_function", AsyncMock(side_effect=tool_with_shift),
+        ):
+            await self.candidates("饰冠", "冠饰")
+            await self.replay.turn({"message": "名创 尾货 刷头", "to_me": True}, raw_operation(
+                op="query", operands=["名创", "尾货", "刷头"], codes=[], frame="none", query_mode="discovery",
+            ))
+            await self.replay.turn(
+                {"message": "名创 4，尾货 2，其他用推荐的 加入并提交", "to_me": True},
+                raw_operation(op="select_candidate", operands=["名创", "尾货"], codes=[], refers_to_pending=True, submit_after=True),
+            )
+            reply = self.replay.last_response
+            self.assertIn("之前那张写入草稿确认（", reply.splitlines()[0])
+            self.assertIn("）已作废。", reply.splitlines()[0])
+            self.assertIn("加词「刷头」→ eqtd", reply)
+            self.assertIn("加词「名创」→ mgwm", reply)
+            self.assertIn("加词「尾货」→ wwhoi", reply)
+            self.assertIn("回复「确认」执行", reply)
+
+            await self.replay.turn(
+                {"message": "确认", "to_me": True},
+                raw_operation(op="confirm", operands=[], codes=[], refers_to_pending=True),
+            )
+            shift_writes = [args for name, args in self.replay.writes if name == "keytao_shift_phrase_code"]
+            self.assertEqual(len(shift_writes), 1, self.replay.last_response)
+            self.assertEqual((shift_writes[0]["word"], shift_writes[0]["target_code"]), ("刷头", "eqtd"))
+            self.assertEqual(
+                [(item["word"], item["code"]) for item in shift_writes[0].get("additional_items", [])],
+                [("名创", "mgwm"), ("尾货", "wwhoi")],
+            )
+            self.assertEqual(self.submissions(), 1)
+
+    async def test_readonly_lookup_invalid_index_or_unrelated_words_keep_old_card(self):
+        await self.candidates("饰冠", "冠饰")
+        old_record = self.replay.store.get_record(self.replay.author)
+        before = copy.deepcopy(old_record)
+
+        # Words completely outside the live card without any recent readonly lookup name the live card clearly
+        await self.replay.turn(
+            {"message": "名创 1，华夫饼 2，加入并提交", "to_me": True},
+            raw_operation(op="select_candidate", operands=["名创", "华夫饼"], codes=[], refers_to_pending=True, submit_after=True),
+        )
+        self.assertNotEqual(self.replay.last_response, b17_rest_recommended_SELECTION_ERROR)
+        self.assertIn("不在当前待处理的候选列表", self.replay.last_response)
+        self.assertIn("饰冠", self.replay.last_response)
+        self.assertIn("本次未写入", self.replay.last_response)
+        self.assertIs(self.replay.store.get_record(self.replay.author), old_record)
+        self.assertEqual(old_record, before)
+
+        # After a readonly lookup, an out-of-range index rejects without voiding, and a corrected retry takes over
+        await self.replay.turn({"message": "名创 华夫饼", "to_me": True}, raw_operation(
+            op="query", operands=["名创", "华夫饼"], codes=[], frame="none", query_mode="discovery",
+        ))
+        await self.replay.turn(
+            {"message": "名创 9，其他用推荐的 加入并提交", "to_me": True},
+            raw_operation(op="select_candidate", operands=["名创"], codes=[], refers_to_pending=True, submit_after=True),
+        )
+        self.assertEqual(self.replay.last_response, b17_rest_recommended_SELECTION_ERROR)
+        self.assertIs(self.replay.store.get_record(self.replay.author), old_record)
+
+        await self.replay.turn(
+            {"message": "名创 4，其他用推荐的 加入并提交", "to_me": True},
+            raw_operation(op="select_candidate", operands=["名创"], codes=[], refers_to_pending=True, submit_after=True),
+        )
+        self.assertIn("之前那张写入草稿确认（", self.replay.last_response)
+        self.assertIn("）已作废。", self.replay.last_response)
+        self.assertEqual(self.created(), [("名创", "mgwm"), ("华夫饼", "hfbgi")], self.replay.last_response)
+        self.assertEqual(self.submissions(), 1)
+
     async def test_r3_unquoted_openai_route_honors_rest(self):
         await self.candidates("脱骨", "名创", "去骨")
         await self.select("名创 1 4，其他用推荐的 加入并提交")

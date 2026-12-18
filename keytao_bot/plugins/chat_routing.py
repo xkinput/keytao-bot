@@ -2473,6 +2473,14 @@ def _resolve_reviewed_multi_word_selection(
         return None, None, None
     resolved_pairs: List[Tuple[str, str, str]] = []
     selected_pairs: set[Tuple[str, str]] = set()
+    distinct_words = tuple(dict.fromkeys(word for word, _selector in pairs))
+    if not named_selection and distinct_words and all(word not in scopes for word in distinct_words):
+        missing_copy = "、".join(f"「{word}」" for word in distinct_words)
+        live_copy = "、".join(f"「{word}」" for word in live_words)
+        return None, None, (
+            f"{missing_copy}不在当前待处理的候选列表（{live_copy}）中；"
+            "请先处理或取消原候选，或带加词前缀重新发送；本次未写入。"
+        )
     for word, selector in pairs:
         candidates = scopes.get(word)
         if candidates is None:

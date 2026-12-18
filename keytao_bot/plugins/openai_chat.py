@@ -1,5 +1,6 @@
 """Register NoneBot matchers and run the staged chat pipeline."""
 import asyncio
+import copy
 import hashlib
 import json
 import os
@@ -5799,6 +5800,194 @@ async def _submit_own_draft_beside_card(ctx: TurnContext, record: PendingStateRe
     return True
 
 
+async def _try_readonly_lookup_selection_takeover(ctx: TurnContext) -> bool:
+    """Promote a recent preserved-card read-only lookup when the author explicitly selects and adds its words."""
+    message = ctx.normalized_message_text
+    if not message.strip() or ctx.conv_key is None:
+        return False
+    record = _author_live_card(ctx)
+    if (
+        record is None
+        or getattr(record.state, "function_name", "") == "keytao_submit_batch"
+        or draft_operation_coordinator.find_for_actor((ctx.platform, ctx.user_id)) is not None
+    ):
+        return False
+    if ctx.reply_reference.is_reply and _verified_pending_reply(ctx, record):
+        return False
+    trusted_source = _authorization_grammar.trusted_mutation_source(message)
+    source = _strip_command_message_prefixes(trusted_source).strip()
+    if not source:
+        return False
+    selection = _authorization_grammar.parse_reviewed_selection_command(source)
+    if (
+        selection is None
+        or not selection.action
+        or not (selection.pairs or selection.shift_words)
+    ):
+        return False
+
+    if isinstance(record.state, PendingAddWord):
+        live_card_words = {record.state.word}
+    elif (
+        isinstance(record.state, PendingToolConfirm)
+        and record.state.args.get("_reviewed_multi_word") is True
+        and record.state.confirmation_source == "local_preview"
+    ):
+        live_card_words = set(_chat_routing._multi_word_candidate_scope_rows(record.state)[1].keys())
+    else:
+        live_card_words = set()
+
+    named_words = tuple(dict.fromkeys(word for word, _selector in selection.pairs))
+    history = ctx.history if ctx.history is not None else get_history(ctx.conv_key)
+    if ctx.reply_reference.is_reply:
+        if not ctx.reply_reference.is_to_bot or not ctx.reply_reference.text.strip():
+            return False
+        target_messages = [ctx.reply_reference.text.strip()]
+    else:
+        target_messages = []
+        for row in reversed(history or []):
+            if row.get("role") != "assistant":
+                continue
+            content = str(row.get("content") or "").strip()
+            if not content:
+                continue
+            if (
+                record.origin_prompt_digest
+                and _prompt_capability_digest(content) == record.origin_prompt_digest
+            ):
+                break
+            target_messages.append(content)
+            if len(target_messages) >= 3:
+                break
+        if not target_messages:
+            return False
+
+    entry = _chat_commands.get_preserved_readonly_lookup(
+        ctx.conv_key, ctx.space_key, record.nonce,
+    )
+    if entry is None and target_messages:
+        latest_lookup = target_messages[0]
+        if not advertised_reply_contract(latest_lookup).requires_live_state:
+            readonly_words = tuple(dict.fromkeys(
+                re.findall(r"(?m)^「([^「」\r\n]{1,30})」未收录：", latest_lookup)
+            ))
+            if (
+                readonly_words
+                and (not named_words or set(named_words).issubset(readonly_words))
+                and (
+                    not named_words
+                    or not set(named_words).issubset(live_card_words)
+                    or (
+                        selection.rest_recommended
+                        and len(readonly_words) > len(live_card_words)
+                        and set(readonly_words) != live_card_words
+                    )
+                )
+            ):
+                if len(readonly_words) == 1:
+                    await _chat_commands._try_handle_simple_single_word_query(
+                        readonly_words[0], ctx.platform, ctx.user_id, ctx.conv_key,
+                        ctx.space_key, ctx.owner_label, _literal_word=True, preserve_pending=True,
+                    )
+                else:
+                    await _chat_commands._prepare_multi_word_query(
+                        readonly_words, ctx.platform, ctx.user_id, ctx.conv_key,
+                        ctx.space_key, ctx.owner_label, preserve_pending=True,
+                    )
+                entry = _chat_commands.get_preserved_readonly_lookup(
+                    ctx.conv_key, ctx.space_key, record.nonce,
+                )
+    if entry is None:
+        return False
+
+    headers = entry.get("headers") or ()
+    if not headers or not any(all(header in msg for header in headers) for msg in target_messages):
+        return False
+    lookup_word_set = set(entry.get("lookup_words") or ())
+    if named_words and not set(named_words).issubset(lookup_word_set):
+        return False
+    targets_new_lookup = (
+        (not named_words or not set(named_words).issubset(live_card_words))
+        or (
+            selection.rest_recommended
+            and len(lookup_word_set) > len(live_card_words)
+            and lookup_word_set != live_card_words
+        )
+    )
+    if not targets_new_lookup:
+        return False
+
+    candidate_state = copy.deepcopy(entry["pending_state"])
+    selection_error: Optional[str] = None
+    valid = False
+    if isinstance(candidate_state, PendingAddWord):
+        _selected, _intent, selection_error = _resolve_multi_word_pending_candidate_selection(
+            candidate_state, message,
+        )
+        intent = _structural_pending_add_word_intent(message, candidate_state)
+        if intent is not None and selection_error is None:
+            indices = intent.choice_indices or ((intent.choice_index,) if intent.choice_index is not None else ())
+            codes = intent.requested_codes or ((intent.requested_code,) if intent.requested_code else ())
+            valid = (
+                bool(indices or codes)
+                and all(1 <= index <= len(candidate_state.candidates) for index in indices)
+                and all(code in dict(candidate_state.candidates) for code in codes)
+            )
+    else:
+        derived, intent, selection_error = _resolve_multi_word_pending_candidate_selection(
+            candidate_state, message,
+        )
+        valid = selection_error is None and derived is not None and intent is not None
+
+    if not valid:
+        if selection_error:
+            ctx.operation_understood_early = True
+            ctx.response = _prepare_user_facing_reply(str(selection_error), ctx.memory_context)
+            remember_conversation(ctx.conv_key, ctx.memory_context, message, ctx.response)
+            await _finish_ai_chat_response(
+                ctx.bot, ctx.event, ctx.user_id, ctx.memory_context, ctx.response, ctx.QQMessageSegment,
+            )
+            return True
+        return False
+
+    _chat_commands.clear_preserved_readonly_lookup(ctx.conv_key, ctx.space_key)
+    if not _void_replaced_ticket(message, record, history):
+        return False
+    if not conversation_state_store.set(
+        ctx.conv_key, candidate_state, space_key=ctx.space_key, owner_label=ctx.owner_label,
+    ):
+        return False
+    promoted = conversation_state_store.get_record(ctx.conv_key)
+    rendered_card = (
+        _render_live_single_candidate_record(promoted)
+        or _render_live_batch_record(promoted)
+    )
+    if rendered_card:
+        conversation_state_store.bind_origin_prompt_digest(
+            ctx.conv_key, _prompt_capability_digest(rendered_card),
+        )
+    response = await handle_pending_message_core(
+        message, ctx.platform, ctx.user_id, ctx.conv_key,
+        history=history, space_key=ctx.space_key, owner_label=ctx.owner_label,
+        allow_intent_model=False,
+    )
+    if response is None:
+        return False
+    from ..harness.operation_request import OperationRequest
+
+    ctx.operation_request = OperationRequest(
+        op="select_candidate", operands=named_words, frame="direct",
+        refers_to_pending=True, submit_after="提交" in selection.action,
+    )
+    ctx.operation_understood_early = True
+    ctx.response = _prepare_user_facing_reply(str(response), ctx.memory_context)
+    remember_conversation(ctx.conv_key, ctx.memory_context, message, ctx.response)
+    await _finish_ai_chat_response(
+        ctx.bot, ctx.event, ctx.user_id, ctx.memory_context, ctx.response, ctx.QQMessageSegment,
+    )
+    return True
+
+
 async def _try_bound_pending_reply(ctx: TurnContext) -> bool:
     """Resolve the author's closed ticket answers before model routing."""
     message = ctx.normalized_message_text
@@ -6571,6 +6760,8 @@ async def _stage_understand_operation_early(ctx: TurnContext) -> bool:
     ):
         return True
     if await _try_stale_affirmative_reply(ctx):
+        return True
+    if await _try_readonly_lookup_selection_takeover(ctx):
         return True
     if await _try_bound_pending_reply(ctx):
         return True
