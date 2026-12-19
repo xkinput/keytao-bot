@@ -273,6 +273,147 @@ class PendingReplyClarityTests(unittest.IsolatedAsyncioTestCase):
             await self.chat._try_reviewed_operand_reply(ctx)
         self.assertEqual(ctx.response, "DISPLACED")
 
+    def _restored_remainder_state(self):
+        from keytao_bot.harness.state import _pending_add_word_payload
+
+        candidates = [("fypo", True), ("fypoa", False), ("qypo", True), ("qypoa", False)]
+        occupied = {"fypo": ["这一排"], "qypo": ["这一排"]}
+        pending_word = PendingAddWord(
+            word="遮阳篷",
+            recommended_code="fypoa",
+            candidates=candidates,
+            occupied_words=occupied,
+            server_candidates=candidates,
+            server_occupied_words=occupied,
+            code_remarks={"fypoa": "喵喵审词：读音 zhe yang peng", "qypoa": "喵喵审词：读音 zhe yang peng"},
+            pronunciation_codes={code: "zhe yang peng" for code, _ in candidates},
+            pronunciation_recommended_codes=["fypoa"],
+            needs_manual_review=False,
+            manual_review_reason="",
+            phrase_type="Phrase",
+        )
+        return PendingToolConfirm("keytao_batch_add_to_draft", {
+            "_reviewed_multi_word": True,
+            "_query_words": ["遮阳篷"],
+            "items": [{
+                "action": "Create", "word": "遮阳篷", "code": "fypoa",
+                "type": "Phrase", "remark": "喵喵审词：读音 zhe yang peng",
+            }],
+            "_candidate_scopes": [{
+                "word": "遮阳篷",
+                "candidates": json.loads(json.dumps(candidates)),
+                "occupiedWords": occupied,
+                "orderingAssessments": [],
+                "reviewedState": json.loads(json.dumps(_pending_add_word_payload(pending_word))),
+                "reviewedPrompt": (
+                    "「遮阳篷」未收录：zhe yang peng，可自动通过（开放拼音数据）\n"
+                    "1. fypo — 这一排\n2. fypoa — ✅推荐\n3. qypo — 这一排\n4. qypoa — 空位"
+                ),
+            }],
+        }, confirmation_source="local_preview")
+
+    async def test_restored_remainder_refusal_renders_live_card_instead_of_replaying_submit_receipt(self):
+        """Dec 19 incident: a refusal must never replay an earlier RestoredCandidateReply receipt."""
+        receipt = (
+            "✅ 已提交审核，投票 0/3（引用本条回复「同意」）\n"
+            f"草稿地址：{URL}"
+        )
+        self.store.set(self.author, self._restored_remainder_state(), owner_label="测试用户")
+        self.store.bind_origin_prompt_digest(self.author, self.routing._prompt_capability_digest(receipt))
+        record = self.store.get_record(self.author)
+        history = [
+            {"role": "assistant", "content": receipt},
+            {"role": "user", "content": "颞下颌关节"},
+            {"role": "assistant", "content": "「颞下颌关节」未收录：nie xia he guan jie，需管理员审核（读音待核）\nnxhj — ✅推荐"},
+        ]
+
+        refusal = self.chat._pending_block_reply(record, history, "这条回复未对应当前待确认操作")
+        delivered = self.deliver(refusal, self.memory)
+
+        self.assertNotIn("本次没有可核验的对应操作成功回执", delivered)
+        self.assertNotIn("✅ 已提交审核", delivered)
+        self.assertIn("这条回复未对应当前待确认操作（测试用户 的写入草稿确认），本次未写入：", delivered)
+        self.assertIn("遮阳篷", delivered)
+        self.assertIn("fypoa", delivered)
+        self.assertIs(self.chat._pending_reply_record(delivered, self.memory), record)
+
+    async def test_quoted_readonly_lookup_after_restored_remainder_refuses_with_remaining_card(self):
+        """Quoting a preserved-card read-only lookup with bare 「加入并提交」 shows the live remainder card."""
+        receipt = (
+            "✅ 已提交审核，投票 0/3（引用本条回复「同意」）\n"
+            f"草稿地址：{URL}"
+        )
+        readonly_lookup = (
+            "「颞下颌关节」未收录：nie xia he guan jie，需管理员审核（读音待核）\n"
+            "nxhj — ✅推荐\nnxhjv — 空位\nnxhjvv — 空位"
+        )
+        self.store.set(self.author, self._restored_remainder_state(), owner_label="测试用户")
+        self.store.bind_origin_prompt_digest(self.author, self.routing._prompt_capability_digest(receipt))
+        record = self.store.get_record(self.author)
+        history = [
+            {"role": "assistant", "content": receipt},
+            {"role": "user", "content": "颞下颌关节"},
+            {"role": "assistant", "content": readonly_lookup},
+        ]
+        ctx = self.chat.TurnContext(
+            bot=None, event=None, platform="qq", user_id=self.author.actor_id,
+            message_text="加入并提交", normalized_message_text="加入并提交",
+            conv_key=self.author, space_key=self.author.space_key,
+            memory_context=self.memory, owner_label="测试用户", history=history,
+            reply_reference=harness.ReplyReferenceInfo(
+                is_reply=True, is_to_bot=True, text=readonly_lookup, message_id="1169178585",
+            ),
+        )
+
+        handled = await self.chat._try_bound_pending_reply(ctx)
+        self.assertFalse(handled)
+        self.assertIsNotNone(ctx.scoped_pending_response)
+        delivered = self.deliver(ctx.scoped_pending_response, self.memory)
+        self.assertNotIn("本次没有可核验的对应操作成功回执", delivered)
+        self.assertIn("遮阳篷", delivered)
+        self.assertIn("fypoa", delivered)
+        self.assertIs(self.store.get_record(self.author), record)
+
+    async def test_restored_candidate_vote_receipt_preserves_skipped_and_unselected_notices(self):
+        """Compacting a submitted receipt into a vote prompt must keep remainder notices visible."""
+        from keytao_bot.utils import community_vote
+        from keytao_bot.utils.pending_confirmation import RestoredCandidateReply
+        from keytao_bot.utils.reply_copy import community_vote_receipt_matches
+
+        self.store.set(self.author, self._restored_remainder_state(), owner_label="测试用户")
+        record = self.store.get_record(self.author)
+        raw = RestoredCandidateReply(
+            "✅ 批次已提交审核。\n"
+            f"草稿地址：{URL}\n"
+            "遮阳篷 2（fypo）已有「这一排」，未加入。\n"
+            "要顶替请回复「遮阳篷 2，顶替 这一排」\n"
+            "未选择：「遮阳篷」；这些词本次未添加。",
+            record=record,
+        )
+        vote_data = {
+            "success": True, "batchId": BATCH, "batchUrl": URL, "contentVersion": 2,
+            "snapshotItems": [{"action": "Create", "word": "占位符", "code": "qwfii", "type": "Phrase"}],
+        }
+        pending_token = community_vote._pending_receipts.set([vote_data])
+        claims_token = self.chat.current_draft_delivery_claims.set([{
+            "platform": "qq", "platformId": self.author.actor_id,
+            "operationKind": "draft_submit", "batchId": BATCH, "autoApproved": False,
+        }])
+        try:
+            with patch.dict(os.environ, {"KEYTAO_COMMUNITY_VOTE": "1"}):
+                delivered = self.chat._prepare_user_facing_reply(raw, self.memory)
+        finally:
+            self.chat.current_draft_delivery_claims.reset(claims_token)
+            community_vote._pending_receipts.reset(pending_token)
+
+        self.assertIn("✅ 已提交审核，投票 0/3（引用本条回复「同意」）", delivered)
+        self.assertTrue(community_vote_receipt_matches(
+            delivered, self.chat.render_platform_public_links(URL, "qq"),
+        ), delivered)
+        self.assertIn("遮阳篷 2（fypo）已有「这一排」，未加入。", delivered)
+        self.assertIn("要顶替请回复「遮阳篷 2，顶替 这一排」", delivered)
+        self.assertIn("未选择：「遮阳篷」；这些词本次未添加。", delivered)
+
     async def new_write(self, message, *, released_for_new_command=True, record=None, nonwrite_route="", history=None):
         """A turn the semantic route released to the model, which then tries a write."""
         client = harness._FakeClient([

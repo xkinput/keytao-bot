@@ -2473,11 +2473,19 @@ def _pending_card_text(record: PendingStateRecord, history: Optional[List[Dict[s
     """The card as its owner saw it, with its own confirm/cancel forms."""
     # The delivered card is the source of truth. A refusal binds like the card it
     # carries, so either one found in history yields the original card text.
+    # Never replay a historical write/submit receipt (such as a RestoredCandidateReply)
+    # as the pending card: render the live remaining card instead.
     card = next((
         _chat_routing.strip_pending_refusal_header(content) for row in reversed(history or [])
         if row.get("role") == "assistant" and record.origin_prompt_digest
         and _chat_routing._prompt_capability_digest(content := str(row.get("content") or "")) == record.origin_prompt_digest
-    ), "") or (
+    ), "")
+    if card and (
+        not advertised_reply_contract(card).requires_live_state
+        or _guard_unverified_operation_claim(card, [], None) is not None
+    ):
+        card = ""
+    card = card or (
         _render_live_shift_record(record)
         or _render_live_single_candidate_record(record)
         or _render_live_batch_record(record)
@@ -3413,6 +3421,24 @@ def _append_unreported_submit_status(
     return "\n".join([*lines[:at], note, *lines[at:]])
 
 
+def _restored_remainder_notice_lines(text: str) -> List[str]:
+    """Keep skipped/unselected remainder notices when a vote receipt compacts the header."""
+    lines: List[str] = []
+    for raw_line in str(text or "").splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        if (
+            line == "候选仍有效，请逐词处理"
+            or line.startswith("要顶替请回复「")
+            or line.endswith("，未加入。")
+            or _reply_copy.has_skipped_candidate_notice(line)
+        ):
+            if line not in lines:
+                lines.append(line)
+    return lines
+
+
 def _prepare_user_facing_reply(
     response: str,
     memory_context: Optional[ChatMemoryContext],
@@ -3541,7 +3567,12 @@ def _prepare_user_facing_reply(
         and _chat_routing.strip_pending_refusal_header(prepared) == prepared
     ):
         from ..utils import community_vote
-        prepared = community_vote.prepare_delivery(prepared, memory_context)
+        vote_prepared = community_vote.prepare_delivery(prepared, memory_context)
+        if vote_prepared != prepared and isinstance(response, RestoredCandidateReply):
+            remainder_lines = _restored_remainder_notice_lines(prepared)
+            if remainder_lines:
+                vote_prepared = "\n".join([vote_prepared, *remainder_lines])
+        prepared = vote_prepared
     if platform == "qq":
         prepared = render_platform_public_links(prepared, platform)
     kept_notices = [
@@ -4226,7 +4257,17 @@ def _pending_reply_record(response: str, memory_context: Optional[ChatMemoryCont
     if memory_context is None or memory_context.platform != "qq":
         return None
     record = conversation_state_store.get_record(memory_context.conversation_address)
-    if record is not None and not record.execution_id and record.origin_prompt_digest == _prompt_capability_digest(_strip_markdown(response)):
+    if record is None or record.execution_id:
+        return None
+    stripped = _strip_markdown(response)
+    if record.origin_prompt_digest == _prompt_capability_digest(stripped):
+        return record
+    card_body = _chat_routing.strip_pending_refusal_header(stripped)
+    if (
+        card_body != stripped
+        and advertised_reply_contract(card_body).requires_live_state
+        and _advertised_reply_matches_live_record(card_body, record)
+    ):
         return record
     return None
 
