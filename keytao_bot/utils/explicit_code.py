@@ -84,7 +84,11 @@ def parse_explicit_entry_code_request(message: str):
     forced = has_add_command_force_modifier(message)
     source = unicodedata.normalize("NFKC", message).strip().rstrip("。.!！").strip()
     source = normalize_glued_add_code(strip_add_command_modifier(source))
-    if source is None or re.match(r"加入\s*编码", source):
+    if source is None or re.fullmatch(
+        r"(?:加入|添加|新增|补充|追加|加词|加|再\s*加)\s*(?:一个\s*)?(?:编码\s*)?"
+        r"[a-zA-Z0-9]+(?:\s*并提交)?",
+        source,
+    ):
         return None
     word = _HAN_WORD
     code = r'[^\s，,、；;。？?：:「」『』“”\"\']+?'
@@ -95,7 +99,7 @@ def parse_explicit_entry_code_request(message: str):
     word_operand = operand(word)
     quoted_word = rf'(?:"\s*{word}\s*"|“\s*{word}\s*”|「\s*{word}\s*」|『\s*{word}\s*』)'
     code_operand = operand(code)
-    action = r'(?:(?P<force_action>强制|强行|硬加)\s*)?(?:加入草稿|加到草稿|写入草稿|加入|添加到草稿|添加草稿|添加|加词)(?P<submit>并提交)?'
+    action = r'(?:(?P<force_action>强制|强行|硬加)\s*)?(?:加入草稿|加到草稿|写入草稿|加入|添加到草稿|添加草稿|添加|新增|补充|追加|加词)(?P<submit>并提交)?'
     separator = r'(?:\s*[,，、；;]\s*|\s+)'
     reading = r'(?:(?P<pinyin>[A-Za-z\u00c0-\u024f\u1e00-\u1eff0-5]+(?:\s+[A-Za-z\u00c0-\u024f\u1e00-\u1eff0-5]+)*)\s*:\s*)?'
     pair = rf'(?P<word>{word_operand})\s+{reading}(?P<code>{code_operand})'
@@ -123,17 +127,18 @@ def parse_explicit_entry_code_request(message: str):
         )
     literal_code_operand = operand(r'[a-zA-Z][a-zA-Z0-9]*')
     patterns = (
-        rf'(?:给\s*)?(?P<word>{operand(word + "?")})\s*(?:(?P<force_action>强制|强行|硬加)\s*)?(?:添加|新增|加)'
+        rf'(?:给\s*)?(?P<word>{operand(word + "?")})\s*(?:(?P<force_action>强制|强行|硬加)\s*)?(?:添加|新增|补充|追加|加)'
         rf'\s*(?:编码\s*)?(?P<code>{literal_code_operand})',
-        rf'(?P<word>{word_operand})\s+(?:(?P<force_action>强制|强行|硬加)\s*)?加入\s*编码\s*(?P<code>[a-zA-Z][a-zA-Z0-9]*)',
-        rf'(?P<word>{quoted_word})\s*(?:(?P<force_action>强制|强行|硬加)\s*)?加入\s*编码\s*(?P<code>[a-zA-Z][a-zA-Z0-9]*)',
-        rf'给\s*(?P<word>{word_operand})\s*(?:(?P<force_action>强制|强行|硬加)\s*)?加入\s*编码\s*(?P<code>[a-zA-Z][a-zA-Z0-9]*)',
-        rf'(?:添加|新增|加入|加词)\s*[:：]?\s*(?P<word>{quoted_word})\s*(?P<code>{code_operand})',
-        rf'(?:添加|加入|加词)\s*[:：]?\s*(?P<type>单字|词组|词条)?\s*(?P<word>{word_operand})'
+        rf'(?P<word>{word_operand})\s+(?:(?P<force_action>强制|强行|硬加)\s*)?(?:加入|添加|补充|追加)\s*编码\s*(?P<code>[a-zA-Z][a-zA-Z0-9]*)',
+        rf'(?P<word>{quoted_word})\s*(?:(?P<force_action>强制|强行|硬加)\s*)?(?:加入|添加|补充|追加)\s*编码\s*(?P<code>[a-zA-Z][a-zA-Z0-9]*)',
+        rf'给\s*(?P<word>{word_operand})\s*(?:(?P<force_action>强制|强行|硬加)\s*)?(?:加入|添加|补充|追加)\s*编码\s*(?P<code>[a-zA-Z][a-zA-Z0-9]*)',
+        rf'(?:添加|新增|补充|追加|加入|加词)\s*[:：]?\s*(?P<word>{quoted_word})\s*(?P<code>{code_operand})',
+        rf'(?:添加|新增|补充|追加|加入|加词)\s*[:：]?\s*(?P<type>单字|词组|词条)?\s*(?P<word>{word_operand})'
         rf'\s*[,，]?\s*的编码\s*(?=改为|[为是:：])(?:改为|为|是)?\s*[:：]?\s*(?P<code>{code_operand})',
-        rf'(?:添加|加入|加词)\s*[:：]?\s*(?P<type>单字|词组|词条)?\s*(?P<word>{word_operand})'
+        rf'(?:添加|新增|补充|追加|加入|加词)\s*[:：]?\s*(?P<type>单字|词组|词条)?\s*(?P<word>{word_operand})'
         rf'(?:\s*[,，]?\s*(?:的)?编码\s*(?:改为|为|是)?\s*[:：]?\s*|\s+)(?P<code>{code_operand})',
-        rf'给\s*(?P<word>{word_operand})\s*(?:(?P<force_action>强制|强行|硬加)\s*)?加(?:一个|个)?\s*(?:编码|码)\s*(?P<code>{code_operand})',
+        rf'给\s*(?P<word>{word_operand})\s*(?:(?P<force_action>强制|强行|硬加)\s*)?(?:加|补|添)(?:一个|个)?\s*(?:编码|码)\s*(?P<code>{code_operand})',
+        rf'把\s*(?P<word>{word_operand})\s*(?:(?P<force_action>强制|强行|硬加)\s*)?(?:加入|加到|添加到)\s*(?:编码\s*)?(?P<code>{code_operand})',
         rf'(?P<word>{word_operand})\s*也放到\s*(?P<code>{code_operand})',
     )
     for pattern in patterns:
@@ -197,15 +202,15 @@ def parse_explicit_code_request(message: str, word: str):
         )
     message = strip_add_command_modifier(raw_message)
     match = re.fullmatch(
-        rf"(?:加入\s*编码\s*|加\s*编码\s*|再\s*加\s*(?:一个\s*)?|"
-        rf"加入\s+|添加\s+{re.escape(word)}\s+|用\s+)"
+        rf"(?:(?:加入|添加|新增|补充|追加|加)\s*编码\s*|再\s*加\s*(?:一个\s*)?|"
+        rf"(?:加入|添加|新增|补充|追加)\s+|添加\s+{re.escape(word)}\s+|用\s+)"
         r"(?P<code>[^\s，,；;。？?「」“”]+?)(?:\s*(?P<submit>并提交))?",
         message.strip(),
     )
     if match is None:
         return None
     if match.group("code").isdigit() and not re.match(
-        rf"(?:加入\s*编码|加\s*编码|再\s*加\s*(?:一个\s*)?|添加\s+{re.escape(word)}\s+)",
+        rf"(?:(?:加入|添加|新增|补充|追加|加)\s*编码|再\s*加\s*(?:一个\s*)?|添加\s+{re.escape(word)}\s+)",
         message.strip(),
     ):
         return None

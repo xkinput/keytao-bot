@@ -2552,7 +2552,7 @@ def strip_self_mention_tokens(message: str) -> str:
 def strip_add_command_modifier(message: str) -> str:
     """Strip an explicit force modifier before an add command."""
     stripped = re.sub(
-        r"^(?:强制|强行|硬加)\s*(?=(?:加入|添加|加词|加\s*编码|再\s*加|用\s+))",
+        r"^(?:强制|强行|硬加)\s*(?=(?:加入|添加|新增|补充|追加|加词|加\s*编码|再\s*加|用\s+|把\s*|给\s*))",
         "",
         message,
     )

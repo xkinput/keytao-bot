@@ -6470,24 +6470,34 @@ async def _try_reviewed_operand_reply(ctx: TurnContext) -> bool:
             for occupant in scope["occupiedWords"].get(code, ())
         ) for scope in scopes},
     )
-    explicit = parse_explicit_code_request(message, "") if re.match(
-        r"(?:再\s*加|(?:加入|加)\s*编码)", message,
-    ) else None
-    force_explicit = bool(
-        explicit is not None
-        and (
-            explicit.force
-            or _authorization_grammar.has_add_command_force_modifier(ctx.message_text)
-        )
-    )
+    record = conversation_state_store.get_record(ctx.conv_key) if ctx.conv_key is not None else None
+    has_force = _authorization_grammar.has_add_command_force_modifier(ctx.message_text)
+    explicit = None
+    if re.match(r"(?:再\s*加|(?:加入|添加|新增|补充|追加|加)\s*编码)", message):
+        explicit = parse_explicit_code_request(message, "")
+    elif re.fullmatch(r"(?:加入|添加|新增|补充|追加|用)\s+[a-zA-Z][a-zA-Z0-9]*(?:\s*并提交)?", message):
+        candidate_explicit = parse_explicit_code_request(message, "")
+        if candidate_explicit is not None and (
+            record is None
+            or isinstance(record.state, PendingTrustedWordRecord)
+            or (
+                (has_force or candidate_explicit.force)
+                and not (
+                    isinstance(record.state, PendingAddWord)
+                    and candidate_explicit.code in dict(record.state.candidates)
+                )
+            )
+        ):
+            explicit = candidate_explicit
+    force_explicit = bool(explicit is not None and (explicit.force or has_force))
     if ctx.conv_key is None or (displacement is None and explicit is None):
         return False
     set_turn_flow("pending-confirmation" if explicit is not None else "draft-op")
-    quoted_words = set(re.findall(
-        r"(?m)^(?:词库暂无收录)?「([\u3400-\u9fff]{1,20})」(?:已在词库[（(]|未收录[:：]|候选编码[:：]|[:：])",
-        ctx.reply_reference.text,
-    ))
-    record = conversation_state_store.get_record(ctx.conv_key)
+    word_header_re = re.compile(
+        r"(?m)^(?:\s*@\S+\s+)?(?:词库暂无收录)?「([\u3400-\u9fff]{1,20})」"
+        r"(?:已在词库[（(]|未收录[:：]|候选编码[:：]|追加编码|[:：])"
+    )
+    quoted_words = set(word_header_re.findall(ctx.reply_reference.text))
     if (
         explicit is not None and record is not None and isinstance(record.state, PendingToolConfirm)
         and re.fullmatch(r"[a-z]{1,6}", explicit.code) is None
@@ -6506,6 +6516,10 @@ async def _try_reviewed_operand_reply(ctx: TurnContext) -> bool:
         if (selection is not None and selection.intent == "pending_recode" and selection.target_word
                 and "顺延" in message and record.owner_key.actor_id == str(ctx.user_id)):
             return False
+    latest_assistant_words = set()
+    if record is None and not ctx.reply_reference.is_reply and force_explicit:
+        latest_assistant = _chat_commands._get_latest_assistant_message(get_history(ctx.conv_key))
+        latest_assistant_words = set(word_header_re.findall(latest_assistant))
     if foreign:
         response = "这条提议不是发给你的，本次未执行。"
     elif draft_operation_coordinator.find_for_actor((ctx.platform, ctx.user_id)) is not None:
@@ -6547,6 +6561,14 @@ async def _try_reviewed_operand_reply(ctx: TurnContext) -> bool:
             _chat_commands.ExplicitEntryCodeRequest(
                 next(iter(quoted_words)), explicit.code, explicit.submit_after, explicit.pinyin,
                 force=force_explicit,
+            ),
+            message, ctx.platform, ctx.user_id, ctx.conv_key, ctx.space_key, ctx.owner_label,
+        )
+    elif record is None and not ctx.reply_reference.is_reply and force_explicit and len(latest_assistant_words) == 1:
+        response = await _chat_commands._execute_explicit_entry_code_request(
+            _chat_commands.ExplicitEntryCodeRequest(
+                next(iter(latest_assistant_words)), explicit.code, explicit.submit_after, explicit.pinyin,
+                force=True,
             ),
             message, ctx.platform, ctx.user_id, ctx.conv_key, ctx.space_key, ctx.owner_label,
         )

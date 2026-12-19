@@ -722,6 +722,69 @@ class B27ReadingTests(unittest.IsolatedAsyncioTestCase):
             self.assertIn("cyn 已有「从那」", self.replay.last_response)
             self.assertIn("可能不符", self.replay.last_response)
 
+    async def test_k2_forced_add_code_after_general_llm_reply_without_pending_record(self):
+        from urllib.parse import urlsplit
+        from keytao_bot.utils.explicit_code import parse_explicit_entry_code_request
+        from tests.helpers import OfflineResponse
+
+        # Wordless add-code commands must never split the verb ("添加" -> word="添").
+        for wordless in ("添加 cyn", "强制添加 cyn", "追加 cyn", "补充 cyn", "新增 cyn", "再加 cyn"):
+            with self.subTest(wordless=wordless):
+                self.assertIsNone(parse_explicit_entry_code_request(wordless))
+        for named in ("强制补充 从哪 cyn", "强制追加 从哪 cyn", "强制把「从哪」加到 cyn"):
+            with self.subTest(named=named):
+                req = parse_explicit_entry_code_request(named)
+                self.assertIsNotNone(req)
+                self.assertEqual((req.word, req.code, req.force), ("从哪", "cyn", True))
+
+        original_response = self.http._response
+
+        def patched_response(method, url, kwargs):
+            if urlsplit(url).path in ("/api/phrases/encode", "/api/bot/phrases/encode"):
+                word = (kwargs.get("params") or {})["word"]
+                if word == "从哪":
+                    self.http.requests.append((method, "/api/phrases/encode", {"word": word}))
+                    return OfflineResponse({
+                        "input": "从哪", "type": "二字词", "codes": ["cyns", "cynsi", "cynsio"],
+                        "altCodes": [], "candidateCodes": ["cyns", "cynsi", "cynsio"],
+                        "alternatePhrasePronunciationCodes": [], "flyKeyVariants": [],
+                        "phrasePinyins": ["cóng", "nǎ"],
+                        "pronunciationSource": "zdic-phrase", "standardPronunciationStatus": "found",
+                        "chars": [
+                            {"char": "从", "pinyin": "cóng", "pinyins": ["cóng"],
+                             "pronunciationLookupStatus": "found", "phoneticCode": "cy", "shapeCode": "i"},
+                            {"char": "哪", "pinyin": "nǎ", "pinyins": ["nǎ"],
+                             "pronunciationLookupStatus": "found", "phoneticCode": "ns", "shapeCode": "o"},
+                        ],
+                    })
+            return original_response(method, url, kwargs)
+
+        llm_replies = (
+            "「从哪」已在词库（cynsi），cyn 不符合编码规则。可追加的空位编码有：\n"
+            "- cynsio — ✅推荐（cóng nǎ）\n"
+            "要加哪个，直接回复编码即可。",
+            "@Garth 「从哪」追加编码 cyn 不符合编码规则（音码前缀不符）。\n"
+            "要加哪个，直接回复编码即可。",
+        )
+        with patch.object(self.http, "_response", side_effect=patched_response):
+            for bot_reply in llm_replies:
+                for command in ("强制添加 cyn", "@喵喵 强制添加 cyn", "强制追加 cyn", "强制补充 cyn", "强制加入 cyn"):
+                    with self.subTest(bot_reply=bot_reply[:16], command=command):
+                        self.reset_session()
+                        self.http.entries = [{"word": "从哪", "code": "cynsi", "type": "Phrase", "weight": 100}]
+                        reply_id = await self.greeting(bot_reply)
+                        self.histories[self.replay.author.actor_id] = [
+                            {"role": "user", "content": "“从哪”补充编码"},
+                            {"role": "assistant", "content": bot_reply},
+                        ]
+                        self.assertIsNone(self.replay.store.get_record(self.replay.author))
+                        await self.turn(command, reply_id)
+                        self.assertEqual(self.created(), [("从哪", "cyn")], self.replay.last_response)
+                        self.assertTrue(self.http.rows[0]["needsManualReview"], self.http.rows)
+                        self.assertIn("⚠️ 提示：", self.replay.last_response)
+                        self.assertIn("可能不符", self.replay.last_response)
+                        self.assertIn("cyns", self.replay.last_response)
+
     async def test_k3_existing_word_hint_uses_second_reading_first_code(self):
         await self.seed(b27_reading_WORD)
         self.assertIn("「周内」已在词库（fdnsu）", self.replay.last_response)

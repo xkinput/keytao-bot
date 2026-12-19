@@ -15735,7 +15735,7 @@ async def handle_pending_message_core(
         return uncertain_response
 
     source = _strip_command_message_prefixes(trusted_mutation_source(message)).strip()
-    if re.fullmatch(r"加入(?:并提交|\s*编码\s*[a-z]+)?", source):
+    if re.fullmatch(r"(?:加入(?:并提交)?|(?:加入|添加|新增|补充|追加|加)\s*(?:编码\s*)?[a-z]+)", source):
         occupied_reply = occupied_add_ticket_reply(state, source)
         if occupied_reply:
             return occupied_reply
