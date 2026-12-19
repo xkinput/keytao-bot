@@ -38,6 +38,7 @@ from ..harness.authorization_grammar import (
     explicit_same_code_requested,
     explicit_complete_add_item,
     explicit_shift_modified_add_item,
+    has_add_command_force_modifier,
     has_numbered_replacement_clause,
     looks_like_lexical_review_target,
     message_mentions_change_request,
@@ -87,6 +88,7 @@ from ..utils.draft_mutation_store import get_default_draft_mutation_claim_store
 from ..utils.candidate_inventory import select_candidate_inventory, protected_candidate_occupants
 from ..utils.commonness_copy import candidate_commonness_comparisons_copy, render_commonness_summary
 from ..utils.explicit_code import (
+    ExplicitCodeRequest,
     ExplicitEntryCodeRequest,
     glued_add_code_operands,
     parse_explicit_code_request,
@@ -1259,6 +1261,8 @@ async def _try_handle_complete_add_command(
     conv_key: Optional[ConversationKey] = None,
     space_key: Optional[Tuple[str, str]] = None,
     owner_label: str = "",
+    *,
+    force: bool = False,
 ) -> Optional[str]:
     """Execute one whole-message word+code add through fresh server review."""
     command = explicit_complete_add_item(message_text)
@@ -1267,7 +1271,12 @@ async def _try_handle_complete_add_command(
     word = str(command.get("word") or "").strip()
     if not word:
         return None
-    request = ExplicitEntryCodeRequest(word, str(command["code"]), submit_after=bool(command["submitAfter"]))
+    request = ExplicitEntryCodeRequest(
+        word,
+        str(command["code"]),
+        submit_after=bool(command["submitAfter"]),
+        force=force or has_add_command_force_modifier(message_text),
+    )
     response = await _execute_explicit_entry_code_request(
         request, f"添加 {word} {request.code}" + (" 并提交" if request.submit_after else ""),
         platform, user_id, conv_key, space_key, owner_label,
@@ -2139,6 +2148,8 @@ async def _canonicalize_pending_ticket_intent(
     command_intent: MessageCommandIntent,
     platform: str,
     user_id: str,
+    *,
+    force_explicit_code: bool = False,
 ) -> Tuple[Optional[MessageCommandIntent], Optional[str]]:
     """Freeze the exact action and target that the ticket will later execute."""
     if not isinstance(state, PendingAddWord):
@@ -2157,7 +2168,12 @@ async def _canonicalize_pending_ticket_intent(
         _strip_command_message_prefixes(trusted_mutation_source(message_text)), state.word,
     )
     if explicit is not None and state.server_candidates:
-        validation = validate_explicit_code(state, explicit.code, explicit.pinyin)
+        validation = validate_explicit_code(
+            state,
+            explicit.code,
+            explicit.pinyin,
+            force=force_explicit_code or explicit.force or has_add_command_force_modifier(message_text),
+        )
         if validation.valid:
             return command_intent, None
         return None, validation.reason + "；本次未写入。"
@@ -14357,7 +14373,10 @@ async def handle_pending_understood_command(record, message, platform, user_id, 
     return await execute_understood_command(request, state.args["command_text"], platform, user_id, conv_key, space_key, owner_label)
 
 
-async def execute_understood_command(request, command, platform, user_id, conv_key, space_key, owner_label):
+async def execute_understood_command(
+    request, command, platform, user_id, conv_key, space_key, owner_label,
+    *, force_explicit_code: bool = False,
+):
     """Re-enter the existing typed handlers with one validated canonical plan."""
     active = draft_operation_coordinator.find_for_actor((platform, user_id))
     if active is not None:
@@ -14378,12 +14397,15 @@ async def execute_understood_command(request, command, platform, user_id, conv_k
         if len(pairs) == 1:
             word, code = pairs[0]
             replies.append(await _execute_explicit_entry_code_request(
-                ExplicitEntryCodeRequest(word, code, submit_after=request.submit_after),
+                ExplicitEntryCodeRequest(
+                    word, code, submit_after=request.submit_after,
+                    force=force_explicit_code,
+                ),
                 f"添加 {word} {code}" + (" 并提交" if request.submit_after else ""),
                 platform, user_id, conv_key, space_key, owner_label,
             ))
         elif pairs:
-            items, readings = [], []
+            items, readings, forced_notes = [], [], []
             for word, code in pairs:
                 try:
                     review = json.loads(await call_tool_function(
@@ -14404,9 +14426,11 @@ async def execute_understood_command(request, command, platform, user_id, conv_k
                     server_candidates=list(inventory.candidates),
                     pronunciation_codes=dict(inventory.readings), phrase_type=phrase_type,
                 )
-                validation = validate_explicit_code(reviewed, code)
+                validation = validate_explicit_code(reviewed, code, force=force_explicit_code)
                 if not validation.valid or not validation.pinyin:
                     return (validation.reason or f"编码 {code} 缺少已审读音") + "；本次未写入。"
+                if validation.forced_mismatch and validation.manual_reason:
+                    forced_notes.append(f"⚠️ 提示：{validation.manual_reason}")
                 pinyin = validation.pinyin
                 reason = validation.manual_reason or str(review.get("manualReviewReason") or "")
                 items.append({
@@ -14417,9 +14441,10 @@ async def execute_understood_command(request, command, platform, user_id, conv_k
                 readings.append({"word": word, "pinyin": pinyin, "candidate_codes": list(dict.fromkeys([
                     value for value, reading in inventory.readings.items() if reading == pinyin
                 ] + [code]))})
-            replies.append(await _execute_confirmed_tool(PendingToolConfirm(
+            batch_reply = await _execute_confirmed_tool(PendingToolConfirm(
                 "keytao_batch_add_to_draft", {"items": items, "_reviewed_batch_readings": readings},
-            ), platform, user_id, conv_key, space_key, owner_label))
+            ), platform, user_id, conv_key, space_key, owner_label)
+            replies.append(("\n".join(forced_notes) + "\n" if forced_notes else "") + batch_reply)
         if missing:
             preserve = bool(pairs and conversation_state_store.get_record(conv_key) is not None)
             if len(missing) == 1 and not _mergeable_add_candidate_scopes(platform, user_id, conv_key, space_key):
@@ -14544,7 +14569,10 @@ async def _execute_code_word_changes(changes, platform, user_id, conv_key, space
     )
 
 
-async def execute_model_command_direct(request, named_words, platform, user_id, conv_key, space_key, owner_label):
+async def execute_model_command_direct(
+    request, named_words, platform, user_id, conv_key, space_key, owner_label,
+    *, force_explicit_code: bool = False,
+):
     active = draft_operation_coordinator.find_for_actor((platform, user_id))
     if active is not None:
         return _active_operation_message_for_request(active, platform, user_id)
@@ -14567,7 +14595,10 @@ async def execute_model_command_direct(request, named_words, platform, user_id, 
         command = render_understood_command(request)
         if not command:
             return "还没有核对出可执行的词条和编码；本次未写入。"
-        response = await execute_understood_command(request, command, platform, user_id, conv_key, space_key, owner_label)
+        response = await execute_understood_command(
+            request, command, platform, user_id, conv_key, space_key, owner_label,
+            force_explicit_code=force_explicit_code,
+        )
         return _announce_replaced_submit(record, conv_key, response)
     token = _semantic_direct_words.set(tuple(named_words))
     replacement = (
@@ -14795,6 +14826,8 @@ async def _try_handle_explicit_pending_replacement(
     conv_key: ConversationKey,
     space_key: Optional[Tuple[str, str]] = None,
     owner_label: str = "",
+    *,
+    force_explicit_code: bool = False,
 ) -> Optional[str]:
     """Replace one live selection from an exact same-word word+code command."""
     command = explicit_complete_add_item(message)
@@ -14811,6 +14844,7 @@ async def _try_handle_explicit_pending_replacement(
         return await handle_pending_message_core(
             message, platform, user_id, conv_key, space_key=space_key,
             owner_label=owner_label, allow_intent_model=False,
+            force_explicit_code=force_explicit_code or explicit.force or has_add_command_force_modifier(message),
         )
 
     review_json = await call_tool_function(
@@ -14966,6 +15000,8 @@ async def _resolve_pending_trusted_word_action(
     conv_key: ConversationKey,
     space_key: Optional[Tuple[str, str]],
     owner_label: str,
+    *,
+    force_explicit_code: bool = False,
 ) -> Optional[str]:
     """Resolve a previous-turn row into a server-sealed plan, never a write."""
     state = state_record.state
@@ -14979,7 +15015,13 @@ async def _resolve_pending_trusted_word_action(
     )
     if explicit is not None and trusted_word_record_is_complete(state):
         return await _execute_explicit_entry_code_request(
-            ExplicitEntryCodeRequest(state.word, explicit.code, explicit.submit_after, explicit.pinyin),
+            ExplicitEntryCodeRequest(
+                state.word,
+                explicit.code,
+                explicit.submit_after,
+                explicit.pinyin,
+                force=force_explicit_code or explicit.force or has_add_command_force_modifier(message),
+            ),
             message, platform, user_id, conv_key, space_key, owner_label,
         )
     if not _pending_trusted_word_action_matches(state, message):
@@ -15082,7 +15124,12 @@ async def _resolve_pending_trusted_word_action(
 
 async def _bind_explicit_pending_code(state, request, platform, user_id):
     """Seal a direct user's code only after reading and exact typed occupancy checks."""
-    validation = validate_explicit_code(state, request.code, getattr(request, "pinyin", ""))
+    validation = validate_explicit_code(
+        state,
+        request.code,
+        getattr(request, "pinyin", ""),
+        force=bool(getattr(request, "force", False)),
+    )
     if not validation.valid:
         return None, validation.reason + "；本次未写入。"
     raw = await call_tool_function(
@@ -15246,9 +15293,14 @@ async def _execute_explicit_entry_code_request(
     resolvable_ambiguity = bool(
         isinstance(review, dict)
         and review.get("reviewVerdictSite") == "pronunciation_unresolved"
-        and isinstance(review.get("multiSenseChoice"), dict)
-        and review["multiSenseChoice"].get("status") == "ambiguous"
         and review.get("lookupFailed") is False
+        and (
+            (
+                isinstance(review.get("multiSenseChoice"), dict)
+                and review["multiSenseChoice"].get("status") == "ambiguous"
+            )
+            or (request.force and bool(review.get("pronunciations")))
+        )
     )
     if (
         not isinstance(review, dict)
@@ -15261,7 +15313,9 @@ async def _execute_explicit_entry_code_request(
         return f"未能取得「{request.word}」的已审读音和正确词条类型，本次未写入。"
     from ..utils.explicit_code import select_explicit_candidate_inventory
 
-    inventory, failure = select_explicit_candidate_inventory(review, request.code, request.pinyin)
+    inventory, failure = select_explicit_candidate_inventory(
+        review, request.code, request.pinyin, force=request.force,
+    )
     if failure:
         return f"已收到「{request.word}」的编码 {request.code}；{failure}，本次未写入。"
     if inventory is None or any(
@@ -15355,10 +15409,13 @@ async def _execute_explicit_entry_code_request(
         _current_explicit_additional_code.reset(capability_token)
     if response is None:
         return "指定编码未能与已审记录绑定，本次未写入。"
-    note = (
-        f"审词：读音 {derived.pronunciation_codes[request.code]}；{derived.manual_review_reason}\n"
-        if derived.manual_review_reason else ""
-    )
+    if derived.manual_review_reason:
+        if "可能不符" in derived.manual_review_reason or "可能与已审读音不符" in derived.manual_review_reason:
+            note = f"⚠️ 提示：{derived.manual_review_reason}\n"
+        else:
+            note = f"审词：读音 {derived.pronunciation_codes[request.code]}；{derived.manual_review_reason}\n"
+    else:
+        note = ""
     return note + response
 
 
@@ -15487,12 +15544,19 @@ async def try_handle_explicit_entry_code_command(
     conv_key: ConversationKey,
     space_key: Optional[Tuple[str, str]] = None,
     owner_label: str = "",
+    *,
+    force: bool = False,
 ) -> Optional[str]:
     """Claim only a complete word-and-code command before lexical discovery."""
+    forced = force or has_add_command_force_modifier(message)
     source = _strip_command_message_prefixes(trusted_mutation_source(message))
     request = parse_explicit_entry_code_request(source)
     if request is None:
         return None
+    if forced and not request.force:
+        request = ExplicitEntryCodeRequest(
+            request.word, request.code, request.submit_after, request.pinyin, force=True,
+        )
     record = conversation_state_store.get_record(conv_key)
     if record is not None:
         if record.execution_id:
@@ -15502,6 +15566,7 @@ async def try_handle_explicit_entry_code_command(
                 return await handle_pending_message_core(
                     message, platform, user_id, conv_key, space_key=space_key,
                     owner_label=owner_label, allow_intent_model=False,
+                    force_explicit_code=request.force,
                 )
         elif isinstance(record.state, PendingToolConfirm):
             recent_write_receipt = bool(
@@ -15620,6 +15685,7 @@ async def handle_pending_message_core(
     space_key: Optional[Tuple[str, str]] = None,
     owner_label: str = "",
     allow_intent_model: bool = True,
+    force_explicit_code: bool = False,
 ) -> Optional[str]:
     """Consume or re-arm one pending ticket outside an adapter-specific handler."""
     if (
@@ -15644,6 +15710,7 @@ async def handle_pending_message_core(
             conv_key,
             space_key,
             owner_label,
+            force_explicit_code=force_explicit_code,
         )
     if (
         isinstance(state, PendingToolConfirm)
@@ -15682,6 +15749,12 @@ async def handle_pending_message_core(
         explicit = parse_explicit_code_request(
             _strip_command_message_prefixes(trusted_mutation_source(message)), state.word,
         )
+        if explicit is not None and (
+            force_explicit_code or explicit.force or has_add_command_force_modifier(message)
+        ):
+            explicit = ExplicitCodeRequest(
+                explicit.code, explicit.submit_after, explicit.pinyin, force=True,
+            )
         if explicit is not None and state.server_candidates and explicit.code not in dict(state.server_candidates):
             derived, failure = await _bind_explicit_pending_code(state, explicit, platform, user_id)
             if failure:
@@ -15691,9 +15764,12 @@ async def handle_pending_message_core(
             state_record = conversation_state_store.get_record(conv_key)
             state = state_record.state
             if state.manual_review_reason:
-                explicit_review_line = (
-                    f"审词：读音 {state.pronunciation_codes[explicit.code]}；{state.manual_review_reason}\n"
-                )
+                if "可能不符" in state.manual_review_reason or "可能与已审读音不符" in state.manual_review_reason:
+                    explicit_review_line = f"⚠️ 提示：{state.manual_review_reason}\n"
+                else:
+                    explicit_review_line = (
+                        f"审词：读音 {state.pronunciation_codes[explicit.code]}；{state.manual_review_reason}\n"
+                    )
 
     scoped_state, scoped_intent, scoped_response = (
         _resolve_multi_word_pending_candidate_selection(state, message)

@@ -6,7 +6,7 @@ from types import SimpleNamespace
 import unicodedata
 
 from ..harness.authorization_grammar import HAN_CHAR_CLASS
-from .candidate_inventory import select_candidate_inventory
+from .candidate_inventory import CandidateInventory, select_candidate_inventory
 from .keytao_encoding import build_phrase_code_chain, pinyin_to_phonetic_code, scheme_phonetic_bases
 from .pending_confirmation import ADD_OPERATION_VERB_PATTERN
 from .pinyin_reference import PinyinReferenceUnavailable, query_reference_readings
@@ -28,6 +28,7 @@ class ExplicitCodeRequest:
     code: str
     submit_after: bool = False
     pinyin: str = ""
+    force: bool = False
 
 
 @dataclass(frozen=True)
@@ -36,6 +37,7 @@ class ExplicitEntryCodeRequest:
     code: str
     submit_after: bool = False
     pinyin: str = ""
+    force: bool = False
 
 
 def normalize_glued_add_code(source: str) -> str | None:
@@ -74,10 +76,12 @@ def parse_explicit_entry_code_request(message: str):
     from ..harness.authorization_grammar import (
         DISPLACEMENT_VERBS, EXPLICIT_ADD_FILLER_WORDS, _NEGATIVE_MODAL_RE,
         _POSITIONAL_REPORTED_CONTEXT_RE,
+        has_add_command_force_modifier,
         looks_like_explicit_lexical_review_target,
         strip_add_command_modifier,
     )
 
+    forced = has_add_command_force_modifier(message)
     source = unicodedata.normalize("NFKC", message).strip().rstrip("。.!！").strip()
     source = normalize_glued_add_code(strip_add_command_modifier(source))
     if source is None or re.match(r"加入\s*编码", source):
@@ -91,7 +95,7 @@ def parse_explicit_entry_code_request(message: str):
     word_operand = operand(word)
     quoted_word = rf'(?:"\s*{word}\s*"|“\s*{word}\s*”|「\s*{word}\s*」|『\s*{word}\s*』)'
     code_operand = operand(code)
-    action = r'(?:加入草稿|加到草稿|写入草稿|加入|添加到草稿|添加草稿|添加|加词)(?P<submit>并提交)?'
+    action = r'(?:(?P<force_action>强制|强行|硬加)\s*)?(?:加入草稿|加到草稿|写入草稿|加入|添加到草稿|添加草稿|添加|加词)(?P<submit>并提交)?'
     separator = r'(?:\s*[,，、；;]\s*|\s+)'
     reading = r'(?:(?P<pinyin>[A-Za-z\u00c0-\u024f\u1e00-\u1eff0-5]+(?:\s+[A-Za-z\u00c0-\u024f\u1e00-\u1eff0-5]+)*)\s*:\s*)?'
     pair = rf'(?P<word>{word_operand})\s+{reading}(?P<code>{code_operand})'
@@ -115,20 +119,21 @@ def parse_explicit_entry_code_request(message: str):
             selected_code,
             bool(combined.group("submit")),
             str(combined.group("pinyin") or "").strip(),
+            force=forced or bool(combined.group("force_action")),
         )
     literal_code_operand = operand(r'[a-zA-Z][a-zA-Z0-9]*')
     patterns = (
-        rf'(?:给\s*)?(?P<word>{operand(word + "?")})\s*(?:添加|新增|加)'
+        rf'(?:给\s*)?(?P<word>{operand(word + "?")})\s*(?:(?P<force_action>强制|强行|硬加)\s*)?(?:添加|新增|加)'
         rf'\s*(?:编码\s*)?(?P<code>{literal_code_operand})',
-        rf'(?P<word>{word_operand})\s+加入\s*编码\s*(?P<code>[a-zA-Z][a-zA-Z0-9]*)',
-        rf'(?P<word>{quoted_word})\s*加入\s*编码\s*(?P<code>[a-zA-Z][a-zA-Z0-9]*)',
-        rf'给\s*(?P<word>{word_operand})\s*加入\s*编码\s*(?P<code>[a-zA-Z][a-zA-Z0-9]*)',
+        rf'(?P<word>{word_operand})\s+(?:(?P<force_action>强制|强行|硬加)\s*)?加入\s*编码\s*(?P<code>[a-zA-Z][a-zA-Z0-9]*)',
+        rf'(?P<word>{quoted_word})\s*(?:(?P<force_action>强制|强行|硬加)\s*)?加入\s*编码\s*(?P<code>[a-zA-Z][a-zA-Z0-9]*)',
+        rf'给\s*(?P<word>{word_operand})\s*(?:(?P<force_action>强制|强行|硬加)\s*)?加入\s*编码\s*(?P<code>[a-zA-Z][a-zA-Z0-9]*)',
         rf'(?:添加|新增|加入|加词)\s*[:：]?\s*(?P<word>{quoted_word})\s*(?P<code>{code_operand})',
         rf'(?:添加|加入|加词)\s*[:：]?\s*(?P<type>单字|词组|词条)?\s*(?P<word>{word_operand})'
         rf'\s*[,，]?\s*的编码\s*(?=改为|[为是:：])(?:改为|为|是)?\s*[:：]?\s*(?P<code>{code_operand})',
         rf'(?:添加|加入|加词)\s*[:：]?\s*(?P<type>单字|词组|词条)?\s*(?P<word>{word_operand})'
         rf'(?:\s*[,，]?\s*(?:的)?编码\s*(?:改为|为|是)?\s*[:：]?\s*|\s+)(?P<code>{code_operand})',
-        rf'给\s*(?P<word>{word_operand})\s*加(?:一个|个)?\s*(?:编码|码)\s*(?P<code>{code_operand})',
+        rf'给\s*(?P<word>{word_operand})\s*(?:(?P<force_action>强制|强行|硬加)\s*)?加(?:一个|个)?\s*(?:编码|码)\s*(?P<code>{code_operand})',
         rf'(?P<word>{word_operand})\s*也放到\s*(?P<code>{code_operand})',
     )
     for pattern in patterns:
@@ -147,7 +152,12 @@ def parse_explicit_entry_code_request(message: str):
             return None
         if match.groupdict().get("type") == "单字" and len(selected_word) != 1:
             return None
-        return ExplicitEntryCodeRequest(selected_word, selected_code, bool(match.group("submit")))
+        return ExplicitEntryCodeRequest(
+            selected_word,
+            selected_code,
+            bool(match.group("submit")),
+            force=forced or bool(match.groupdict().get("force_action")),
+        )
     return None
 
 
@@ -158,6 +168,7 @@ class ExplicitCodeValidation:
     reason: str = ""
     manual_reason: str = ""
     known_candidate: bool = False
+    forced_mismatch: bool = False
 
     @property
     def valid(self) -> bool:
@@ -166,12 +177,25 @@ class ExplicitCodeValidation:
 
 def parse_explicit_code_request(message: str, word: str):
     """Consume one direct command; never discard an extra target or clause."""
-    from ..harness.authorization_grammar import strip_add_command_modifier
+    from ..harness.authorization_grammar import (
+        has_add_command_force_modifier,
+        strip_add_command_modifier,
+    )
 
-    message = strip_add_command_modifier(message.strip())
-    entry = parse_explicit_entry_code_request(message)
+    raw_message = message.strip()
+    forced = has_add_command_force_modifier(raw_message)
+    entry = parse_explicit_entry_code_request(raw_message)
     if entry is not None:
-        return ExplicitCodeRequest(entry.code, entry.submit_after, entry.pinyin) if entry.word == word else None
+        return (
+            ExplicitCodeRequest(
+                entry.code,
+                entry.submit_after,
+                entry.pinyin,
+                force=entry.force or forced,
+            )
+            if entry.word == word else None
+        )
+    message = strip_add_command_modifier(raw_message)
     match = re.fullmatch(
         rf"(?:加入\s*编码\s*|加\s*编码\s*|再\s*加\s*(?:一个\s*)?|"
         rf"加入\s+|添加\s+{re.escape(word)}\s+|用\s+)"
@@ -185,7 +209,7 @@ def parse_explicit_code_request(message: str, word: str):
         message.strip(),
     ):
         return None
-    return ExplicitCodeRequest(match.group("code"), bool(match.group("submit")))
+    return ExplicitCodeRequest(match.group("code"), bool(match.group("submit")), force=forced)
 
 
 def readings_match(left: str, right: str) -> bool:
@@ -210,9 +234,34 @@ def _confirmed_single_without_shape(review) -> bool:
     )
 
 
-def select_explicit_candidate_inventory(review, code: str, pinyin: str = ""):
+def _merge_forced_inventories(inventories):
+    """Combine reviewed groups for forced mismatch hints while keeping primary order."""
+    candidates = []
+    statuses = []
+    readings = {}
+    seen = set()
+    for _reading, inventory in inventories:
+        for (code, occupied), status in zip(inventory.candidates, inventory.statuses):
+            if code in seen:
+                continue
+            seen.add(code)
+            candidates.append((code, occupied))
+            statuses.append(status)
+            readings[code] = inventory.readings[code]
+    return CandidateInventory(
+        candidates=tuple(candidates),
+        statuses=tuple(statuses),
+        readings=readings,
+        group_recommended_code=inventories[0][1].group_recommended_code,
+    )
+
+
+def select_explicit_candidate_inventory(review, code: str, pinyin: str = "", *, force: bool = False):
     """Bind the requested code to one reviewed reading."""
     matches = []
+    unlisted_matches = []
+    forced_inventories = []
+    fallback_inventories = []
     failures = []
     valid_unlisted_code = False
     groups = review.get("pronunciations") or []
@@ -226,7 +275,8 @@ def select_explicit_candidate_inventory(review, code: str, pinyin: str = ""):
         if not isinstance(codes, list):
             continue
         reading = str(group.get("pinyin") or "").strip()
-        if pinyin and not readings_match(pinyin, reading):
+        pinyin_mismatch = bool(pinyin and not readings_match(pinyin, reading))
+        if pinyin_mismatch and not force:
             continue
         if not reading:
             if code in codes:
@@ -249,14 +299,23 @@ def select_explicit_candidate_inventory(review, code: str, pinyin: str = ""):
             candidates=list(inventory.candidates), server_candidates=list(inventory.candidates),
             pronunciation_codes=dict(inventory.readings),
         )
-        validation = validate_explicit_code(state, code, pinyin)
+        validation = validate_explicit_code(state, code, pinyin, force=force)
         if not validation.valid:
             failures.append(validation.reason)
+            continue
+        if pinyin_mismatch:
+            fallback_inventories.append((reading, inventory))
             continue
         if code not in codes:
             # Leave the unlisted code out of the inventory so binding marks it for manual review.
             if len(groups) == 1 and validation.manual_reason and _confirmed_single_without_shape(review):
                 return inventory, ""
+            if force:
+                if validation.forced_mismatch:
+                    forced_inventories.append((reading, inventory))
+                else:
+                    unlisted_matches.append((reading, inventory))
+                continue
             valid_unlisted_code = True
             continue
         matches.append((reading, inventory))
@@ -265,6 +324,10 @@ def select_explicit_candidate_inventory(review, code: str, pinyin: str = ""):
         matches = exact_matches or matches
     if matches:
         return matches[0][1], ""
+    if force and unlisted_matches:
+        return unlisted_matches[0][1], ""
+    if force and (forced_inventories or fallback_inventories):
+        return _merge_forced_inventories(forced_inventories or fallback_inventories), ""
     if failures and not valid_unlisted_code:
         return None, failures[0]
     return None, (
@@ -273,7 +336,7 @@ def select_explicit_candidate_inventory(review, code: str, pinyin: str = ""):
     )
 
 
-def validate_explicit_code(state, code: str, pinyin: str = "") -> ExplicitCodeValidation:
+def validate_explicit_code(state, code: str, pinyin: str = "", *, force: bool = False) -> ExplicitCodeValidation:
     """A shape suffix absent from the review is unknown, not an invalid code."""
     fail = lambda reason: ExplicitCodeValidation(code, reason=reason)
     if not state.server_candidates or state.server_candidates != state.candidates:
@@ -285,7 +348,10 @@ def validate_explicit_code(state, code: str, pinyin: str = "") -> ExplicitCodeVa
     if state.phrase_type not in {"Single", "Phrase"}:
         return fail("当前词条类型不支持按读音核验指定编码")
     inventory = dict(state.server_candidates)
-    if pinyin and not any(readings_match(pinyin, reading) for reading in state.pronunciation_codes.values()):
+    pinyin_unmatched = bool(
+        pinyin and not any(readings_match(pinyin, reading) for reading in state.pronunciation_codes.values())
+    )
+    if pinyin_unmatched and not force:
         return fail(f"指定读音 {pinyin} 不在可核验的候选读音中")
     if code in inventory:
         # Existing inventory membership remains its own reviewed capability;
@@ -299,10 +365,17 @@ def validate_explicit_code(state, code: str, pinyin: str = "") -> ExplicitCodeVa
         if str(state.pronunciation_codes.get(candidate) or "").strip()
         and (not pinyin or readings_match(pinyin, state.pronunciation_codes[candidate]))
     ))
+    if not readings and force:
+        readings = list(dict.fromkeys(
+            str(state.pronunciation_codes.get(candidate) or "").strip()
+            for candidate in inventory
+            if str(state.pronunciation_codes.get(candidate) or "").strip()
+        ))
+    valid_readings = []
     matches = []
     bases = []
-    for pinyin in readings:
-        syllables = pinyin.split()
+    for reading in readings:
+        syllables = reading.split()
         if len(syllables) != len(state.word):
             continue
         phonetics = [pinyin_to_phonetic_code(syllable) for syllable in syllables]
@@ -314,24 +387,44 @@ def validate_explicit_code(state, code: str, pinyin: str = "") -> ExplicitCodeVa
         )
         if not chain:
             continue
+        valid_readings.append(reading)
         base_length = len(chain[0])
         reviewed_bases = list(dict.fromkeys(
             candidate[:base_length] for candidate in inventory
-            if state.pronunciation_codes.get(candidate) == pinyin and len(candidate) >= base_length
+            if state.pronunciation_codes.get(candidate) == reading and len(candidate) >= base_length
         ))
         # Inventory absence is not scheme invalidity. Bind all allowed bases
         # to this exact reviewed reading; an unknown shape remains sealed.
         reviewed_bases = list(dict.fromkeys([*reviewed_bases, *scheme_phonetic_bases(syllables)]))
         bases.extend(reviewed_bases)
-        matches.extend((pinyin, base) for base in reviewed_bases if code.startswith(base))
-    if not matches:
+        matches.extend((reading, base) for base in reviewed_bases if code.startswith(base))
+    bases = list(dict.fromkeys(bases))
+    if not matches or pinyin_unmatched:
+        if force and valid_readings:
+            if pinyin_unmatched:
+                reason = (
+                    f"编码 {code} 及指定读音 {pinyin} 可能与已审读音不符"
+                    f"（已审读音对应 {' / '.join(bases)}），需管理员审核"
+                    if bases else f"编码 {code} 及指定读音 {pinyin} 可能与已审读音不符，需管理员审核"
+                )
+            else:
+                reason = (
+                    f"编码 {code} 的音码前缀可能不符（已审读音对应 {' / '.join(bases)}），需管理员审核"
+                    if bases else f"编码 {code} 可能与已审读音不符，需管理员审核"
+                )
+            return ExplicitCodeValidation(
+                code,
+                pinyin=valid_readings[0],
+                manual_reason=reason,
+                forced_mismatch=True,
+            )
         return fail(
             f"编码 {code} 的音码前缀不符；已审读音对应 {' / '.join(bases)}"
             if bases else "当前记录缺少可核验的读音，未能核验该编码，请先重新查询"
         )
-    pinyin, base = matches[0]
+    matched_pinyin, base = matches[0]
     suffix = code[len(base):]
     return ExplicitCodeValidation(
-        code, pinyin=pinyin,
+        code, pinyin=matched_pinyin,
         manual_reason=f"形码 {suffix} 未能核验，需管理员复核" if suffix else "指定音码需管理员复核",
     )

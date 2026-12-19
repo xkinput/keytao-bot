@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import re
+import unicodedata
 from dataclasses import dataclass, replace
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -2549,8 +2550,39 @@ def strip_self_mention_tokens(message: str) -> str:
 
 
 def strip_add_command_modifier(message: str) -> str:
-    """Treat emphasis before an add as syntax, never as extra authority."""
-    return re.sub(r"^(?:强制|强行|硬加)\s*(?=(?:加入|添加|加词))", "", message)
+    """Strip an explicit force modifier before an add command."""
+    stripped = re.sub(
+        r"^(?:强制|强行|硬加)\s*(?=(?:加入|添加|加词|加\s*编码|再\s*加|用\s+))",
+        "",
+        message,
+    )
+    if stripped != message:
+        return stripped
+    stripped = re.sub(r"^硬(?=加\s*编码)", "", message)
+    if stripped != message:
+        return stripped
+    return re.sub(r"^(?:(?:强制|强行)\s*加|硬加)(?=\s+\S)", "加入", message)
+
+
+def has_add_command_force_modifier(message: str) -> bool:
+    """Return True only when a direct, unquoted add command carries a force modifier."""
+    text = unicodedata.normalize("NFKC", str(message or "")).strip()
+    if not text or re.search(r"[?？]", text):
+        return False
+    text = _LEADING_SELF_MENTION_RE.sub("", text, count=1)
+    text = strip_self_mention_tokens(text).strip()
+    text = _LEADING_MENTION_RE.sub("", text, count=1).strip()
+    text = re.sub(
+        r"^(?:(?:@\S+|喵喵)[\s:：，,]*|键道[\s:：，,]*)+",
+        "",
+        text,
+        flags=re.IGNORECASE,
+    ).strip()
+    text = _IMPERATIVE_COMMAND_WRAPPER_RE.sub("", text, count=1).strip()
+    unquoted = _whole_message_unquoted_source(text)
+    if unquoted is not None:
+        text = unquoted.strip()
+    return strip_add_command_modifier(text) != text
 
 
 def normalize_mutation_command_source(message: str) -> str:

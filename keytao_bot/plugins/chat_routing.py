@@ -31,6 +31,7 @@ from ..harness.authorization_grammar import (
     _NEGATIVE_MODAL_RE,
     _POSITIONAL_REPORTED_CONTEXT_RE,
     explicit_complete_add_item,
+    has_add_command_force_modifier,
     is_interrogative_message,
     looks_like_explicit_lexical_review_target,
     looks_like_lexical_review_target,
@@ -1109,6 +1110,8 @@ def _faithful_remediation_command(
 def _pending_assent_rejection_response(
     state: PendingState,
     message_text: str,
+    *,
+    force_explicit_code: bool = False,
 ) -> Optional[str]:
     """Explain why assent-like text did not authorize the one live state."""
     complete_add = explicit_complete_add_item(message_text)
@@ -1119,7 +1122,12 @@ def _pending_assent_rejection_response(
             _strip_command_message_prefixes(trusted_mutation_source(message_text)), state.word,
         )
         if explicit is not None:
-            validation = validate_explicit_code(state, explicit.code, explicit.pinyin)
+            validation = validate_explicit_code(
+                state,
+                explicit.code,
+                explicit.pinyin,
+                force=force_explicit_code or explicit.force or has_add_command_force_modifier(message_text),
+            )
             return None if validation.valid else validation.reason + "；本次未写入。"
     if (
         parse_eviction_modified_add(message_text) is not None
@@ -1827,9 +1835,13 @@ def _occupant_perspective_pending_recode_intent(
 def _structural_pending_add_word_intent(
     message_text: str,
     state: PendingAddWord,
+    *,
+    force_explicit_code: bool = False,
 ) -> Optional[MessageCommandIntent]:
     """Parse exact selectors advertised by a live add-word prompt."""
-    intent = _structural_pending_add_word_selector(message_text, state)
+    intent = _structural_pending_add_word_selector(
+        message_text, state, force_explicit_code=force_explicit_code,
+    )
     if intent is not None:
         return intent
     # Quotes around an exact ticket fact (the new word, a candidate code or a
@@ -1843,12 +1855,16 @@ def _structural_pending_add_word_intent(
     unquoted = unquote_literal_spans(message_text, literals)
     if unquoted == message_text:
         return None
-    return _structural_pending_add_word_selector(unquoted, state)
+    return _structural_pending_add_word_selector(
+        unquoted, state, force_explicit_code=force_explicit_code,
+    )
 
 
 def _structural_pending_add_word_selector(
     message_text: str,
     state: PendingAddWord,
+    *,
+    force_explicit_code: bool = False,
 ) -> Optional[MessageCommandIntent]:
     envelope = _whole_message_unquoted_source(message_text, (state.word,))
     if envelope is not None:
@@ -1939,7 +1955,12 @@ def _structural_pending_add_word_selector(
                     requested_code=code, target_word=occupants[0],
                 )
     explicit = parse_explicit_code_request(stripped, state.word)
-    if explicit is not None and validate_explicit_code(state, explicit.code, explicit.pinyin).valid:
+    if explicit is not None and validate_explicit_code(
+        state,
+        explicit.code,
+        explicit.pinyin,
+        force=force_explicit_code or explicit.force or has_add_command_force_modifier(message_text),
+    ).valid:
         return MessageCommandIntent(
             intent="pending_add_and_submit" if explicit.submit_after else "pending_code_request",
             confidence=1.0, requested_code=explicit.code,
@@ -2181,7 +2202,12 @@ def message_authorizes_live_pending_mutation(
         _strip_command_message_prefixes(trusted_mutation_source(message_text)), state.word,
     )
     if explicit is not None:
-        return validate_explicit_code(state, explicit.code, explicit.pinyin).valid
+        return validate_explicit_code(
+            state,
+            explicit.code,
+            explicit.pinyin,
+            force=explicit.force or has_add_command_force_modifier(message_text),
+        ).valid
     intent = _structural_pending_add_word_intent(message_text, state)
     if intent is None or intent.intent not in {
         "pending_confirm",

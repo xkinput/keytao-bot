@@ -599,20 +599,128 @@ class B27ReadingTests(unittest.IsolatedAsyncioTestCase):
     async def test_k2_modifiers_route_named_add(self):
         await self.modifier_adds("添加 周内 fdnw")
 
-    async def test_k2_modifiers_preserve_exact_validation_refusal(self):
+    async def test_k2_modifiers_allow_forced_mismatched_code_with_warning(self):
         for command in ("加入编码 abcd", "加入 abcd", "添加 周内 abcd"):
             self.reset_session()
             await self.seed(b27_reading_WORD)
             await self.turn(command, self.original_id)
-            expected = self.replay.last_response
-            self.assertIn("编码 abcd 的音码前缀不符", expected)
+            self.assertEqual(self.http.writes, [])
+            self.assertIn("编码 abcd 的音码前缀不符", self.replay.last_response)
+            self.assertIn("本次未写入", self.replay.last_response)
             for modifier in MODIFIERS:
                 with self.subTest(command=command, modifier=modifier):
                     self.reset_session()
                     await self.seed(b27_reading_WORD)
                     await self.turn(modifier + command, self.original_id)
-                    self.assertEqual(self.http.writes, [])
-                    self.assertEqual(self.replay.last_response, expected)
+                    self.assertEqual(self.created(), [(b27_reading_WORD, "abcd")], self.replay.last_response)
+                    self.assertTrue(self.http.rows[0]["needsManualReview"], self.http.rows)
+                    self.assertIn("可能不符", self.replay.last_response)
+                    self.assertIn("fdns", self.replay.last_response)
+                    self.assertEqual(self.http.submissions, 0)
+        for shorthand in ("强制加编码 abcd", "硬加编码 abcd", "硬加 abcd", "硬加 周内 abcd", "周内 强制加入编码 abcd"):
+            with self.subTest(shorthand=shorthand):
+                self.reset_session()
+                await self.seed(b27_reading_WORD)
+                await self.turn(shorthand, self.original_id)
+                self.assertEqual(self.created(), [(b27_reading_WORD, "abcd")], self.replay.last_response)
+                self.assertTrue(self.http.rows[0]["needsManualReview"], self.http.rows)
+                self.assertIn("可能不符", self.replay.last_response)
+
+    async def test_k2_forced_mismatch_still_enforces_format_and_authorization_guards(self):
+        for bad in (
+            "强制加入编码 123",
+            "强制加入编码 abcdefg",
+            "不要强制加入编码 abcd",
+            "强制加入编码 abcd？",
+            "他说「强制加入编码 abcd」",
+        ):
+            with self.subTest(bad=bad):
+                self.reset_session()
+                await self.seed(b27_reading_WORD)
+                await self.turn(bad, self.original_id)
+                self.assertEqual(self.http.writes, [], self.replay.last_response)
+        self.reset_session()
+        await self.seed(b27_reading_WORD)
+        await self.turn("@喵喵 强制加入编码 abcd", self.original_id, actor="b27-other-speaker")
+        self.assertEqual(self.http.writes, [], self.replay.last_response)
+        self.assertIn("不是发给你的", self.replay.last_response)
+
+    async def test_k2_forced_short_code_on_pending_add_word_and_standalone(self):
+        from urllib.parse import urlsplit
+        from tests.helpers import OfflineResponse
+
+        original_response = self.http._response
+
+        def patched_response(method, url, kwargs):
+            if urlsplit(url).path in ("/api/phrases/encode", "/api/bot/phrases/encode"):
+                word = (kwargs.get("params") or {})["word"]
+                if word == "从哪":
+                    self.http.requests.append((method, "/api/phrases/encode", {"word": word}))
+                    return OfflineResponse({
+                        "input": "从哪", "type": "二字词", "codes": ["cyns", "cynsi", "cynsia"],
+                        "altCodes": [], "candidateCodes": ["cyns", "cynsi", "cynsia"],
+                        "alternatePhrasePronunciationCodes": [], "flyKeyVariants": [],
+                        "phrasePinyins": ["cóng", "nǎ"],
+                        "pronunciationSource": "zdic-phrase", "standardPronunciationStatus": "found",
+                        "chars": [
+                            {"char": "从", "pinyin": "cóng", "pinyins": ["cóng"],
+                             "pronunciationLookupStatus": "found", "phoneticCode": "cy", "shapeCode": "i"},
+                            {"char": "哪", "pinyin": "nǎ", "pinyins": ["nǎ"],
+                             "pronunciationLookupStatus": "found", "phoneticCode": "ns", "shapeCode": "a"},
+                        ],
+                    })
+            return original_response(method, url, kwargs)
+
+        with patch.object(self.http, "_response", side_effect=patched_response):
+            # 1. Live PendingAddWord: unforced refuses, then forced succeeds with warning.
+            self.reset_session()
+            await self.seed("从哪")
+            await self.turn("加入编码 cyn", self.original_id)
+            self.assertEqual(self.http.writes, [])
+            self.assertIn("编码 cyn 的音码前缀不符", self.replay.last_response)
+            self.assertIn("cyns", self.replay.last_response)
+            await self.turn("@喵喵 强制加入编码 cyn", self.original_id)
+            self.assertEqual(self.created(), [("从哪", "cyn")], self.replay.last_response)
+            self.assertTrue(self.http.rows[0]["needsManualReview"], self.http.rows)
+            self.assertIn("⚠️ 提示：", self.replay.last_response)
+            self.assertIn("可能不符", self.replay.last_response)
+            self.assertIn("cyns", self.replay.last_response)
+
+            # 2. Live PendingAddWord with "强制加入 cyn" (without the word "编码").
+            self.reset_session()
+            await self.seed("从哪")
+            await self.turn("@喵喵 强制加入 cyn", self.original_id)
+            self.assertEqual(self.created(), [("从哪", "cyn")], self.replay.last_response)
+            self.assertTrue(self.http.rows[0]["needsManualReview"], self.http.rows)
+            self.assertIn("⚠️ 提示：", self.replay.last_response)
+            self.assertIn("可能不符", self.replay.last_response)
+
+            # 3. Cold-quoted reply after PendingAddWord expires.
+            self.reset_session()
+            await self.seed("从哪")
+            self.replay.store.delete(self.replay.author)
+            await self.turn("@喵喵 强制加入编码 cyn", self.original_id)
+            self.assertEqual(self.created(), [("从哪", "cyn")], self.replay.last_response)
+            self.assertTrue(self.http.rows[0]["needsManualReview"], self.http.rows)
+            self.assertIn("⚠️ 提示：", self.replay.last_response)
+            self.assertIn("可能不符", self.replay.last_response)
+
+            # 4. Standalone command without prior query.
+            self.reset_session()
+            await self.turn("@喵喵 强制添加 从哪 cyn", await self.greeting())
+            self.assertEqual(self.created(), [("从哪", "cyn")], self.replay.last_response)
+            self.assertTrue(self.http.rows[0]["needsManualReview"], self.http.rows)
+            self.assertIn("⚠️ 提示：", self.replay.last_response)
+            self.assertIn("可能不符", self.replay.last_response)
+
+            # 5. Occupied target still protects existing occupant instead of silent eviction.
+            self.reset_session()
+            self.http.entries.append({"word": "从那", "code": "cyn", "type": "Phrase", "weight": 100})
+            await self.seed("从哪")
+            await self.turn("@喵喵 强制加入编码 cyn", self.original_id)
+            self.assertEqual(self.http.writes, [], self.replay.last_response)
+            self.assertIn("cyn 已有「从那」", self.replay.last_response)
+            self.assertIn("可能不符", self.replay.last_response)
 
     async def test_k3_existing_word_hint_uses_second_reading_first_code(self):
         await self.seed(b27_reading_WORD)

@@ -5043,6 +5043,7 @@ async def _stage_handle_explicit_entry_operation(ctx: TurnContext) -> bool:
         response = await _chat_commands.try_handle_explicit_entry_code_command(
             ctx.normalized_message_text, ctx.platform, ctx.user_id, ctx.conv_key,
             ctx.space_key, ctx.owner_label,
+            force=_authorization_grammar.has_add_command_force_modifier(ctx.message_text),
         )
     if response is None:
         return False
@@ -5362,6 +5363,7 @@ async def _stage_resolve_current_pending_scope(ctx: TurnContext) -> bool:
                     ctx.conv_key,
                     ctx.space_key,
                     ctx.owner_label,
+                    force_explicit_code=_authorization_grammar.has_add_command_force_modifier(ctx.message_text),
                 )
                 if replacement_response is not None:
                     ctx.scoped_pending_response = replacement_response
@@ -5383,6 +5385,7 @@ async def _stage_resolve_current_pending_scope(ctx: TurnContext) -> bool:
                     _structural_pending_add_word_intent(
                         ctx.normalized_message_text,
                         ctx.current_pending_record.state,
+                        force_explicit_code=_authorization_grammar.has_add_command_force_modifier(ctx.message_text),
                     )
                     if isinstance(ctx.current_pending_record.state, PendingAddWord)
                     else None
@@ -5400,6 +5403,7 @@ async def _stage_resolve_current_pending_scope(ctx: TurnContext) -> bool:
                     structural_pending_intent,
                     ctx.platform,
                     ctx.user_id,
+                    force_explicit_code=_authorization_grammar.has_add_command_force_modifier(ctx.message_text),
                 )
                 if canonical_pending_intent is None:
                     ctx.scoped_pending_response = canonical_pending_error
@@ -5460,6 +5464,7 @@ async def _stage_resolve_current_pending_scope(ctx: TurnContext) -> bool:
                 ctx.scoped_pending_response = _pending_assent_rejection_response(
                     ctx.current_pending_record.state,
                     _owner_bound_literal_text(ctx, ctx.current_pending_record),
+                    force_explicit_code=_authorization_grammar.has_add_command_force_modifier(ctx.message_text),
                 )
     return False
 
@@ -6011,6 +6016,7 @@ async def _try_readonly_lookup_selection_takeover(ctx: TurnContext) -> bool:
         message, ctx.platform, ctx.user_id, ctx.conv_key,
         history=history, space_key=ctx.space_key, owner_label=ctx.owner_label,
         allow_intent_model=False,
+        force_explicit_code=_authorization_grammar.has_add_command_force_modifier(ctx.message_text),
     )
     if response is None:
         return False
@@ -6242,6 +6248,7 @@ async def _try_bound_pending_reply(ctx: TurnContext) -> bool:
             canonical, ctx.platform, ctx.user_id, ctx.conv_key,
             history=history, space_key=ctx.space_key, owner_label=ctx.owner_label,
             allow_intent_model=False,
+            force_explicit_code=_authorization_grammar.has_add_command_force_modifier(ctx.message_text),
         )
     if response is None:
         return False
@@ -6466,11 +6473,18 @@ async def _try_reviewed_operand_reply(ctx: TurnContext) -> bool:
     explicit = parse_explicit_code_request(message, "") if re.match(
         r"(?:再\s*加|(?:加入|加)\s*编码)", message,
     ) else None
+    force_explicit = bool(
+        explicit is not None
+        and (
+            explicit.force
+            or _authorization_grammar.has_add_command_force_modifier(ctx.message_text)
+        )
+    )
     if ctx.conv_key is None or (displacement is None and explicit is None):
         return False
     set_turn_flow("pending-confirmation" if explicit is not None else "draft-op")
     quoted_words = set(re.findall(
-        r"(?m)^(?:词库暂无收录)?「([\u3400-\u9fff]{1,20})」(?:已在词库[（(]|候选编码[:：]|[:：])",
+        r"(?m)^(?:词库暂无收录)?「([\u3400-\u9fff]{1,20})」(?:已在词库[（(]|未收录[:：]|候选编码[:：]|[:：])",
         ctx.reply_reference.text,
     ))
     record = conversation_state_store.get_record(ctx.conv_key)
@@ -6515,7 +6529,10 @@ async def _try_reviewed_operand_reply(ctx: TurnContext) -> bool:
         and _verified_pending_reply(ctx, record)
     ):
         response = await _chat_commands._execute_explicit_entry_code_request(
-            _chat_commands.ExplicitEntryCodeRequest(record.state.word, explicit.code, explicit.submit_after, explicit.pinyin),
+            _chat_commands.ExplicitEntryCodeRequest(
+                record.state.word, explicit.code, explicit.submit_after, explicit.pinyin,
+                force=force_explicit,
+            ),
             message, ctx.platform, ctx.user_id, ctx.conv_key, ctx.space_key, ctx.owner_label,
         )
     elif (
@@ -6527,7 +6544,10 @@ async def _try_reviewed_operand_reply(ctx: TurnContext) -> bool:
         )
     ):
         response = await _chat_commands._execute_explicit_entry_code_request(
-            _chat_commands.ExplicitEntryCodeRequest(next(iter(quoted_words)), explicit.code, explicit.submit_after, explicit.pinyin),
+            _chat_commands.ExplicitEntryCodeRequest(
+                next(iter(quoted_words)), explicit.code, explicit.submit_after, explicit.pinyin,
+                force=force_explicit,
+            ),
             message, ctx.platform, ctx.user_id, ctx.conv_key, ctx.space_key, ctx.owner_label,
         )
     else:
@@ -7960,6 +7980,7 @@ async def _stage_understand_operation(ctx: TurnContext, *, previous=None) -> boo
                 response = await _chat_commands.execute_model_command_direct(
                     resolved, named_words, ctx.platform, ctx.user_id, ctx.conv_key,
                     ctx.space_key, ctx.owner_label,
+                    force_explicit_code=_authorization_grammar.has_add_command_force_modifier(ctx.message_text),
                 )
             elif resolved.op == "swap":
                 swappable = bool(len(resolved.operands) == len(set(resolved.operands)) == 2
@@ -8333,6 +8354,7 @@ async def _stage_apply_scoped_pending_intent(ctx: TurnContext) -> bool:
                         space_key=ctx.space_key,
                         owner_label=ctx.owner_label,
                         allow_intent_model=False,
+                        force_explicit_code=_authorization_grammar.has_add_command_force_modifier(ctx.message_text),
                     )
                     if applied is None:
                         ctx.response = render_remediation_reply(
@@ -9166,6 +9188,7 @@ async def _stage_execute_pending_state(ctx: TurnContext) -> bool:
                     ctx.normalized_message_text, ctx.platform, ctx.user_id, ctx.conv_key,
                     history=ctx.history, space_key=ctx.space_key,
                     owner_label=ctx.owner_label, allow_intent_model=False,
+                    force_explicit_code=_authorization_grammar.has_add_command_force_modifier(ctx.message_text),
                 )
             return False
         if (
@@ -9215,6 +9238,7 @@ async def _stage_execute_pending_state(ctx: TurnContext) -> bool:
                 ctx.conv_key,
                 state_space_key,
                 ctx.owner_label,
+                force_explicit_code=_authorization_grammar.has_add_command_force_modifier(ctx.message_text),
             )
             if ctx.response is None:
                 restore_pending_state()
@@ -9780,6 +9804,10 @@ async def _stage_handle_simple_word_query(ctx: TurnContext) -> bool:
         and (
             _pending_tool_assent_intent(record.state, ctx.normalized_message_text) is not None
             or _chat_routing.message_authorizes_live_pending_mutation(ctx.normalized_message_text, record.state)
+            or (
+                _authorization_grammar.has_add_command_force_modifier(ctx.message_text)
+                and _chat_routing.message_authorizes_live_pending_mutation(ctx.message_text, record.state)
+            )
         )
     ):
         if ctx.response is None:
@@ -9793,6 +9821,7 @@ async def _stage_handle_simple_word_query(ctx: TurnContext) -> bool:
                     ctx.normalized_message_text, ctx.platform, ctx.user_id, ctx.conv_key,
                     history=ctx.history, space_key=ctx.space_key,
                     owner_label=ctx.owner_label, allow_intent_model=False,
+                    force_explicit_code=_authorization_grammar.has_add_command_force_modifier(ctx.message_text),
                 )
         if ctx.response is not None:
             remember_conversation(ctx.conv_key, ctx.memory_context, ctx.normalized_message_text, ctx.response)
@@ -9886,6 +9915,7 @@ async def _stage_handle_simple_word_query(ctx: TurnContext) -> bool:
             ctx.conv_key,
             ctx.space_key,
             ctx.owner_label,
+            force=_authorization_grammar.has_add_command_force_modifier(ctx.message_text),
         )
     if ctx.response is None and ctx.current_pending_record is None:
         if ctx.history is None:
@@ -10381,6 +10411,7 @@ async def handle_web_chat_turn(
                 ctx.normalized_message_text, ctx.platform, ctx.user_id, ctx.conv_key,
                 history=ctx.history, space_key=ctx.space_key, owner_label=ctx.owner_label,
                 allow_intent_model=not ctx.operation_understood_early,
+                force_explicit_code=_authorization_grammar.has_add_command_force_modifier(ctx.message_text),
             )
         if ctx.response is None and not (ctx.operation_understood_early or ctx.semantic_failure_visible):
             ctx.generic_command_intent = await ctx.command_intent_for(None)
