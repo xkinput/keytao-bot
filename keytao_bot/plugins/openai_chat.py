@@ -3969,7 +3969,8 @@ async def _start_retention_cleanup() -> None:
 
 
 STATE_METRICS_INTERVAL_SECONDS = 60 * 60
-DRAFT_REMINDER_SCAN_SECONDS = 5 * 60
+# Keep above Neon's 5-minute auto-suspend threshold; draft idle threshold defaults to 20 minutes.
+DRAFT_REMINDER_SCAN_SECONDS = 15 * 60
 DRAFT_REMINDER_REPLY_COMMANDS = {"确认", "提交", "清空草稿"}
 _STATE_METRICS_DATA_DIR = Path(__file__).resolve().parents[2] / "data"
 

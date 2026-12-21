@@ -5627,6 +5627,13 @@ async def _keytao_batch_add_to_draft_after_pending_check(
                 )
             if data.get("requiresConfirmation") and absence_baseline:
                 _mark_provisional_batch(data)
+            if confirmed and (data.get("successCount") or 0) > 0:
+                try:
+                    from keytao_bot.plugins.auto_review_scheduler import wake_auto_review_scheduler
+
+                    wake_auto_review_scheduler()
+                except Exception:
+                    pass
             _inject_batch_url(data)
             return data
 

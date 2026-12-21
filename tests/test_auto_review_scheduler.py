@@ -60,9 +60,13 @@ class AutoReviewSchedulerTests(unittest.IsolatedAsyncioTestCase):
         }))
         os.environ.pop("KEYTAO_AUTO_REVIEW_DAILY_CHUNKS", None)
         os.environ.pop("KEYTAO_AUTO_REVIEW_INTERVAL_SECONDS", None)
+        os.environ.pop("KEYTAO_AUTO_REVIEW_IDLE_INTERVAL_SECONDS", None)
+        os.environ.pop("KEYTAO_AUTO_REVIEW_MAX_IDLE_SECONDS", None)
+        self.queue_response = None
         self.addAsyncCleanup(scheduler.stop_auto_review_scheduler)
 
     def set_queue(self, *items):
+        self.queue_response = None
         self.queue = {
             "success": True,
             "batchId": "draft-1" if items else None,
@@ -81,6 +85,8 @@ class AutoReviewSchedulerTests(unittest.IsolatedAsyncioTestCase):
         if request.method == "GET":
             self.assertEqual(request.url.path, "/api/bot/auto-review/queue")
             self.assertEqual(dict(request.url.params), {"limit": "12"})
+            if self.queue_response is not None:
+                return await self.queue_response(request)
             return httpx.Response(200, json=self.queue)
         self.assertEqual(request.method, "POST")
         self.assertEqual(request.url.path, "/api/bot/batches/draft-1/auto-review")
@@ -140,12 +146,12 @@ class AutoReviewSchedulerTests(unittest.IsolatedAsyncioTestCase):
 
         self.review = unavailable
         await self.start()
-        await self.pause(120)
+        await self.pause(300)
         await self.scheduler.stop_auto_review_scheduler()
 
         self.review = timed_out
         await self.start()
-        await self.pause(120)
+        await self.pause(300)
         await self.pause(600, advance=True)
         self.assertEqual(self.posts(), [{"prIds": [41]}] * 2)
 
@@ -197,13 +203,61 @@ class AutoReviewSchedulerTests(unittest.IsolatedAsyncioTestCase):
         await self.pause(60, advance=True)
         self.assertEqual(len(self.posts()), 2)
 
-    async def test_empty_queue_uses_poll_interval_without_spending_a_chunk(self):
+    async def test_empty_queue_backs_off_exponentially_and_resets_when_work_arrives(self):
         self.set_queue()
         os.environ["KEYTAO_AUTO_REVIEW_INTERVAL_SECONDS"] = "5"
-        await self.start(cap=1)
-        await self.pause(20)
-        await self.pause(20, advance=True)
+        await self.start(cap=2)
+        await self.pause(1800)
+        await self.pause(3600, advance=True)
+        await self.pause(7200, advance=True)
+        await self.pause(7200, advance=True)
         self.assertEqual(self.posts(), [])
         self.set_queue((41, "original"))
-        await self.pause(80, advance=True)
+        await self.pause(20, advance=True)
+        self.assertEqual(self.posts(), [{"prIds": [41]}])
+        self.set_queue()
+        await self.pause(1800, advance=True)
+
+    async def test_idle_interval_respects_neon_auto_suspend_floor(self):
+        self.set_queue()
+        os.environ["KEYTAO_AUTO_REVIEW_IDLE_INTERVAL_SECONDS"] = "30"
+        os.environ["KEYTAO_AUTO_REVIEW_MAX_IDLE_SECONDS"] = "60"
+        await self.start(cap=1)
+        await self.pause(360)
+        await self.pause(360, advance=True)
+        self.assertEqual(self.posts(), [])
+
+    async def test_consecutive_queue_errors_back_off_exponentially_and_honor_retry_after(self):
+        async def quota_exceeded(_request):
+            return httpx.Response(503, headers={"Retry-After": "900"})
+
+        async def plain_500(_request):
+            return httpx.Response(500)
+
+        self.queue_response = quota_exceeded
+        await self.start(cap=5)
+        await self.pause(900)
+        self.queue_response = plain_500
+        await self.pause(600, advance=True)
+        await self.pause(1200, advance=True)
+        await self.pause(2400, advance=True)
+        await self.pause(3600, advance=True)
+        await self.pause(3600, advance=True)
+        self.assertEqual(self.posts(), [])
+
+    async def test_server_next_poll_hint_and_wake_interrupt_idle_sleep(self):
+        async def empty_with_hint(_request):
+            return httpx.Response(
+                200,
+                json={"success": True, "batchId": None, "items": []},
+                headers={"X-Next-Poll-Seconds": "2400"},
+            )
+
+        self.queue_response = empty_with_hint
+        await self.start(cap=5)
+        await self.pause(2400)
+        self.set_queue((41, "original"))
+        self.assertTrue(self.scheduler.wake_auto_review_scheduler(delay_seconds=95))
+        await self.pause(95)
+        await self.pause(60, advance=True)
         self.assertEqual(self.posts(), [{"prIds": [41]}])
