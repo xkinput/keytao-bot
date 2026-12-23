@@ -28,6 +28,7 @@ from ..harness.state import (
 from ..harness.authorization_grammar import (
     HAN_CHAR_CLASS,
     DISPLACEMENT_VERBS,
+    ReviewedSelectionCommand,
     _NEGATIVE_MODAL_RE,
     _POSITIONAL_REPORTED_CONTEXT_RE,
     explicit_complete_add_item,
@@ -2421,6 +2422,22 @@ def _resolve_reviewed_multi_word_selection(
                 f"{live_words[0]} {selectors[0]}" + ("，加入并提交" if bare.submit_after else "")
             )
             scoped_pairs = tuple((live_words[0], selector) for selector in selectors)
+    elif (
+        selection is None
+        and bare is not None
+        and len(live_words) >= 2
+        and bare.indices
+        and not bare.recode_indices
+        and len(bare.indices) == len(live_words)
+    ):
+        scoped_pairs = tuple(
+            (word, str(index))
+            for word, index in zip(live_words, bare.indices)
+        )
+        selection = ReviewedSelectionCommand(
+            pairs=scoped_pairs,
+            action="加入并提交" if bare.submit_after else "",
+        )
     pairs = (scoped_pairs or selection.pairs) if selection is not None else None
     named_selection = any(
         re.search(rf"(?:^|[，、,；;])[ \t]*{re.escape(word)}[ \t]*[0-9a-zA-Z]", source)
@@ -2495,6 +2512,63 @@ def _resolve_reviewed_multi_word_selection(
             or re.fullmatch(r"[1-9][0-9]{0,2}", source)
             or bare is not None
         ):
+            if bare is not None and len(live_words) >= 2:
+                words_copy = "、".join(live_words)
+                items_by_word = {str(item["word"]).strip(): item for item in items}
+                scopes_by_word = {
+                    str(scope.get("word") or "").strip(): scope
+                    for scope in state.args.get("_candidate_scopes", ())
+                    if isinstance(scope, dict)
+                }
+                example_pairs: List[Tuple[str, int]] = []
+                used_codes: set[str] = set()
+                for word in live_words:
+                    candidates = scopes.get(word) or ()
+                    raw_scope = scopes_by_word.get(word) or {}
+                    occupied_words = raw_scope.get("occupiedWords") or {}
+                    ordering_assessments = raw_scope.get("orderingAssessments") or ()
+                    preferred_code = str((items_by_word.get(word) or {}).get("code") or "").strip().lower()
+                    ordered_candidates = sorted(
+                        enumerate(candidates, start=1),
+                        key=lambda entry: (0 if entry[1][0] == preferred_code else 1, entry[0]),
+                    )
+                    chosen = next(
+                        (
+                            (idx, code)
+                            for idx, (code, _occupied) in ordered_candidates
+                            if code not in used_codes
+                            and not protected_candidate_occupants(
+                                word, code, candidates, occupied_words, ordering_assessments,
+                            )
+                        ),
+                        None,
+                    )
+                    if chosen is not None:
+                        example_pairs.append((word, chosen[0]))
+                        used_codes.add(chosen[1])
+                named_example = "，".join(f"{word} {idx}" for word, idx in example_pairs)
+                if named_example and parse_reviewed_selection_command(named_example) is None:
+                    named_example = ""
+                if bare.indices and not bare.recode_indices:
+                    reason = (
+                        f"当前有 {len(live_words)} 个候选词（{words_copy}），"
+                        f"你发了 {len(bare.indices)} 个编号；请带词名选择，"
+                        f"或按词序发 {len(live_words)} 个编号；本次未写入"
+                    )
+                else:
+                    reason = (
+                        f"当前有 {len(live_words)} 个候选词（{words_copy}），"
+                        f"请带词名选择，或按词序发 {len(live_words)} 个编号；本次未写入"
+                    )
+                return None, None, ReviewedSelectionReply(
+                    render_remediation_reply(
+                        reason,
+                        command=named_example,
+                        words=tuple(word for word, _idx in example_pairs),
+                    ),
+                    source_message=message_text,
+                    source_state=state,
+                )
             return None, None, "看到了你的选词请求，但其中有重复词条、缺少选择或无法识别的附加内容；本次未写入"
         return None, None, None
     resolved_pairs: List[Tuple[str, str, str]] = []
