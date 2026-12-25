@@ -1374,6 +1374,48 @@ class SemanticQueryRouteTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(delivered, numbered_reply)
             self.assertNotIn("无法绑定", delivered)
             self.assertNotIn("没找到要执行的操作", delivered)
+            # Confirm the trusted query system prompt was used (not [不可信参考资料]).
+            agent_messages = real_client.create.await_args_list[1].kwargs["messages"]
+            self.assertIn("实时词库查询数据", agent_messages[0]["content"])
+            self.assertIn("gmfbi", agent_messages[0]["content"])
+            self.assertNotIn("词库查询完整结果", agent_messages[-1]["content"])
+
+        # Interrogative mixed question with numbered entries + trailing command suggestion keeps facts.
+        mixed_reply = (
+            "「光追」指光线追踪。词库中有两条记录：\n"
+            "1. gmfbi - 词组\n"
+            "2. gxfbi - 补充词条\n"
+            "如需调整编码，可回复「把 光追 gxfbi 改码」。"
+        )
+        mixed_client = FakeClient()
+        mixed_client.create.side_effect = [
+            SimpleNamespace(choices=[SimpleNamespace(
+                finish_reason="stop",
+                message=SimpleNamespace(content=json.dumps(
+                    raw_operation(op="query", operands=["光追"], codes=[], frame="none", query_mode="explain"),
+                    ensure_ascii=False,
+                ), tool_calls=None),
+            )]),
+            SimpleNamespace(choices=[SimpleNamespace(
+                finish_reason="stop",
+                message=SimpleNamespace(content=mixed_reply, tool_calls=None),
+            )]),
+        ]
+        for mock in (self.finish, self.remember):
+            mock.reset_mock()
+        with (
+            patch.object(self.chat, "AsyncOpenAI", return_value=mixed_client),
+            patch.object(self.chat, "OPENAI_API_KEY", "offline-key"),
+            patch.object(self.chat, "get_ai_response_core", self.real_main),
+        ):
+            ctx_mix = self.context("光追是什么意思，在哪个分类？")
+            await self.assert_finished(ctx_mix)
+            delivered_mix = self.chat._prepare_user_facing_reply(ctx_mix.response, self.memory)
+            self.assertIn("光线追踪", delivered_mix)
+            self.assertIn("1. gmfbi - 词组", delivered_mix)
+            self.assertIn("2. gxfbi - 补充词条", delivered_mix)
+            self.assertNotIn("你想聊什么", delivered_mix)
+            self.assertNotIn("我还不能从现有字符数据", delivered_mix)
 
         # Numbered occupancy description using verified codes also passes; unverified code or write control is still blocked.
         occupancy_reply = "「光追」查询结果：\n1. gmfbi：已有「光追」（词组）\n2. gxfbi：已有「光追」（补充词条）"

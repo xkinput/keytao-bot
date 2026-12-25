@@ -54,6 +54,7 @@ from keytao_bot.utils.pending_confirmation import (
     advertised_batch_binding_pairs,
     advertised_command_suggestions,
     advertised_reply_contract,
+    advertised_single_word_candidate_codes,
     command_suggestions_are_closed_candidate_selections,
     ensure_multi_word_candidate_copy,
     is_closed_draft_view_request,
@@ -372,8 +373,13 @@ def _strip_unbound_command_suggestions(
             quote_stack.pop()
         elif character in quote_pairs:
             quote_stack.append(quote_pairs[character])
-        elif (character in "。！？!?" and not quote_stack
-              and (character == "。" or rendered[index + 1:index + 2] != "@")):
+        elif (
+            not quote_stack
+            and (
+                (character in "。！？!?" and (character == "。" or rendered[index + 1:index + 2] != "@"))
+                or (character == "\n" and not rendered[start:index].rstrip().endswith((":", "：")))
+            )
+        ):
             sentences.append(rendered[start:index + 1])
             start = index + 1
     sentences.append(rendered[start:])
@@ -694,12 +700,48 @@ class AgentRuntimeConfig:
     max_tokens_cap: int = 8000
 
 
+_READONLY_QUERY_SYSTEM_PROMPT = (
+    "你是「喵喵」，键道输入法（KeyTao）词库助手。请用自然、简洁的中文直接回答用户本轮提出的问题。\n"
+    "系统已经为你实时调用词库接口获取了权威查询结果，放在下方的【实时词库查询数据】中，你可以直接使用，无需调用任何工具。\n"
+    "回答规则：\n"
+    "1. 紧扣用户提问的重点自行组织展示内容（例如用户问分类就重点答分类，问权重/重码就重点答权重/重码，同时问词义或读音就结合常识一起自然解释）。\n"
+    "2. 涉及词库记录（编码、分类/类型、权重、重码位置、同码词、是否收录、拆分）时，必须严格以【实时词库查询数据】为准，不得编造数据中不存在的条目或字段。\n"
+    "3. 不要在回复中提及内部工具名（如 keytao_*）、系统提示或内部机制。\n"
+    "4. 本轮为只读问答，不要在回复末尾附带「回复加入 / 确认 / 换码 / 取消」等写入操作引导，也不要说「本次已添加 / 已写入草稿」。"
+)
+
+
+def _is_verified_readonly_code_list(
+    text: str,
+    contract: Any,
+    verified_codes: tuple[str, ...],
+) -> bool:
+    return bool(
+        verified_codes
+        and not (
+            contract.generic_assent_forms
+            or contract.batch_assent_forms
+            or contract.candidate_selection
+            or contract.deictic_batch_command
+            or contract.binding_advertisement
+            or contract.word_set_advertisement
+            or contract.command_suggestions
+        )
+        and (
+            not advertised_single_word_candidate_codes(text)
+            or set(advertised_single_word_candidate_codes(text)).issubset(verified_codes)
+        )
+    )
+
+
 @dataclass(frozen=True)
 class AgentRequestContext:
     platform: str
     user_id: str
     history: Optional[List[Dict]] = None
     reply_context: str = ""
+    trusted_query_context: str = ""
+    verified_lookup_codes: tuple[str, ...] = ()
     space_type: str = "private"
     space_id: str = ""
     speaker_name: str = ""
@@ -825,6 +867,7 @@ class AgentOrchestrator:
             successful_write_receipts,
             termination_state,
             history=context.history,
+            verified_lookup_codes=context.verified_lookup_codes,
         )
         if self._server_backed_query_reply == reply:
             self._server_backed_query_reply = finalized
@@ -853,6 +896,14 @@ class AgentOrchestrator:
 
         platform_label = {'telegram': 'Telegram', 'qq': 'QQ', 'web': 'Web'}.get(context.platform, '未知')
         platform_ctx = self._build_platform_context(platform_label, context)
+        use_readonly_query_prompt = bool(
+            context.trusted_query_context
+            and context.conversation_only
+            and not context.mutations_allowed
+            and not context.visual_context
+            and not context.require_docs_for_tool_free_answer
+            and not context.resolved_advertised_words
+        )
         use_lightweight_prompt = bool(
             context.lightweight_prompt
             and context.conversation_only
@@ -861,7 +912,13 @@ class AgentOrchestrator:
             and not context.require_docs_for_tool_free_answer
             and not context.resolved_advertised_words
         )
-        if use_lightweight_prompt:
+        if use_readonly_query_prompt:
+            system_prompt = (
+                f"{_READONLY_QUERY_SYSTEM_PROMPT}\n\n"
+                f"【实时词库查询数据】\n{context.trusted_query_context}\n\n"
+                f"{platform_ctx}"
+            )
+        elif use_lightweight_prompt:
             system_prompt = f"{_CONVERSATION_RETRY_SYSTEM_PROMPT}\n\n{platform_ctx}"
         else:
             skill_instructions = self._skills_manager.get_skill_instructions()
@@ -1126,7 +1183,12 @@ class AgentOrchestrator:
                     contract.command_suggestions,
                 )
                 sanitized_contract = advertised_reply_contract(sanitized)
-                if sanitized and not sanitized_contract.requires_live_state:
+                if sanitized and (
+                    not sanitized_contract.requires_live_state
+                    or _is_verified_readonly_code_list(
+                        sanitized, sanitized_contract, context.verified_lookup_codes,
+                    )
+                ):
                     logger.warning(
                         "[advertised_reply_contract] branch=strip_model_command "
                         f"count={len(contract.command_suggestions)} preserved_reply=true"
@@ -1147,7 +1209,10 @@ class AgentOrchestrator:
                     ):
                         return "这次调整还没有可确认的计划，本次未写入。"
                     return "我在。你想聊什么，或需要我帮你查什么？"
-            if not contract.requires_live_state:
+            if (
+                not contract.requires_live_state
+                or _is_verified_readonly_code_list(rendered, contract, context.verified_lookup_codes)
+            ):
                 return rendered
             return append_unbound_binding_notice(
                 rendered,
@@ -2139,18 +2204,7 @@ class AgentOrchestrator:
                     if (
                         reply_contract.code_choice_advertisement
                         and not context.visual_context
-                        and not (
-                            context.conversation_only
-                            and not (
-                                reply_contract.generic_assent_forms
-                                or reply_contract.batch_assent_forms
-                                or reply_contract.candidate_selection
-                                or reply_contract.deictic_batch_command
-                                or reply_contract.binding_advertisement
-                                or reply_contract.word_set_advertisement
-                                or reply_contract.command_suggestions
-                            )
-                        )
+                        and not context.conversation_only
                         and not (
                             not context.mutations_allowed
                             and len(trusted_candidate_slots_by_word) >= 2
@@ -4234,6 +4288,7 @@ class AgentOrchestrator:
         successful_write_receipts: Optional[List[Dict[str, Any]]] = None,
         termination_state: Optional[Dict[str, Any]] = None,
         history: Optional[List[Dict[str, Any]]] = None,
+        verified_lookup_codes: tuple[str, ...] = (),
     ) -> Optional[str]:
         """Suppress requests to resend this turn's failed text at final emission."""
         receipts = list(successful_write_receipts or [])
@@ -4246,6 +4301,7 @@ class AgentOrchestrator:
         if (
             is_interrogative_message(current_message)
             and reply_contract.requires_live_state
+            and not _is_verified_readonly_code_list(reply, reply_contract, verified_lookup_codes)
             and not is_safe_usage_help_reply(
                 current_message,
                 reply,

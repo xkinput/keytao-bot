@@ -1683,6 +1683,8 @@ async def get_ai_response_core(
     lightweight_prompt: bool = False,
     preserved_record: Optional[PendingStateRecord] = None,
     released_for_new_command: bool = False,
+    trusted_query_context: str = "",
+    verified_lookup_codes: Tuple[str, ...] = (),
 ) -> Optional[str]:
     """Call OpenAI-compatible API with function calling support.
 
@@ -1830,13 +1832,22 @@ async def get_ai_response_core(
         pending_block_reply = _pending_block_reply(
             preserved_record or actor_record or _active_operation_state_record(actor_address), history,
         ) if preserve_pending else ""
+        quoted_reply_context = reply_context
+        if trusted_query_context and quoted_reply_context:
+            marker = "\n\n词库查询完整结果（"
+            if marker in quoted_reply_context:
+                quoted_reply_context = quoted_reply_context.split(marker, 1)[0]
+            elif quoted_reply_context.startswith("词库查询完整结果（"):
+                quoted_reply_context = ""
         result = await orchestrator.run(
             message=message,
             context=AgentRequestContext(
                 platform=platform,
                 user_id=user_id,
                 history=history,
-                reply_context=reply_context,
+                reply_context=quoted_reply_context,
+                trusted_query_context=trusted_query_context,
+                verified_lookup_codes=verified_lookup_codes,
                 space_type=memory_context.space_type if memory_context else "private",
                 space_id=memory_context.space_id if memory_context else user_id,
                 speaker_name=memory_context.speaker_name if memory_context else "",
@@ -1878,6 +1889,9 @@ async def get_ai_response_core(
             result
             and advertised_reply_contract(result).requires_live_state
             and not isinstance(result, (ServerBackedQueryReply, UsageHelpReply))
+            and not _is_readonly_verified_code_list(
+                str(result), advertised_reply_contract(result), verified_lookup_codes,
+            )
         ):
             actor_is_bound = await _user_resolver.resolve_actor_binding(
                 platform,
@@ -10563,6 +10577,12 @@ async def _stage_generate_ai_response(ctx: TurnContext) -> bool:
             ) else {}),
             **({"lightweight_prompt": True} if (
                 ctx.semantic_nonwrite_route in {"chat", "help"} and not docs_guard_allowed
+            ) else {}),
+            **({"trusted_query_context": ctx.semantic_query_context} if (
+                ctx.semantic_query_context and ctx.semantic_nonwrite_route == "query"
+            ) else {}),
+            **({"verified_lookup_codes": ctx.semantic_query_lookup_codes} if (
+                ctx.semantic_query_lookup_codes and ctx.semantic_nonwrite_route == "query"
             ) else {}),
         )
         conversational_turn = _current_conversational_turn.get()
