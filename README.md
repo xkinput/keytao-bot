@@ -17,6 +17,7 @@
 
 ```
 keytao-bot/
+├── AGENTS.md              # AI-first architecture spec & engineering guardrails
 ├── bot.py                 # Bot entry point
 ├── keytao_bot/
 │   ├── plugins/           # Platform adapters and chat pipeline

@@ -1653,5 +1653,13 @@ class SemanticQueryRouteTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(await self.chat._stage_understand_operation(ctx_route))
         self.finish.assert_not_awaited()
 
+        # Early target-resolution guard must not short-circuit bare-code category moves with ASK_ENTRY.
+        raw_move = raw_operation(op="move", operands=["gxfbi"], codes=[], frame="direct")
+        self.client.create.return_value.choices[0].message.content = json.dumps(raw_move, ensure_ascii=False)
+        ctx_early = self.context("把gxfbi挪到词组分区")
+        self.assertFalse(await self.chat._stage_understand_operation_early(ctx_early))
+        self.assertIsNone(ctx_early.response)
+        self.finish.assert_not_awaited()
+
 if __name__ == "__main__":
     unittest.main()

@@ -6943,7 +6943,12 @@ async def _stage_understand_operation_early(ctx: TurnContext) -> bool:
     previous = _entry_reference(ctx, record)
     family_reference = references_members(entry_source, previous)
     unbound = unbound_list_edit(ctx.reply_reference, previous)
-    if needs_target_resolution(entry_source) or family_reference or unbound:
+    is_category_migration = (
+        not unbound
+        and not family_reference
+        and _TARGET_CATEGORY_CLAUSE_RE.search(entry_source) is not None
+    )
+    if (needs_target_resolution(entry_source) and not is_category_migration) or family_reference or unbound:
         if not unbound and enabled_semantic_routes(entry_source, family_reference=family_reference):
             handled = await _stage_understand_operation(ctx, previous=previous)
             ctx.operation_understood_early = True
