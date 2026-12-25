@@ -2874,6 +2874,7 @@ def _enforce_advertised_reply_contract(
     conv_key: Optional[ConversationKey],
     *,
     query_words: Tuple[str, ...] = (),
+    verified_lookup_codes: Tuple[str, ...] = (),
 ) -> str:
     """Validate commands first, then append this actor's verified account notice."""
     if matches_binding_remediation_reply(response, _current_turn_message.get("")):
@@ -2908,7 +2909,9 @@ def _enforce_advertised_reply_contract(
         body = ServerBackedQueryReply(body)
     elif isinstance(response, UsageHelpReply):
         body = UsageHelpReply(body)
-    rendered = _enforce_candidate_reply_contract(body, conv_key, query_words=query_words)
+    rendered = _enforce_candidate_reply_contract(
+        body, conv_key, query_words=query_words, verified_lookup_codes=verified_lookup_codes,
+    )
     record = conversation_state_store.get_record(conv_key) if conv_key is not None else None
     question = _current_turn_message.get("")
     if rendered != body and record is not None and not record.execution_id and _authorization_grammar.is_interrogative_message(question):
@@ -2976,6 +2979,7 @@ def _enforce_candidate_reply_contract(
     conv_key: Optional[ConversationKey],
     *,
     query_words: Tuple[str, ...] = (),
+    verified_lookup_codes: Tuple[str, ...] = (),
 ) -> str:
     """Single delivery guard for the advertisement-implies-live-state invariant."""
     server_backed_query = isinstance(response, ServerBackedQueryReply)
@@ -3092,7 +3096,27 @@ def _enforce_candidate_reply_contract(
             return replacement
         logger.warning("[advertised_reply_contract] branch=unbacked_option_question")
         return "没找到要执行的操作，本次未写入。"
-    if not _numbered_candidates_match_record(text, record):
+    readonly_verified_code_list = bool(
+        verified_lookup_codes
+        and not (
+            contract.generic_assent_forms
+            or contract.batch_assent_forms
+            or contract.candidate_selection
+            or contract.deictic_batch_command
+            or contract.binding_advertisement
+            or contract.word_set_advertisement
+            or contract.command_suggestions
+        )
+        and (
+            not _reply_copy.numbered_candidate_codes(text)
+            or set(_reply_copy.numbered_candidate_codes(text)).issubset(verified_lookup_codes)
+        )
+        and (
+            not advertised_single_word_candidate_codes(text)
+            or set(advertised_single_word_candidate_codes(text)).issubset(verified_lookup_codes)
+        )
+    )
+    if not readonly_verified_code_list and not _numbered_candidates_match_record(text, record):
         replacement = (
             _render_live_single_candidate_record(record)
             or _render_live_batch_record(record)
@@ -3105,6 +3129,8 @@ def _enforce_candidate_reply_contract(
             return replacement
         logger.warning("[advertised_reply_contract] branch=unbacked_numbered_candidates")
         return "没找到要执行的操作，本次未写入。"
+    if readonly_verified_code_list:
+        return text
     carries_live_candidates = _reply_carries_live_candidate_state(text, record)
     if (
         carries_live_candidates
@@ -4459,6 +4485,7 @@ class TurnContext:
     semantic_query_reply: str = ""
     semantic_query_context: str = ""
     semantic_query_fallback: str = ""
+    semantic_query_lookup_codes: Tuple[str, ...] = ()
     semantic_query_candidates_prepared: bool = False
     resolved_advertised_words: Tuple[str, ...] = ()
     advertised_snapshot_token: str = ""
@@ -7948,6 +7975,12 @@ async def _stage_understand_operation(ctx: TurnContext, *, previous=None) -> boo
                     return await _answer_on_chat_route(ctx, message, card=_author_live_card(ctx))
                 ctx.semantic_query_reply = "\n\n".join(reply for reply in replies if reply)
                 if lookup_results:
+                    ctx.semantic_query_lookup_codes = tuple(dict.fromkeys(
+                        str(phrase.get("code") or "").strip().lower()
+                        for entry in lookup_results
+                        for phrase in entry.get("phrases") or []
+                        if isinstance(phrase, dict) and str(phrase.get("code") or "").strip()
+                    ))
                     ctx.semantic_query_context = _format_semantic_query_lookup_context(
                         lookup_results, fallback_reply=ctx.semantic_query_reply,
                     )
@@ -10231,7 +10264,8 @@ async def _stage_generate_ai_response(ctx: TurnContext) -> bool:
         if ctx.semantic_query_context:
             reply_context += (
                 "\n\n词库查询完整结果（请严格依据以下真实数据，按用户提问的重点自主决定展示内容，"
-                "不要编造未出现的字段；若有候选由系统展示则无需重写）：\n"
+                "不要编造未出现的字段；本轮仅作只读问答，直接回答用户问题即可，不要附带「回复加入/确认/换码」等操作引导，"
+                "也不要使用「已添加/已写入」等写入表述；若有候选由系统展示则无需重写）：\n"
                 + ctx.semantic_query_context
             )
         elif ctx.semantic_query_reply:
@@ -10426,6 +10460,11 @@ async def _stage_enforce_advertised_reply_contract(ctx: TurnContext) -> bool:
         ctx.response,
         ctx.conv_key,
         query_words=ctx.simple_word_query_words,
+        verified_lookup_codes=(
+            ctx.semantic_query_lookup_codes
+            if ctx.semantic_nonwrite_route == "query" and not ctx.semantic_query_candidates_prepared
+            else ()
+        ),
     )
     raw_claims = current_draft_delivery_claims.get()
     from ..utils import community_vote

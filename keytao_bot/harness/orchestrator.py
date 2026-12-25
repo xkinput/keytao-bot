@@ -2140,6 +2140,18 @@ class AgentOrchestrator:
                         reply_contract.code_choice_advertisement
                         and not context.visual_context
                         and not (
+                            context.conversation_only
+                            and not (
+                                reply_contract.generic_assent_forms
+                                or reply_contract.batch_assent_forms
+                                or reply_contract.candidate_selection
+                                or reply_contract.deictic_batch_command
+                                or reply_contract.binding_advertisement
+                                or reply_contract.word_set_advertisement
+                                or reply_contract.command_suggestions
+                            )
+                        )
+                        and not (
                             not context.mutations_allowed
                             and len(trusted_candidate_slots_by_word) >= 2
                         )

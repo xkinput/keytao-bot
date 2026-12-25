@@ -1334,5 +1334,65 @@ class SemanticQueryRouteTests(unittest.IsolatedAsyncioTestCase):
         self.assert_main("光追放哪边了", "gmfbi", "词组（Phrase）", "gxfbi", "补充词条（Supplement）", "权重：100")
         self.assertEqual(ctx.response, self.main.return_value)
 
+    async def test_readonly_query_numbered_code_list_survives_orchestrator_and_delivery_guard(self):
+        self.tool.side_effect = None
+        self.tool.return_value = json.dumps({
+            "success": True,
+            "word": "光追",
+            "phrases": [
+                {"word": "光追", "code": "gmfbi", "weight": 100, "type": "Phrase", "type_label": "词组"},
+                {"word": "光追", "code": "gxfbi", "weight": 100, "type": "Supplement", "type_label": "补充词条"},
+            ],
+        }, ensure_ascii=False)
+        numbered_reply = "「光追」在词库中有两条记录：\n1. gmfbi - 词组\n2. gxfbi - 补充词条"
+
+        # Exercise the real AgentOrchestrator (conversation_only=True) + delivery guard end-to-end.
+        real_client = FakeClient()
+        real_client.create.side_effect = [
+            SimpleNamespace(choices=[SimpleNamespace(
+                finish_reason="stop",
+                message=SimpleNamespace(content=json.dumps(
+                    raw_operation(op="query", operands=["光追"], codes=[], frame="none", query_mode="lookup"),
+                    ensure_ascii=False,
+                ), tool_calls=None),
+            )]),
+            SimpleNamespace(choices=[SimpleNamespace(
+                finish_reason="stop",
+                message=SimpleNamespace(content=numbered_reply, tool_calls=None),
+            )]),
+        ]
+        with (
+            patch.object(self.chat, "AsyncOpenAI", return_value=real_client),
+            patch.object(self.chat, "OPENAI_API_KEY", "offline-key"),
+            patch.object(self.chat, "get_ai_response_core", self.real_main),
+        ):
+            ctx = self.context("光追 在哪个词条分类")
+            await self.assert_finished(ctx)
+            self.assertEqual(ctx.response, numbered_reply)
+            self.assertNotIn("无法绑定", ctx.response)
+
+        # Numbered occupancy description using verified codes also passes; unverified code or write control is still blocked.
+        occupancy_reply = "「光追」查询结果：\n1. gmfbi：已有「光追」（词组）\n2. gxfbi：已有「光追」（补充词条）"
+        self.assertEqual(
+            self.chat._enforce_advertised_reply_contract(
+                occupancy_reply, self.author, query_words=("光追",), verified_lookup_codes=("gmfbi", "gxfbi"),
+            ),
+            occupancy_reply,
+        )
+        hallucinated = "「光追」：\n1. zzzz - 词组\n2. yyyy - 补充词条"
+        self.assertNotEqual(
+            self.chat._enforce_advertised_reply_contract(
+                hallucinated, self.author, query_words=("光追",), verified_lookup_codes=("gmfbi", "gxfbi"),
+            ),
+            hallucinated,
+        )
+        write_advertisement = "「光追」：\n1. gmfbi - 词组\n回复「加入」确认。"
+        self.assertNotEqual(
+            self.chat._enforce_advertised_reply_contract(
+                write_advertisement, self.author, query_words=("光追",), verified_lookup_codes=("gmfbi", "gxfbi"),
+            ),
+            write_advertisement,
+        )
+
 if __name__ == "__main__":
     unittest.main()
