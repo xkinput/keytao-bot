@@ -3043,23 +3043,35 @@ def _active_operation_state_record(
 
 def _strip_unbacked_control_lines(text: str) -> str:
     """Strip polite trailing write-control hints from a read-only answer without dropping facts."""
+    def _has_control(segment: str) -> bool:
+        seg_contract = advertised_reply_contract(segment)
+        return bool(
+            seg_contract.generic_assent_forms
+            or seg_contract.batch_assent_forms
+            or seg_contract.candidate_selection
+            or seg_contract.deictic_batch_command
+            or seg_contract.binding_advertisement
+            or seg_contract.word_set_advertisement
+            or seg_contract.command_suggestions
+        )
+
     kept: List[str] = []
     for line in str(text or "").splitlines():
-        line_contract = advertised_reply_contract(line)
-        if (
-            line_contract.generic_assent_forms
-            or line_contract.batch_assent_forms
-            or line_contract.candidate_selection
-            or line_contract.deictic_batch_command
-            or line_contract.binding_advertisement
-            or line_contract.word_set_advertisement
-            or line_contract.command_suggestions
-        ):
+        if _has_control(line):
             continue
         kept.append(line)
     while kept and not kept[-1].strip():
         kept.pop()
-    return "\n".join(kept).strip()
+    result = "\n".join(kept).strip()
+    if result:
+        return result
+    # Single-line replies with a polite trailing hint: preserve factual sentences before the hint.
+    kept_sentences: List[str] = []
+    for piece in re.findall(r"[^。！？!?\n]+[。！？!?]?", str(text or "")):
+        stripped = piece.strip()
+        if stripped and not _has_control(stripped):
+            kept_sentences.append(stripped)
+    return "".join(kept_sentences).strip()
 
 
 def _is_readonly_verified_code_list(
@@ -3159,6 +3171,8 @@ def _enforce_candidate_reply_contract(
         return f"{understood}，但还没有可确认的计划；本次未写入。"
     contract = advertised_reply_contract(text)
     current_message = _current_turn_message.get("")
+    if str(response or "").strip() == _BIND_HELP_TEXT.strip():
+        return response
     if (
         (usage_help_reply or (record is None and not query_words))
         and is_safe_usage_help_reply(
@@ -3169,6 +3183,24 @@ def _enforce_candidate_reply_contract(
         )
     ):
         return UsageHelpReply(text) if usage_help_reply else text
+    if (
+        contract.command_suggestions
+        and not (
+            contract.generic_assent_forms
+            or contract.batch_assent_forms
+            or contract.candidate_selection
+            or contract.code_choice_advertisement
+            or contract.deictic_batch_command
+            or contract.binding_advertisement
+            or contract.word_set_advertisement
+        )
+        and all(
+            _chat_routing.parse_draft_view_command(cmd) is not None
+            or str(cmd).strip().startswith("/bind")
+            for cmd in contract.command_suggestions
+        )
+    ):
+        return ServerBackedQueryReply(text) if server_backed_query else text
     if contract.command_suggestions:
         replacement = _render_live_shift_record(record) or _render_live_choice_record(record) or _render_live_duplicate_record(record)
         if replacement and _advertised_reply_matches_live_record(replacement, record):
@@ -7760,7 +7792,8 @@ async def _stage_understand_operation(ctx: TurnContext, *, previous=None) -> boo
     family_reference = references_members(ctx.normalized_message_text, previous)
     route_ops = enabled_semantic_routes(ctx.normalized_message_text, fast_op=fast_op, family_reference=family_reference)
     if (
-        fast_request is not None and fast_request.op == "delete" and "delete" in route_ops
+        not _ai_primary_routing_enabled()
+        and fast_request is not None and fast_request.op == "delete" and "delete" in route_ops
         and not family_reference and not needs_target_resolution(ctx.normalized_message_text)
         and not ctx.reply_reference.is_reply
         and _chat_commands.semantic_direct_exec_allowed(fast_request)
@@ -10830,17 +10863,31 @@ async def _stage_enforce_advertised_reply_contract(ctx: TurnContext) -> bool:
         ctx.semantic_nonwrite_route in {"query", "help"}
         and not ctx.semantic_query_candidates_prepared
     )
+    verified_codes = (
+        ctx.semantic_query_lookup_codes
+        if ctx.semantic_nonwrite_route == "query" and not ctx.semantic_query_candidates_prepared
+        else ()
+    )
     ctx.response = _enforce_advertised_reply_contract(
         ctx.response,
         ctx.conv_key,
         query_words=ctx.simple_word_query_words,
-        verified_lookup_codes=(
-            ctx.semantic_query_lookup_codes
-            if ctx.semantic_nonwrite_route == "query" and not ctx.semantic_query_candidates_prepared
-            else ()
-        ),
+        verified_lookup_codes=verified_codes,
         readonly_query=readonly_query,
     )
+    fallback_query_reply = ctx.semantic_query_fallback or ctx.semantic_query_reply
+    if (
+        readonly_query
+        and fallback_query_reply
+        and str(ctx.response or "").strip() in {
+            "没找到要执行的操作，本次未写入。",
+            render_query_retry_reply(ctx.simple_word_query_words) if ctx.simple_word_query_words else "",
+        }
+    ):
+        ctx.response = ReadonlyQueryReply(
+            fallback_query_reply,
+            verified_lookup_codes=verified_codes,
+        )
     raw_claims = current_draft_delivery_claims.get()
     from ..utils import community_vote
     has_vote_claims = community_vote.enabled() and community_vote._pending_receipts.get() is not None

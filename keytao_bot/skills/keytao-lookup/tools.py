@@ -884,7 +884,7 @@ TOOLS = [
             "description": (
                 "按词或精确编码实时查公开词条履历和当前词库。用户问某词何时收录、曾经怎么打、"
                 "某次增删改的审核或 Git 同步进度时必须查。search_by=word 查询词条原文，"
-                "search_by=code 查询完整编码。依据 summary 回答并附来源，缺少旧码或方案包版本时不推测。"
+                "search_by=code 查询完整编码。依据 summary 回答并附完整 https:// 链接（不要只写裸批次 UUID），缺少旧码或方案包版本时不推测。"
             ),
             "parameters": {
                 "type": "object",

@@ -1802,5 +1802,17 @@ class SemanticQueryRouteTests(unittest.IsolatedAsyncioTestCase):
                 ))
                 self.assertTrue(res.get("policyBlocked"), res)
 
+        # 6. _BIND_HELP_TEXT and read-only draft-view suggestions must survive delivery contract with no live ticket.
+        from keytao_bot.utils.pending_confirmation import _BIND_HELP_TEXT
+        self.assertEqual(
+            self.chat._enforce_advertised_reply_contract(_BIND_HELP_TEXT, self.author),
+            _BIND_HELP_TEXT,
+        )
+        unbound_draft_msg = "当前未登录 KeyTao；登录属于站外操作。\n可发送「查看草稿」。"
+        self.assertEqual(
+            self.chat._enforce_advertised_reply_contract(unbound_draft_msg, self.author),
+            unbound_draft_msg,
+        )
+
 if __name__ == "__main__":
     unittest.main()

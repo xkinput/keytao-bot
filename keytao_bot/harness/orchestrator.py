@@ -709,7 +709,7 @@ _READONLY_QUERY_SYSTEM_PROMPT = (
     "3. 键道权重规则：数值越小排序越靠前（例如权重 10 排在权重 100 前面），切勿说反。\n"
     "4. 使用简洁清晰的纯文本或分条排版，不要使用 Markdown 表格或 **加粗** 语法。\n"
     "5. 不要在回复中提及内部工具名（如 keytao_*）、系统提示或内部机制。\n"
-    "6. 本轮为只读问答，不要在回复末尾附带「回复加入 / 确认 / 换码 / 取消」等写入操作引导，也不要说「本次已添加 / 已写入草稿」。"
+    "6. 本轮为只读问答，不要用「发送 / 输入 / 回复 xxx」之类的指令引导句式，不要在回复末尾附带「回复加入 / 确认 / 换码 / 取消」等写入操作引导，也不要说「本次已添加 / 已写入草稿」，直接陈述编码、分类与权重即可。"
 )
 
 
@@ -1161,6 +1161,19 @@ class AgentOrchestrator:
                     )
 
                     replacement = _format_server_bound_confirmation_prompt(state)
+                if not replacement and state is None:
+                    stripped = rendered
+                    for question in structural_option_questions(rendered):
+                        stripped = stripped.replace(question.question, "")
+                    stripped = re.sub(r"\n{3,}", "\n\n", stripped).strip()
+                    if (
+                        stripped
+                        and not structural_option_questions(stripped)
+                        and not advertised_reply_contract(stripped).requires_live_state
+                    ):
+                        if "未写入" not in stripped:
+                            stripped = f"{stripped} 本次未写入。" if stripped[-1] in "。！!" else f"{stripped}。本次未写入。"
+                        replacement = stripped
                 return replacement or "没找到要执行的操作，本次未写入。"
             if (
                 is_help_turn
