@@ -4033,6 +4033,7 @@ async def _try_handle_simple_single_word_query(
     _missing_words: Optional[List[str]] = None,
     _literal_word: bool = False,
     _include_char_split: bool = True,
+    _lookup_results: Optional[List[Dict[str, Any]]] = None,
 ) -> Optional[str]:
     """Handle a single Chinese word add/query via tools before the model can invent codes."""
     from ..utils.reading_request import parse_parenthesised_readings
@@ -4156,6 +4157,25 @@ async def _try_handle_simple_single_word_query(
 
     if lookup_data.get("success") is not True:
         return ServerBackedQueryReply(f"暂时无法查询「{word}」的词库记录。")
+
+    if _lookup_results is not None:
+        raw_phrases = tuple(
+            phrase
+            for phrase in lookup_data.get("phrases") or []
+            if isinstance(phrase, dict)
+            and str(phrase.get("word") or word).strip() == word
+            and str(phrase.get("code") or "").strip()
+            and not any(
+                item["source"] == "draft" and item["action"] == "Delete"
+                and (item["word"], item["code"], item["type"])
+                == (word, str(phrase.get("code") or "").strip().lower(), phrase.get("type"))
+                for item in pending_items
+            )
+        )
+        _lookup_results.append({
+            "word": word,
+            "phrases": list(raw_phrases),
+        })
 
     if lookup_data.get("success") and lookup_data.get("phrases"):
         matching_rows = tuple(

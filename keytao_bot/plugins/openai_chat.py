@@ -4457,6 +4457,8 @@ class TurnContext:
     intent_v2_shadow: Optional[Dict[str, Any]] = None
     semantic_nonwrite_route: str = ""
     semantic_query_reply: str = ""
+    semantic_query_context: str = ""
+    semantic_query_fallback: str = ""
     semantic_query_candidates_prepared: bool = False
     resolved_advertised_words: Tuple[str, ...] = ()
     advertised_snapshot_token: str = ""
@@ -7172,6 +7174,196 @@ def _format_readonly_encode_supplement(word: str, encoding: Dict[str, Any]) -> s
     return f"「{word}」未在词库中找到；编码服务暂时不可用，暂无法补充参考编码。"
 
 
+_LOOKUP_DETAIL_QUERY_RE = re.compile(
+    r"(?:词条分类|词条类型|词库分类|词库类型|什么分类|哪个分类|哪一?个?分类|哪个词库|什么词库|哪个表|哪张表"
+    r"|分类|类型|归类|归属|哪一?类|什么类|权重|重码|同码|几重|第几重|排第几|顺位|候选位置"
+    r"|(?:是不是|是否|属于|在不在|在)(?:单字|词组|补充词条|补充|声笔笔单字|声笔笔|符号|链接|英文))"
+)
+_LOOKUP_TYPE_LABELS = {
+    "Single": "单字",
+    "Phrase": "词组",
+    "Supplement": "补充词条",
+    "Symbol": "符号",
+    "Link": "链接",
+    "CSS": "声笔笔",
+    "CSSSingle": "声笔笔单字",
+    "English": "英文",
+}
+
+
+def _asks_for_lookup_details(message: str) -> bool:
+    """Return True when the user explicitly asks about entry attributes beyond a bare typing code."""
+    cleaned = _strip_command_message_prefixes(message).strip()
+    return bool(cleaned and _LOOKUP_DETAIL_QUERY_RE.search(cleaned))
+
+
+def _is_plain_code_lookup_question(message: str, operands: Tuple[str, ...]) -> bool:
+    """Only plain presence/typing-code requests may short-circuit to the terse 1-line reply.
+
+    Any richer natural-language question about the word (category, weight, duplicates,
+    arbitrary phrasings) should reach the main model with full structured lookup data
+    so the model can tailor what it shows to the user's prompt.
+    """
+    if not operands:
+        return False
+    cleaned = _strip_command_message_prefixes(message).strip()
+    if not cleaned:
+        return False
+    query_source = re.sub(
+        r"^(?:查询词条|查词|查字|查询|查看|查一下|查)(?:编码|代码)?\s*[:：]?\s*", "",
+        cleaned, count=1,
+    )
+    word_pattern = "(?:" + "|".join(re.escape(word) for word in operands) + ")"
+    if re.fullmatch(
+        r'[\s「」『』“”"\']*' + word_pattern
+        + r'(?:[\s，,、；;「」『』“”"\']+' + word_pattern + r')*[\s。.!！?？「」『』“”"\']*',
+        query_source,
+    ):
+        return True
+    if len(operands) != 1:
+        return False
+    quoted_word = r'[「『“"\']?' + re.escape(operands[0]) + r'[」』”"\']?'
+    compact = re.sub(r"\s+", "", cleaned).rstrip("？?。!！~～")
+    return bool(
+        re.fullmatch(
+            r"(?:请|麻烦|帮我|帮忙|能否|能不能|可不可以|可以|能)?"
+            r"(?:把|帮我查(?:一下)?|查(?:一下)?|看(?:一下)?|告诉我|发(?:给)?我|发一下|给我)?"
+            + quoted_word
+            + r"(?:这个|这|个)?(?:字|词|词条)?(?:的)?(?:键道)?"
+            r"(?:怎么打|咋打|怎么输入|打什么(?:码|编码)?|编码(?:是什么|是啥|发(?:给)?我|发一下|给我)?|"
+            r"代码(?:是什么|是啥)?|是什么码|是啥码|在不在词库|在词库(?:里)?|有(?:没有)?收录|收录了)(?:吗|呢|呀|啊)?",
+            compact,
+        )
+        or re.fullmatch(
+            r"(?:词库(?:里|中)?|键道(?:词库)?(?:里|中)?)(?:有没有|有|收没收|收录了?)"
+            + quoted_word
+            + r"(?:这个|这)?(?:字|词|词条)?(?:吗|呢|呀|啊)?",
+            compact,
+        )
+    )
+
+
+def _dedupe_lookup_phrases(phrases: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    deduped: List[Dict[str, Any]] = []
+    seen = set()
+    for phrase in phrases:
+        if not isinstance(phrase, dict):
+            continue
+        code = str(phrase.get("code") or "").strip().lower()
+        if not code:
+            continue
+        raw_type = str(phrase.get("type") or "").strip()
+        weight = phrase.get("weight")
+        key = (code, raw_type, weight)
+        if key in seen:
+            continue
+        seen.add(key)
+        deduped.append(phrase)
+    return deduped
+
+
+def _format_lookup_type_label(phrase: Dict[str, Any]) -> Tuple[str, str]:
+    raw_type = str(phrase.get("type") or "").strip()
+    type_label = str(
+        phrase.get("type_label") or _LOOKUP_TYPE_LABELS.get(raw_type, raw_type)
+    ).strip()
+    return type_label, raw_type
+
+
+def _format_semantic_query_lookup_context(
+    lookup_results: List[Dict[str, Any]],
+    *,
+    fallback_reply: str = "",
+) -> str:
+    """Build complete server-backed dictionary facts so the model can tailor its reply."""
+    blocks: List[str] = []
+    for entry in lookup_results:
+        word = str(entry.get("word") or "").strip()
+        if not word:
+            continue
+        phrases = _dedupe_lookup_phrases(entry.get("phrases") or [])
+        if not phrases:
+            blocks.append(f"「{word}」未在词库中找到。")
+            continue
+        lines = [f"「{word}」已在词库（共 {len(phrases)} 条）："]
+        for phrase in phrases:
+            code = str(phrase.get("code") or "").strip().lower()
+            type_label, raw_type = _format_lookup_type_label(phrase)
+            parts = [f"编码 {code}"]
+            if type_label:
+                if raw_type and raw_type != type_label:
+                    parts.append(f"分类：{type_label}（{raw_type}）")
+                else:
+                    parts.append(f"分类：{type_label}")
+            weight = phrase.get("weight")
+            if weight is not None:
+                parts.append(f"权重：{weight}")
+            duplicate_info = phrase.get("duplicate_info")
+            if isinstance(duplicate_info, dict):
+                pos_label = str(duplicate_info.get("position_label") or "").strip() or "首选"
+                all_words = duplicate_info.get("all_words")
+                if isinstance(all_words, list) and all_words:
+                    word_items = []
+                    for dup in all_words[:8]:
+                        if not isinstance(dup, dict):
+                            continue
+                        dup_word = str(dup.get("word") or "").strip()
+                        if not dup_word:
+                            continue
+                        dup_label = str(dup.get("label") or "").strip() or "首选"
+                        dup_weight = dup.get("weight")
+                        detail = f"{dup_label}/权重{dup_weight}" if dup_weight is not None else dup_label
+                        word_items.append(f"{dup_word}({detail})")
+                    if word_items:
+                        parts.append(f"重码位置：{pos_label}（同码：{'、'.join(word_items)}）")
+                    else:
+                        parts.append(f"重码位置：{pos_label}")
+                else:
+                    parts.append(f"重码位置：{pos_label}")
+            lines.append("- " + "｜".join(parts))
+        blocks.append("\n".join(lines))
+
+    extra_lines = [
+        line.strip()
+        for line in str(fallback_reply or "").splitlines()
+        if line.strip().startswith(("拆分：", "参考编码：", "推荐编码："))
+    ]
+    if extra_lines:
+        blocks.append("\n".join(dict.fromkeys(extra_lines)))
+    return "\n\n".join(blocks)
+
+
+def _format_semantic_query_detail_fallback(lookup_results: List[Dict[str, Any]]) -> str:
+    """Grounded fallback when the model fails on a detail/category lookup."""
+    lines: List[str] = []
+    for entry in lookup_results:
+        word = str(entry.get("word") or "").strip()
+        if not word:
+            continue
+        phrases = _dedupe_lookup_phrases(entry.get("phrases") or [])
+        if not phrases:
+            lines.append(f"「{word}」未在词库中找到。")
+            continue
+        items = []
+        for phrase in phrases:
+            code = str(phrase.get("code") or "").strip().lower()
+            type_label, _ = _format_lookup_type_label(phrase)
+            weight = phrase.get("weight")
+            meta = []
+            if type_label:
+                meta.append(type_label)
+            if weight is not None:
+                meta.append(f"权重 {weight}")
+            duplicate_info = phrase.get("duplicate_info")
+            if isinstance(duplicate_info, dict):
+                pos_label = str(duplicate_info.get("position_label") or "").strip()
+                if pos_label:
+                    meta.append(f"同码{pos_label}")
+            items.append(f"{code}（{'，'.join(meta)}）" if meta else code)
+        lines.append(f"「{word}」已在词库：{'、'.join(items)}。")
+    return "\n".join(lines)
+
+
 async def _handle_explicit_single_word_lookup(
     word: str,
     platform: str,
@@ -7179,12 +7371,15 @@ async def _handle_explicit_single_word_lookup(
     conv_key: Optional[ConversationKey],
     space_key: Optional[Tuple[str, str]],
     owner_label: str,
+    *,
+    _lookup_results: Optional[List[Dict[str, Any]]] = None,
 ) -> Optional[str]:
     missing_words: List[str] = []
     response = await _try_handle_simple_single_word_query(
         word, platform, user_id, conv_key, space_key, owner_label,
         preserve_pending=True, query_only=True,
         _missing_words=missing_words, _include_char_split=True,
+        _lookup_results=_lookup_results,
     )
     if not missing_words:
         return response
@@ -7675,8 +7870,14 @@ async def _stage_understand_operation(ctx: TurnContext, *, previous=None) -> boo
                     else:
                         ctx.response = UnansweredChatReply("暂时没有更多信息。")
             if validated.op == "query":
-                lookup_only = validated.query_mode == "lookup"
-                explain_query = validated.query_mode == "explain"
+                asks_for_details = _asks_for_lookup_details(message)
+                plain_code_lookup = _is_plain_code_lookup_question(message, validated.operands)
+                lookup_only = validated.query_mode == "lookup" and plain_code_lookup and not asks_for_details
+                explain_query = (
+                    validated.query_mode == "explain"
+                    or asks_for_details
+                    or (validated.query_mode == "lookup" and not plain_code_lookup)
+                )
                 inline_reading = _parse_inline_word_reading(_strip_command_message_prefixes(message).strip())
                 inline_reading_map = (
                     {inline_reading[0]: inline_reading[1]}
@@ -7688,7 +7889,7 @@ async def _stage_understand_operation(ctx: TurnContext, *, previous=None) -> boo
                     word for word in validated.operands
                     if (
                         _chat_routing._is_bare_word_query_target(word)
-                        if (lookup_only or explicit_lookup or inline_reading_map)
+                        if (validated.query_mode == "lookup" or explicit_lookup or inline_reading_map or asks_for_details)
                         else _chat_routing._is_chat_word_query_target(word)
                     )
                 )
@@ -7716,12 +7917,14 @@ async def _stage_understand_operation(ctx: TurnContext, *, previous=None) -> boo
                 ctx.simple_word_query_words = operands
                 replies = []
                 missing_words = []
+                lookup_results: List[Dict[str, Any]] = []
                 present_word_codes = {} if len(operands) > 1 else None
                 for word in operands:
                     reviewable = word in reviewable_words
                     if lookup_only and len(operands) == 1 and reviewable and not inline_reading_map:
                         replies.append(await _handle_explicit_single_word_lookup(
                             word, ctx.platform, ctx.user_id, ctx.conv_key, ctx.space_key, ctx.owner_label,
+                            _lookup_results=lookup_results,
                         ))
                         continue
                     replies.append(await _try_handle_simple_single_word_query(
@@ -7732,6 +7935,7 @@ async def _stage_understand_operation(ctx: TurnContext, *, previous=None) -> boo
                         _missing_words=missing_words if reviewable and not (lookup_only or explain_query) else None,
                         _prepared_existing_words=present_word_codes if reviewable else None,
                         _include_char_split=len(operands) == 1,
+                        _lookup_results=lookup_results,
                     ))
                 if present_word_codes:
                     replies.append(already_existing_words_copy(present_word_codes))
@@ -7743,6 +7947,12 @@ async def _stage_understand_operation(ctx: TurnContext, *, previous=None) -> boo
                 ):
                     return await _answer_on_chat_route(ctx, message, card=_author_live_card(ctx))
                 ctx.semantic_query_reply = "\n\n".join(reply for reply in replies if reply)
+                if lookup_results:
+                    ctx.semantic_query_context = _format_semantic_query_lookup_context(
+                        lookup_results, fallback_reply=ctx.semantic_query_reply,
+                    )
+                    if asks_for_details or (validated.query_mode == "lookup" and not plain_code_lookup):
+                        ctx.semantic_query_fallback = _format_semantic_query_detail_fallback(lookup_results)
                 if missing_words:
                     keep_live_card = _query_preserves_pending(ctx, current_record)
                     if keep_live_card and len(operands) > 1:
@@ -10018,7 +10228,13 @@ async def _stage_generate_ai_response(ctx: TurnContext) -> bool:
             query_words=ctx.simple_word_query_words or ctx.resolved_advertised_words,
         )
         reply_context = await build_reply_context(ctx.bot, ctx.event, ctx.reply_reference)
-        if ctx.semantic_query_reply:
+        if ctx.semantic_query_context:
+            reply_context += (
+                "\n\n词库查询完整结果（请严格依据以下真实数据，按用户提问的重点自主决定展示内容，"
+                "不要编造未出现的字段；若有候选由系统展示则无需重写）：\n"
+                + ctx.semantic_query_context
+            )
+        elif ctx.semantic_query_reply:
             reply_context += "\n\n词库查询结果（仅作解释依据，候选由系统展示，无需重写）：\n" + ctx.semantic_query_reply
         if (
             not reply_context
@@ -10093,12 +10309,13 @@ async def _stage_generate_ai_response(ctx: TurnContext) -> bool:
                 ctx.normalized_message_text, ctx.response, conversational_turn[1],
             )
         generation_failed = metrics is not None and metrics.outcome == "error" and outcome_before != "error"
-        if ctx.semantic_query_reply and (
+        fallback_query_reply = ctx.semantic_query_fallback or ctx.semantic_query_reply
+        if fallback_query_reply and (
             not ctx.response or generation_failed
             or isinstance(ctx.response, UnansweredChatReply)
             or ctx.response == _reply_copy.INTERNAL_REPLY_FALLBACK
         ):
-            ctx.response = ServerBackedQueryReply(ctx.semantic_query_reply)
+            ctx.response = ServerBackedQueryReply(fallback_query_reply)
         elif ctx.semantic_failure_chat_only and (not ctx.response or generation_failed):
             # The released turn vetoes every write tool (G8), so "未写入" holds; never claim a misunderstood command.
             ctx.response = (

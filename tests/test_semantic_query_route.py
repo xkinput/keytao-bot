@@ -1201,5 +1201,138 @@ class SemanticQueryRouteTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("frame_backstop:question", ctx.operation_violations)
         self.assert_main("济济怎么打？", "济济", "jjes")
 
+    async def test_category_query_passes_full_lookup_metadata_to_main_model(self):
+        record, original, _prompt = self.ticket(self.author)
+        self.tool.side_effect = None
+        self.tool.return_value = json.dumps({
+            "success": True,
+            "word": "光追",
+            "phrases": [
+                {"word": "光追", "code": "gmfbi", "weight": 100, "type": "Phrase", "type_label": "词组"},
+                {
+                    "word": "光追", "code": "gxfbi", "weight": 100,
+                    "type": "Supplement", "type_label": "补充词条",
+                    "duplicate_info": {
+                        "position": 1,
+                        "position_label": "二重",
+                        "all_words": [
+                            {"word": "光线", "weight": 100, "position": 0, "label": ""},
+                            {"word": "光追", "weight": 100, "position": 1, "label": "二重"},
+                        ],
+                    },
+                },
+            ],
+        }, ensure_ascii=False)
+        self.main.return_value = "「光追」在词库中有两条：gmfbi 属于词组，gxfbi 属于补充词条。"
+
+        for query_mode in ("lookup", "explain", ""):
+            with self.subTest(query_mode=query_mode):
+                for mock in (self.tool, self.finish, self.remember, self.main):
+                    mock.reset_mock()
+                self.set_model(operands=("光追",), query_mode=query_mode)
+                ctx = self.context("光追  在哪个词条分类")
+                await self.assert_finished(ctx)
+                self.tool.assert_awaited_once_with("keytao_lookup_by_word", {"word": "光追"}, "qq", self.author.actor_id)
+                self.assert_main(
+                    "光追  在哪个词条分类",
+                    "光追", "gmfbi", "词组（Phrase）", "gxfbi", "补充词条（Supplement）",
+                    "权重：100", "重码位置：二重", "光线",
+                )
+                self.assertEqual(ctx.response, self.main.return_value)
+                self.assert_preserved(self.author, record, original)
+
+    async def test_category_query_model_fallback_retains_phrase_types(self):
+        self.tool.side_effect = None
+        self.tool.return_value = json.dumps({
+            "success": True,
+            "word": "光追",
+            "phrases": [
+                {"word": "光追", "code": "gmfbi", "weight": 100, "type": "Phrase"},
+                {"word": "光追", "code": "gxfbi", "weight": 100, "type": "Supplement"},
+            ],
+        }, ensure_ascii=False)
+        self.main.return_value = "后续处理未能生成安全回复；本次未执行新的写入。"
+        self.set_model(operands=("光追",), query_mode="lookup")
+        ctx = self.context("光追在哪个词条分类")
+        await self.assert_finished(ctx)
+        self.assert_main("光追在哪个词条分类", "词组（Phrase）", "补充词条（Supplement）")
+        self.assertEqual(ctx.response, "「光追」已在词库：gmfbi（词组，权重 100）、gxfbi（补充词条，权重 100）。")
+
+    async def test_single_character_category_query_keeps_non_single_and_same_code_types(self):
+        self.tool.side_effect = None
+        self.tool.return_value = json.dumps({
+            "success": True,
+            "word": "实",
+            "phrases": [
+                {"word": "实", "code": "eoo", "weight": 10, "type": "CSSSingle"},
+                {"word": "实", "code": "eoo", "weight": 100, "type": "Supplement"},
+            ],
+        }, ensure_ascii=False)
+        self.main.return_value = "「实」的 eoo 同时收录在声笔笔单字和补充词条分类下。"
+        self.set_model(operands=("实",), query_mode="lookup")
+        ctx = self.context("实 在哪个词条分类")
+        await self.assert_finished(ctx)
+        self.tool.assert_awaited_once_with("keytao_lookup_by_word", {"word": "实"}, "qq", self.author.actor_id)
+        self.assert_main("实 在哪个词条分类", "声笔笔单字（CSSSingle）", "补充词条（Supplement）")
+        self.assertEqual(ctx.response, self.main.return_value)
+
+    async def test_multi_word_category_query_passes_all_words_metadata_to_main_model(self):
+        payloads = {
+            "光追": [{"word": "光追", "code": "gmfbi", "weight": 100, "type": "Phrase"}],
+            "显存": [{"word": "显存", "code": "xmcj", "weight": 100, "type": "Supplement"}],
+        }
+
+        async def fake_lookup(name, args, platform, user_id, **kwargs):
+            self.assertEqual(name, "keytao_lookup_by_word")
+            word = args["word"]
+            return json.dumps({"success": True, "word": word, "phrases": payloads[word]}, ensure_ascii=False)
+
+        self.tool.side_effect = fake_lookup
+        self.main.return_value = "光追在词组分类，显存在补充词条分类。"
+        self.set_model(operands=("光追", "显存"), query_mode="lookup")
+        ctx = self.context("光追 和 显存 分别在哪个词条分类")
+        await self.assert_finished(ctx)
+        self.assert_main(
+            "光追 和 显存 分别在哪个词条分类",
+            "光追", "gmfbi", "词组（Phrase）",
+            "显存", "xmcj", "补充词条（Supplement）",
+        )
+        self.assertEqual(ctx.response, self.main.return_value)
+
+    async def test_general_explain_query_also_receives_full_lookup_metadata(self):
+        self.tool.side_effect = None
+        self.tool.return_value = json.dumps({
+            "success": True,
+            "word": "光追",
+            "phrases": [
+                {"word": "光追", "code": "gmfbi", "weight": 100, "type": "Phrase"},
+                {"word": "光追", "code": "gxfbi", "weight": 100, "type": "CSS"},
+            ],
+        }, ensure_ascii=False)
+        self.main.return_value = "因为一条是词组编码，另一条是声笔笔编码。"
+        self.set_model(operands=("光追",), query_mode="explain")
+        ctx = self.context("光追为什么有两个编码")
+        await self.assert_finished(ctx)
+        self.assert_main("光追为什么有两个编码", "词组（Phrase）", "声笔笔（CSS）", "权重：100")
+        self.assertEqual(ctx.response, self.main.return_value)
+
+    async def test_arbitrary_lookup_question_without_keywords_reaches_main_with_full_metadata(self):
+        self.tool.side_effect = None
+        self.tool.return_value = json.dumps({
+            "success": True,
+            "word": "光追",
+            "phrases": [
+                {"word": "光追", "code": "gmfbi", "weight": 100, "type": "Phrase"},
+                {"word": "光追", "code": "gxfbi", "weight": 100, "type": "Supplement"},
+            ],
+        }, ensure_ascii=False)
+        self.main.return_value = "「光追」目前两条编码分别放在词组（gmfbi）和补充词条（gxfbi）里。"
+        self.set_model(operands=("光追",), query_mode="lookup")
+        ctx = self.context("光追放哪边了")
+        await self.assert_finished(ctx)
+        self.tool.assert_awaited_once_with("keytao_lookup_by_word", {"word": "光追"}, "qq", self.author.actor_id)
+        self.assert_main("光追放哪边了", "gmfbi", "词组（Phrase）", "gxfbi", "补充词条（Supplement）", "权重：100")
+        self.assertEqual(ctx.response, self.main.return_value)
+
 if __name__ == "__main__":
     unittest.main()
