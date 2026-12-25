@@ -908,6 +908,7 @@ from .authorization_grammar import (
     _DRAFT_BATCH_REMOVE_VERB_RE,
     cross_category_move_items_bound,
     dictionary_code_delete_items_bound,
+    dictionary_recode_batch_items_bound,
     replace_char_change_items_bound,
     _multi_add_items_match_authorized_set,
     _PositionalDestination,
@@ -2080,7 +2081,10 @@ class ToolExecutor:
             return sanitize_item(call_args)
 
         if tool_name == "keytao_batch_add_to_draft" and isinstance(call_args.get("items"), list):
-            if cross_category_move_items_bound(message, call_args["items"], context):
+            if (
+                cross_category_move_items_bound(message, call_args["items"], context)
+                or dictionary_recode_batch_items_bound(message, call_args["items"], context)
+            ):
                 sanitized_items = []
                 for item in call_args["items"]:
                     if not isinstance(item, dict):

@@ -139,24 +139,65 @@ _current_commonness_evidence: ContextVar[Tuple[str, ...]] = ContextVar(
     "current_commonness_evidence",
     default=(),
 )
+_current_commonness_tool_words: ContextVar[Tuple[str, ...]] = ContextVar(
+    "current_commonness_tool_words",
+    default=(),
+)
 current_review_words: ContextVar[Tuple[str, ...]] = ContextVar(
     "current_review_words", default=(),
 )
 
 
-def begin_commonness_evidence_turn() -> Token[Tuple[str, ...]]:
+def begin_commonness_evidence_turn() -> Any:
     """Start one isolated delivery-provenance scope for commonness copy."""
-    return _current_commonness_evidence.set(())
+    return (
+        _current_commonness_evidence.set(()),
+        _current_commonness_tool_words.set(()),
+    )
 
 
-def end_commonness_evidence_turn(token: Token[Tuple[str, ...]]) -> None:
+def end_commonness_evidence_turn(token: Any) -> None:
     """Restore the caller's previous commonness-provenance scope."""
+    if isinstance(token, tuple) and len(token) == 2:
+        _current_commonness_evidence.reset(token[0])
+        _current_commonness_tool_words.reset(token[1])
+        return
     _current_commonness_evidence.reset(token)
 
 
 def current_commonness_evidence() -> Tuple[str, ...]:
     """Return exact comparator-authored lines recorded in this turn."""
     return _current_commonness_evidence.get()
+
+
+def current_commonness_tool_words() -> Tuple[str, ...]:
+    """Return words backed by a real same-turn keytao_word_commonness tool call."""
+    return _current_commonness_tool_words.get()
+
+
+def record_commonness_tool_result(result: Any) -> None:
+    """Record both structured comparator lines and queried words from keytao_word_commonness."""
+    record_commonness_evidence(result)
+    if not isinstance(result, dict):
+        return
+    words: List[str] = []
+    for key in ("words", "items"):
+        rows = result.get(key)
+        if isinstance(rows, list):
+            for row in rows:
+                if isinstance(row, str) and row.strip():
+                    words.append(row.strip())
+                elif isinstance(row, dict):
+                    word = str(row.get("word") or "").strip()
+                    if word:
+                        words.append(word)
+    if not words:
+        return
+    existing = list(_current_commonness_tool_words.get())
+    for word in words:
+        if word not in existing:
+            existing.append(word)
+    _current_commonness_tool_words.set(tuple(existing))
 
 
 def record_commonness_evidence(value: Any) -> None:

@@ -8073,17 +8073,28 @@ TOOLS += [
         "function": {
             "name": "keytao_shift_phrase_code",
             "description": (
-                "将一个词改到指定编码，并按每个被挤走词自己的 keytao_encode 候选编码链逐个顺延。"
+                "将一个词改到指定编码，并按每个被挤走词自己的 keytao_encode 候选编码链逐个顺延；"
+                "也支持同码重排与双词互换位置（先用 lookup 核实涉及词条所在编码，再传 word=新顺序首词、target_code=共同编码、ordered_words=[新顺序完整词条列表]）。"
                 "会检查目标编码是否是目标词的有效编码、每个顺延目标是否可继续挪动或为空，"
                 "会把与完整计划精确相同的现有草稿行合并为已满足项，只对剩余 delta 做严格预览；"
                 "内容不同的相关草稿行会逐条报告冲突并要求选择处理方式。返回 shiftPlan.shifted 说明顺延了哪些词。"
-                "用户要求插入到已占用编码、抢占某码位、把某词改到某个已占用编码时优先使用此工具。"
+                "用户要求改码、插入已占用编码、抢占码位、同码调序、互换位置时优先使用此工具（空码批量改码也可用 keytao_batch_add_to_draft 成对传 Delete(原码,原分类)+Create(新码,原分类)）。"
             ),
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "word": {"type": "string", "description": "要移动/插入的目标词"},
-                    "target_code": {"type": "string", "description": "目标编码，如 hyfio"},
+                    "word": {"type": "string", "description": "要移动/插入的目标词；同码重排或互换时传新顺序排第一的词"},
+                    "target_code": {"type": "string", "description": "目标编码（纯字母），如 hyfio；同码重排时传共同编码"},
+                    "ordered_words": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "description": "可选：同码重排、双词互换或多词指定顺序时，按目标先后顺序列出全部涉及词条（首项须等于 word）",
+                    },
+                    "expected_codes": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "description": "可选：多词分别改到指定编码时，与 ordered_words 一一对应的目标编码列表",
+                    },
                 },
                 "required": ["word", "target_code"],
             },

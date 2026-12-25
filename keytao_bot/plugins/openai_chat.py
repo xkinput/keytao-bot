@@ -3150,10 +3150,13 @@ def _enforce_candidate_reply_contract(
             line for line in plan.get("evidenceLines", [])
             if isinstance(line, str) and line.startswith(_reply_copy.COMMONNESS_HINT_PREFIX)
         ))
-    text = _strip_unbacked_commonness_copy(
-        str(response or ""),
-        evidence,
-    )
+    if keytao_review.current_commonness_tool_words():
+        text = str(response or "")
+    else:
+        text = _strip_unbacked_commonness_copy(
+            str(response or ""),
+            evidence,
+        )
     if _chat_render._RETIRED_AUTHORIZATION_COPY_RE.search(text):
         replacement = (
             _render_live_shift_record(record)
@@ -4429,11 +4432,14 @@ def _ai_primary_routing_enabled() -> bool:
 
 
 def _is_ai_tool_read_query(message: str) -> bool:
-    """Return True for read queries that have dedicated AI tools (history, status, draft view)."""
+    """Return True for read queries that have dedicated AI tools (history, status, draft view, commonness)."""
+    from ..utils.commonness_query import parse_commonness_query
+
     return bool(
         parse_phrase_history_query(message) is not None
         or parse_dictionary_status_topic(message) is not None
         or _chat_routing.parse_draft_view_command(message) is not None
+        or parse_commonness_query(message) is not None
     )
 
 
@@ -5077,6 +5083,8 @@ async def _stage_community_vote(ctx: TurnContext) -> bool:
 
 async def _stage_handle_commonness_query(ctx: TurnContext) -> bool:
     """Answer bounded commonness queries before any intent-model call."""
+    if _ai_primary_routing_enabled():
+        return False
     from ..utils.commonness_query import commonness_query_reply
 
     response = await commonness_query_reply(
@@ -5235,7 +5243,7 @@ async def _stage_claim_offered_answer(ctx: TurnContext, *, stale_affirmative: bo
 
 async def _stage_handle_explicit_entry_operation(ctx: TurnContext) -> bool:
     """Resolve explicit requests after arbitration and before pending dispatch."""
-    if getattr(ctx, "semantic_pending_released", False):
+    if getattr(ctx, "semantic_pending_released", False) or _ai_primary_routing_enabled():
         # These shortcuts can re-enter the live ticket executor or replace it.
         return False
     from ..utils.same_code_reorder import try_handle_same_code_reorder
@@ -6869,6 +6877,8 @@ async def _try_recode_plan(ctx, record):
     )
 
     message = ctx.normalized_message_text
+    if _ai_primary_routing_enabled() and not (record and pending_recodes(record.state)):
+        return None
     if needs_recode_plan(message):
         clauses = direct_clauses(message)
         plan = parse_recodes(clauses)
@@ -8590,12 +8600,18 @@ async def _stage_understand_operation(ctx: TurnContext, *, previous=None) -> boo
                     "draft_clear",
                     "draft_keep_only",
                     "draft_recall",
+                    "draft_submit",
                     "batch_replace",
                     "delete",
+                    "recode",
+                    "move",
+                    "swap",
+                    "reorder",
+                    "replace_at_code",
                 }
             ):
-                # Hand migrated draft-management, batch character replacement, and delete intents
-                # to the main AI agent + ToolExecutor CAS preview pipeline.
+                # Hand migrated draft-management, batch character replacement, delete,
+                # and recode/move/swap/reorder intents to the main AI agent + ToolExecutor CAS pipeline.
                 return False
             if mixed_operations and _intent_gate.intent_gate(
                 message, current_record, validated, rule="G7.mixed_operations", outcome="veto",
@@ -10362,47 +10378,49 @@ async def _stage_submit_current_draft(ctx: TurnContext) -> bool:
                 current_operation,
                 conversation_state_store.get(ctx.conv_key),
             )
+            return False
+        if _ai_primary_routing_enabled():
+            return False
+        operation = draft_operation_coordinator.begin(ctx.conv_key, "submit")
+        if operation is None:
+            ctx.response = render_remediation_reply(
+                "当前草稿操作刚刚开始；为避免重复写入，本次未再次执行"
+            )
         else:
-            operation = draft_operation_coordinator.begin(ctx.conv_key, "submit")
-            if operation is None:
-                ctx.response = render_remediation_reply(
-                    "当前草稿操作刚刚开始；为避免重复写入，本次未再次执行"
-                )
-            else:
-                reminder = ctx.submit_reminder
+            reminder = ctx.submit_reminder
 
-                async def submit() -> DraftActionResult:
-                    if reminder and (claims := current_draft_delivery_claims.get()) is not None:
-                        claims.append({
-                            "platform": ctx.platform,
-                            "platformId": ctx.user_id,
-                            "operationKind": "ticket_kept",
-                            "notice": reminder,
-                        })
-                    result = await _perform_submit_current_draft(
-                        ctx.platform,
-                        ctx.user_id,
-                        auto_confirm=True,
-                        authorize_current_draft=True,
-                    )
-                    return replace(result, text=f"{result.text}\n{reminder}") if reminder else result
-
-                scheduled = _schedule_background_draft_operation(
-                    operation,
-                    submit,
-                    ctx.bot,
-                    ctx.event,
+            async def submit() -> DraftActionResult:
+                if reminder and (claims := current_draft_delivery_claims.get()) is not None:
+                    claims.append({
+                        "platform": ctx.platform,
+                        "platformId": ctx.user_id,
+                        "operationKind": "ticket_kept",
+                        "notice": reminder,
+                    })
+                result = await _perform_submit_current_draft(
+                    ctx.platform,
                     ctx.user_id,
-                    ctx.memory_context,
-                    ctx.normalized_message_text,
-                    ctx.QQMessageSegment,
+                    auto_confirm=True,
+                    authorize_current_draft=True,
                 )
-                if scheduled:
-                    return True
-                ctx.response = render_remediation_reply(
-                    "后台任务启动失败；草稿未由本次后台任务提交",
-                    command="提交",
-                )
+                return replace(result, text=f"{result.text}\n{reminder}") if reminder else result
+
+            scheduled = _schedule_background_draft_operation(
+                operation,
+                submit,
+                ctx.bot,
+                ctx.event,
+                ctx.user_id,
+                ctx.memory_context,
+                ctx.normalized_message_text,
+                ctx.QQMessageSegment,
+            )
+            if scheduled:
+                return True
+            ctx.response = render_remediation_reply(
+                "后台任务启动失败；草稿未由本次后台任务提交",
+                command="提交",
+            )
     return False
 
 

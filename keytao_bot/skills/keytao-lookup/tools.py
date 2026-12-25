@@ -870,9 +870,12 @@ async def keytao_encode(
 
 async def keytao_word_commonness(words: List[str]) -> Dict:
     """Read the same local commonness evidence used by the review comparator."""
+    from keytao_bot.utils import keytao_review
     from keytao_bot.utils.word_commonness import lookup_word_commonness
 
-    return lookup_word_commonness(words)
+    result = lookup_word_commonness(words)
+    keytao_review.record_commonness_tool_result(result)
+    return result
 
 
 # Tool definitions for OpenAI Function Calling
@@ -919,7 +922,7 @@ TOOLS = [
         "type": "function",
         "function": {
             "name": "keytao_word_commonness",
-            "description": "只读查询1至12个词的本地语料频次、词典收录和常用度比较。BCC 现代频次优先取口语/多领域的最高每百万频次，jieba 作为回退或参考。古代汉语/近代汉语另列历史补充，仅双方现代四频道未收录且词典与 jieba 无明确方向时破平，按返回的判定及说明展示。并列保留，无数据逐词标明，不把缺失当零。不调用模型或网络，不修改词库或草稿。",
+            "description": "只读查询1至12个词的本地语料频次、词典收录和常用度比较。用户询问词频、常用度或哪个词更常用时必须调用本工具并依据返回的 BCC/jieba 数据自然作答。BCC 现代频次优先取口语/多领域的最高每百万频次，jieba 作为回退或参考。古代汉语/近代汉语另列历史补充，仅双方现代四频道未收录且词典与 jieba 无明确方向时破平，按返回的判定及说明展示。并列保留，无数据逐词标明，不把缺失当零。不调用模型或网络，不修改词库或草稿。",
             "parameters": {
                 "type": "object",
                 "properties": {

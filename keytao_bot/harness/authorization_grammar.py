@@ -3811,8 +3811,11 @@ def _is_explicit_draft_keep_only_command(message: str) -> bool:
     return bool("草稿" in compact or re.search(r"(?:其余|其他|剩下)(?:的)?(?:都)?(?:删|清|移除|去掉)", compact))
 
 
+_SHIFT_TOOL_VERB_RE = re.compile(
+    _CHANGE_VERB_RE.pattern + r"|排到|互换|交换|对调|换位|调序|重排|重新排序|挪去|移至"
+)
 _TOOL_INTENT_PATTERNS = {
-    "keytao_shift_phrase_code": _CHANGE_VERB_RE,
+    "keytao_shift_phrase_code": _SHIFT_TOOL_VERB_RE,
     "keytao_remove_draft_item": _DELETE_VERB_RE,
     "keytao_update_draft_item_weight": _WEIGHT_ADJUST_VERB_RE,
     "keytao_batch_remove_draft_items": _DRAFT_BATCH_REMOVE_VERB_RE,
@@ -4510,7 +4513,7 @@ def _explicit_submit_command_matches(compact: str) -> bool:
     action = r"(?:提交|提审|送审)(?:审核)?"
     polite = r"(?:一下)?(?:吧|啦|了)?"
     return bool(
-        re.fullmatch(rf"{prefix}(?:{action}(?:{target})?|(?:把|将)?{target}{action}|发起审核){polite}", compact)
+        re.fullmatch(rf"{prefix}(?:{action}(?:一下)?(?:{target})?|(?:把|将)?{target}{action}|发起审核){polite}", compact)
     )
 
 
@@ -5930,6 +5933,137 @@ def dictionary_code_delete_items_bound(
     return True
 
 
+def dictionary_recode_batch_items_bound(
+    message: str,
+    items: Any,
+    context: Any,
+) -> bool:
+    """Authorize AI-planned paired Delete(old_code, live_type)+Create(new_code, live_type) recodes."""
+    if not isinstance(items, list) or len(items) < 2 or len(items) % 2 != 0:
+        return False
+    source = trusted_mutation_source(message or "")
+    if not source or _QUESTION_RE.search(source) or _NEGATIVE_MODAL_RE.search(source):
+        return False
+    if not _SHIFT_TOOL_VERB_RE.search(source):
+        return False
+    trusted_types = getattr(context, "trusted_phrase_types_by_key", None) or {}
+    deletes: Dict[str, List[Tuple[str, str]]] = {}
+    creates: Dict[str, List[Tuple[str, str]]] = {}
+    for raw in items:
+        if not isinstance(raw, dict):
+            return False
+        action = str(raw.get("action") or "Create").strip()
+        word = str(raw.get("word") or "").strip()
+        code = str(raw.get("code") or "").strip().lower()
+        phrase_type = str(raw.get("type") or "").strip()
+        if (
+            action not in {"Delete", "Create"}
+            or not word
+            or not re.fullmatch(r"[a-z]{1,6}", code)
+            or phrase_type not in _PHRASE_TYPES
+        ):
+            return False
+        if action == "Delete":
+            deletes.setdefault(word, []).append((code, phrase_type))
+        else:
+            creates.setdefault(word, []).append((code, phrase_type))
+    if not deletes or set(deletes) != set(creates):
+        return False
+    for word, del_pairs in deletes.items():
+        cre_pairs = creates.get(word, [])
+        if len(del_pairs) != len(cre_pairs) or len(del_pairs) != 1:
+            return False
+        (old_code, old_type), (new_code, new_type) = del_pairs[0], cre_pairs[0]
+        if old_code == new_code or old_type != new_type:
+            return False
+        if old_type not in trusted_types.get((word, old_code), frozenset()):
+            return False
+        if not (_contains_exact_target(source, word) or _contains_exact_target(source, old_code)):
+            return False
+        if not _contains_exact_target(source, new_code):
+            return False
+        if _is_word_protected(source, word):
+            return False
+    return True
+
+
+def _same_code_reorder_or_swap_bound(
+    message: str,
+    word: str,
+    target_code: str,
+    ordered_words: Any,
+    expected_codes: Any,
+    context: Any,
+) -> bool:
+    """Authorize AI-planned keytao_shift_phrase_code same-code reorder, swap, or multi-recode."""
+    if not word or not re.fullmatch(r"[a-z]{1,6}", target_code):
+        return False
+    if not isinstance(ordered_words, list) or len(ordered_words) < 2:
+        return False
+    cleaned_words = [str(w or "").strip() for w in ordered_words]
+    if any(not w for w in cleaned_words) or len(set(cleaned_words)) != len(cleaned_words) or cleaned_words[0] != word:
+        return False
+    source = trusted_mutation_source(message or "")
+    if not source or _QUESTION_RE.search(source) or _NEGATIVE_MODAL_RE.search(source):
+        return False
+    if not _SHIFT_TOOL_VERB_RE.search(source):
+        return False
+    for item_word in cleaned_words:
+        word_mentioned = (
+            _contains_exact_target(source, item_word)
+            if item_word.isascii()
+            else item_word in source
+        )
+        if not word_mentioned or _is_word_protected(source, item_word):
+            return False
+    trusted_types = getattr(context, "trusted_phrase_types_by_key", None) or {}
+    trusted_entries = getattr(context, "trusted_entries_by_code", None) or {}
+    lookup_codes = getattr(context, "trusted_word_lookup_codes_by_word", None) or {}
+
+    # Multi-word explicit target codes: every word must exist in server lookup and every target code in message.
+    if expected_codes is not None:
+        if not isinstance(expected_codes, list) or len(expected_codes) != len(cleaned_words):
+            return False
+        cleaned_codes = [str(c or "").strip().lower() for c in expected_codes]
+        if any(not re.fullmatch(r"[a-z]{1,6}", c) for c in cleaned_codes):
+            return False
+        if target_code not in cleaned_codes:
+            return False
+        for item_word, item_code in zip(cleaned_words, cleaned_codes):
+            if not _contains_exact_target(source, item_code):
+                return False
+            has_live = bool(
+                lookup_codes.get(item_word)
+                or any(w == item_word for w, _c in trusted_types)
+            )
+            if not has_live:
+                return False
+        return True
+
+    # Same-code reorder or two-word swap: every word must be server-verified at target_code (or code-swapped).
+    code_entries = {w for w, _weight in trusted_entries.get(target_code, ())}
+    all_on_target_code = all(
+        item_word in code_entries
+        or bool(trusted_types.get((item_word, target_code)))
+        or target_code in lookup_codes.get(item_word, frozenset())
+        for item_word in cleaned_words
+    )
+    if all_on_target_code:
+        return True
+    # Two-word code swap across distinct codes: target_code must be verified on the other word.
+    if len(cleaned_words) == 2:
+        other_word = cleaned_words[1]
+        first_live = bool(lookup_codes.get(word) or any(w == word for w, _c in trusted_types))
+        second_on_target = bool(
+            other_word in code_entries
+            or trusted_types.get((other_word, target_code))
+            or target_code in lookup_codes.get(other_word, frozenset())
+        )
+        if first_live and second_on_target:
+            return True
+    return False
+
+
 def cross_category_move_items_bound(
     message: str,
     items: Any,
@@ -6377,6 +6511,9 @@ def _validate_current_message_binding(
         dictionary_code_delete_is_bound = dictionary_code_delete_items_bound(
             message, items, context,
         )
+        dictionary_recode_batch_is_bound = dictionary_recode_batch_items_bound(
+            message, items, context,
+        )
         if replace_at_code is not None:
             trusted_type = ToolExecutor._trusted_phrase_type(
                 context,
@@ -6541,6 +6678,7 @@ def _validate_current_message_binding(
                 or dictionary_delete_is_bound
                 or dictionary_code_delete_is_bound
                 or dictionary_recode_is_bound
+                or dictionary_recode_batch_is_bound
                 or replace_at_code_is_bound
                 or cross_category_move_is_bound
                 or replace_char_is_bound
@@ -6689,6 +6827,15 @@ def _validate_current_message_binding(
         # rather than an inferred positional candidate. The shared planner
         # still validates its reading, occupancy and complete shift chain.
         if existing_move_bound:
+            return None
+        if _same_code_reorder_or_swap_bound(
+            raw_message,
+            word,
+            target_code,
+            arguments.get("ordered_words"),
+            arguments.get("expected_codes"),
+            context,
+        ):
             return None
         lookup_codes = context.trusted_word_lookup_codes_by_word or {}
         swap = parse_entry_swap(raw_message)

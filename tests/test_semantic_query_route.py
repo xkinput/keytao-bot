@@ -1820,5 +1820,118 @@ class SemanticQueryRouteTests(unittest.IsolatedAsyncioTestCase):
             unbound_draft_msg,
         )
 
+    async def test_step2c_ai_primary_commonness_submit_and_recode_reorder_tools(self):
+        from keytao_bot.harness.tools import MUTATING_TOOL_NAMES, ToolContext, ToolExecutor
+        from keytao_bot.utils import keytao_review
+
+        with patch.dict(os.environ, {
+            "KEYTAO_AI_PRIMARY_ROUTING": "1",
+            "KEYTAO_SEMANTIC_ROUTE_OPS": "query,chat,help,draft_submit,recode,move,swap,reorder,replace_at_code",
+        }), patch.object(self.chat, "OPENAI_API_KEY", "offline-key"):
+            # 1. Commonness query bypasses hardcoded table stage & records tool provenance.
+            ctx_comm = self.context("枉顾 罔顾 哪个更常用")
+            self.assertFalse(await self.chat._stage_handle_commonness_query(ctx_comm))
+            self.assertFalse(await self.chat._stage_handle_simple_word_query(ctx_comm))
+            self.assertIsNone(ctx_comm.response)
+
+            tok = keytao_review.begin_commonness_evidence_turn()
+            try:
+                # Without calling keytao_word_commonness, unbacked commonness claims are stripped.
+                stripped = self.chat._enforce_advertised_reply_contract("罔顾比枉顾更常用。", self.author)
+                self.assertIn("缺少可核验的词频依据", stripped)
+                # After calling keytao_word_commonness, natural AI comparison is preserved.
+                keytao_review.record_commonness_tool_result({"words": ["枉顾", "罔顾"], "summary": "罔顾更高"})
+                kept = self.chat._enforce_advertised_reply_contract("按 BCC 数据，罔顾比枉顾更常用。", self.author)
+                self.assertEqual(kept, "按 BCC 数据，罔顾比枉顾更常用。")
+            finally:
+                keytao_review.end_commonness_evidence_turn(tok)
+
+            # 2. Submit, recode, move, swap, reorder bypass legacy deterministic stages.
+            for msg, sem_op in (
+                ("帮我提审一下草稿", "draft_submit"),
+                ("把光追改到 gmfbiu", "recode"),
+                ("把事情排到实前面", "reorder"),
+                ("把实和事情互换位置", "swap"),
+                ("把 gxfbi 的光追换成光锥", "replace_at_code"),
+            ):
+                with self.subTest(step2c_route=msg):
+                    ctx_s = self.context(msg)
+                    ctx_s.generic_command_intent = self.chat.MessageCommandIntent(
+                        intent="draft_submit" if sem_op == "draft_submit" else "none",
+                        confidence=1.0,
+                    )
+                    self.client.create.side_effect = None
+                    self.client.create.return_value.choices[0].message.content = json.dumps(
+                        raw_operation(op=sem_op, operands=[], codes=[], frame="direct"),
+                        ensure_ascii=False,
+                    )
+                    self.assertFalse(await self.chat._stage_understand_operation(ctx_s))
+                    self.assertFalse(await self.chat._stage_handle_explicit_entry_operation(ctx_s))
+                    self.assertFalse(await self.chat._stage_submit_current_draft(ctx_s))
+                    self.assertFalse(await self.chat._stage_handle_draft_management(ctx_s))
+                    self.assertIsNone(ctx_s.response)
+
+        # 3. ToolExecutor positive & negative security checks for submit, recode, swap, reorder.
+        async def fake_ok(**kwargs):
+            return {"success": True, "received": kwargs}
+
+        executor = ToolExecutor(lambda _name: fake_ok, MUTATING_TOOL_NAMES)
+        eoo_ctx = {
+            "trusted_entries_by_code": {"eoo": (("实", 10), ("事情", 100))},
+            "trusted_phrase_types_by_key": {
+                ("实", "eoo"): frozenset({"CSSSingle"}),
+                ("事情", "eoo"): frozenset({"CSS"}),
+            },
+        }
+        gz_ctx = {
+            "trusted_word_lookup_codes_by_word": {"光追": frozenset({"gmfbi"})},
+            "trusted_phrase_types_by_key": {("光追", "gmfbi"): frozenset({"Phrase"})},
+        }
+        for msg, tool, args, extra in (
+            ("帮我提审一下草稿", "keytao_submit_batch", {}, {}),
+            ("提交草稿", "keytao_submit_batch", {}, {}),
+            ("把光追改到 gmfbiu", "keytao_shift_phrase_code", {"word": "光追", "target_code": "gmfbiu"}, gz_ctx),
+            ("把光追改到 gmfbiu", "keytao_batch_add_to_draft", {"items": [
+                {"action": "Delete", "word": "光追", "code": "gmfbi", "type": "Phrase"},
+                {"action": "Create", "word": "光追", "code": "gmfbiu", "type": "Phrase"},
+            ]}, gz_ctx),
+            ("把事情排到实前面", "keytao_shift_phrase_code", {
+                "word": "事情", "target_code": "eoo", "ordered_words": ["事情", "实"],
+            }, eoo_ctx),
+            ("把实和事情互换位置", "keytao_shift_phrase_code", {
+                "word": "事情", "target_code": "eoo", "ordered_words": ["事情", "实"],
+            }, eoo_ctx),
+        ):
+            with self.subTest(pos_2c=tool, msg=msg):
+                res = json.loads(await executor.call(
+                    tool, args, ToolContext(
+                        platform="qq", user_id=self.author.actor_id,
+                        current_message=msg, writes_allowed=True, **extra,
+                    ),
+                ))
+                self.assertIsNone(res.get("policyBlocked"), res)
+
+        for msg, tool, args, extra in (
+            ("不要提审草稿", "keytao_submit_batch", {}, {}),
+            ("把光追改到 gmfbiu", "keytao_batch_add_to_draft", {"items": [
+                {"action": "Delete", "word": "光追", "code": "gmfbi", "type": "Phrase"},
+                {"action": "Create", "word": "光追", "code": "gmfbiu", "type": "Supplement"},
+            ]}, gz_ctx),  # silent category change must still be blocked!
+            ("把事情排到实前面", "keytao_shift_phrase_code", {
+                "word": "事情", "target_code": "eoo", "ordered_words": ["事情", "未点名词"],
+            }, eoo_ctx),
+            ("不要动实，把事情排到实前面", "keytao_shift_phrase_code", {
+                "word": "事情", "target_code": "eoo", "ordered_words": ["事情", "实"],
+            }, eoo_ctx),
+        ):
+            with self.subTest(neg_2c=tool, msg=msg):
+                res = json.loads(await executor.call(
+                    tool, args, ToolContext(
+                        platform="qq", user_id=self.author.actor_id,
+                        current_message=msg, writes_allowed=True, **extra,
+                    ),
+                ))
+                self.assertTrue(res.get("policyBlocked"), res)
+
 if __name__ == "__main__":
     unittest.main()

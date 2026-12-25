@@ -12885,12 +12885,13 @@ async def _try_handle_draft_management_command_core(
     *,
     ai_primary: bool = False,
 ) -> Optional[str]:
-    from ..utils.same_code_reorder import try_handle_same_code_reorder
-    reorder_reply = await try_handle_same_code_reorder(
-        message_text, platform, user_id, space_key, owner_label,
-    )
-    if reorder_reply is not None:
-        return reorder_reply
+    if not ai_primary:
+        from ..utils.same_code_reorder import try_handle_same_code_reorder
+        reorder_reply = await try_handle_same_code_reorder(
+            message_text, platform, user_id, space_key, owner_label,
+        )
+        if reorder_reply is not None:
+            return reorder_reply
     compact_command = re.sub(
         r"[\s，,。.!！~～]+",
         "",
@@ -12922,6 +12923,9 @@ async def _try_handle_draft_management_command_core(
             "✅ 已放弃上一次不确定操作的自动核验；没有执行新的草稿写入",
             command="查看草稿",
         )
+
+    if ai_primary:
+        return None
 
     if command_intent is None:
         command_intent = await _classify_message_command_intent(message_text)

@@ -39,9 +39,9 @@ Deterministic code is strictly reserved for invariants that an LLM must never be
   1. Make tool contracts explicit and unambiguous in the OpenAI tool schema `description` and parameter docs (`keytao_bot/skills/*/tools.py`).
   2. Return rich, structured facts from tools so the AI has complete grounding.
   3. Narrow overly broad early interceptors or authorization false-positives (`entry_targets.py`, `authorization_grammar.py`, `openai_chat.py`) when they block legitimate AI-planned tool calls.
-- **Progressive retirement of legacy hardcoded stages**:
-  - Historical deterministic handlers (`_try_recode_plan`, `_stage_handle_explicit_entry_operation`, `_stage_handle_replace_character`, `_stage_handle_draft_management`, `_stage_submit_current_draft`, `_stage_handle_simple_word_query`, `_stage_handle_commonness_query`, `_explicit_single_word_lookup`, etc.) are legacy paths scheduled for progressive migration back to `AgentOrchestrator` + Tools.
-  - Never expand these legacy paths for new requirements; route new or migrated intents through the AI agent and keep deterministic code as the safety guard underneath.
+- **AI-primary routing is the default (`KEYTAO_AI_PRIMARY_ROUTING=1`)**:
+  - Historical deterministic stages (`_stage_handle_commonness_query`, `_try_recode_plan`, `_stage_handle_explicit_entry_operation`, `_stage_submit_current_draft`, `_stage_handle_draft_management`, `_stage_handle_replace_character`, `_explicit_single_word_lookup`, `_lookup_code_query_reply`, `phrase_history_reply`, `dictionary_status_reply`) are now bypassed whenever an LLM key is configured, routing user-facing planning and presentation through `AgentOrchestrator` + Skills/Tools.
+  - Those legacy handlers remain strictly as offline fallbacks (`OPENAI_API_KEY=""` or emergency `KEYTAO_AI_PRIMARY_ROUTING=0`). Never add new business logic to them; all new features belong in tools + `AgentOrchestrator` + `ToolExecutor` safety gates.
 
 ## 2. Skills Architecture
 
