@@ -6785,6 +6785,231 @@ async def _is_qq_keyword_only_turn(ctx: TurnContext) -> bool:
         return False
 
 
+def _semantic_parse_timeout() -> float:
+    raw = str(os.getenv("KEYTAO_SEMANTIC_PARSE_TIMEOUT", "15.0") or "15.0").strip()
+    try:
+        value = float(raw)
+    except ValueError:
+        return 15.0
+    return max(3.0, min(60.0, value))
+
+
+_CROSS_CATEGORY_ALIAS_PAIRS = (
+    ("声笔笔单字", "CSSSingle"),
+    ("CSSSingle", "CSSSingle"),
+    ("补充词条", "Supplement"),
+    ("Supplement", "Supplement"),
+    ("声笔笔", "CSS"),
+    ("CSS", "CSS"),
+    ("词组", "Phrase"),
+    ("Phrase", "Phrase"),
+    ("单字", "Single"),
+    ("Single", "Single"),
+    ("补充", "Supplement"),
+    ("符号", "Symbol"),
+    ("Symbol", "Symbol"),
+    ("链接", "Link"),
+    ("Link", "Link"),
+    ("英文", "English"),
+    ("English", "English"),
+)
+_CROSS_CATEGORY_ALIAS_MAP = {alias.lower(): canonical for alias, canonical in _CROSS_CATEGORY_ALIAS_PAIRS}
+_CROSS_CATEGORY_ALT = "|".join(re.escape(alias) for alias, _ in _CROSS_CATEGORY_ALIAS_PAIRS)
+_CROSS_CATEGORY_TARGET_RE = re.compile(
+    rf"(?:到|为|成|至)\s*(?P<target>{_CROSS_CATEGORY_ALT})(?:分类|类型|词库|表)?\s*$",
+    re.IGNORECASE,
+)
+_CROSS_CATEGORY_SOURCE_RE = re.compile(
+    rf"从\s*(?P<source>{_CROSS_CATEGORY_ALT})(?:分类|类型|词库|表)?",
+    re.IGNORECASE,
+)
+_CROSS_CATEGORY_VERB_RE = re.compile(r"(?:修改|调整|移动|迁移|改|移|转|换)")
+
+
+@dataclass(frozen=True)
+class CrossCategoryMoveRequest:
+    target_type: str
+    code: str = ""
+    word: str = ""
+    source_type: str = ""
+    submit_after: bool = False
+
+
+def _parse_cross_category_move(message: str) -> Optional[CrossCategoryMoveRequest]:
+    """Parse an explicit direct command to move an existing entry into another phrase category."""
+    if (
+        not message
+        or _chat_routing.is_interrogative_message(message)
+        or _authorization_grammar._NEGATIVE_MODAL_RE.search(message) is not None
+        or not message_authorizes_mutation(message)
+    ):
+        return None
+    cleaned = _strip_command_message_prefixes(message).strip().rstrip("。！!~～").strip()
+    if not cleaned:
+        return None
+    submit_after = False
+    submit_match = re.search(r"[，,\s]*(?:并|然后|再)?提交(?:审核)?\s*$", cleaned)
+    if submit_match is not None:
+        submit_after = True
+        cleaned = cleaned[:submit_match.start()].strip()
+    target_match = _CROSS_CATEGORY_TARGET_RE.search(cleaned)
+    if target_match is None:
+        return None
+    target_type = _CROSS_CATEGORY_ALIAS_MAP.get(target_match.group("target").lower(), "")
+    if not target_type:
+        return None
+    prefix = cleaned[:target_match.start()].strip()
+    if not _CROSS_CATEGORY_VERB_RE.search(prefix):
+        return None
+    source_type = ""
+    source_match = _CROSS_CATEGORY_SOURCE_RE.search(prefix)
+    if source_match is not None:
+        source_type = _CROSS_CATEGORY_ALIAS_MAP.get(source_match.group("source").lower(), "")
+        prefix = (prefix[:source_match.start()] + " " + prefix[source_match.end():]).strip()
+    if source_type and source_type == target_type:
+        return None
+    # Strip command verbs and structural particles to isolate literal word/code operands.
+    subject = re.sub(
+        r"(?:请|麻烦|帮我|帮忙|给我|把|将|修改|调整|移动|迁移|改|移|转|换|的|词条|编码|码位|分类|类型|词库|表)",
+        " ",
+        prefix,
+    )
+    subject = re.sub(r"[「」『』“”\"'，,、；;：:\s]+", " ", subject).strip()
+    codes = re.findall(r"(?<![A-Za-z])[a-z]{1,12}(?![A-Za-z])", subject.lower())
+    han_words = re.findall(rf"[{_authorization_grammar.HAN_CHAR_CLASS}]{{1,20}}", subject)
+    if len(codes) > 1 or len(han_words) > 1 or (not codes and not han_words):
+        return None
+    # Reject leftover unexplained Latin/punctuation noise.
+    remainder = subject
+    for token in (*codes, *han_words):
+        remainder = re.sub(re.escape(token), " ", remainder, count=1, flags=re.IGNORECASE)
+    if remainder.strip():
+        return None
+    return CrossCategoryMoveRequest(
+        target_type=target_type,
+        code=codes[0] if codes else "",
+        word=han_words[0] if han_words else "",
+        source_type=source_type,
+        submit_after=submit_after,
+    )
+
+
+async def _try_cross_category_move(ctx: TurnContext, record: Optional[PendingStateRecord]) -> Optional[str]:
+    """Resolve and stage a live Delete(old_type) + Create(new_type) preview for cross-category moves."""
+    req = _parse_cross_category_move(ctx.normalized_message_text)
+    if req is None:
+        return None
+    receipt = (
+        record is not None
+        and isinstance(record.state, PendingToolConfirm)
+        and record.state.function_name == "keytao_submit_batch"
+        and record.state.args.get("_recent_own_write") is True
+    )
+    if record is not None and not receipt and isinstance(record.state, (PendingAddWord, PendingToolConfirm)):
+        return _pending_block_reply(record, ctx.history)
+
+    target_label = _LOOKUP_TYPE_LABELS.get(req.target_type, req.target_type)
+    if req.code:
+        try:
+            lookup = json.loads(await call_tool_function(
+                "keytao_lookup_by_code", {"code": req.code}, ctx.platform, ctx.user_id,
+            ))
+        except (TypeError, ValueError):
+            lookup = {}
+        raw_phrases = list(lookup.get("phrases") or []) if isinstance(lookup, dict) and lookup.get("success") is True else None
+    else:
+        try:
+            lookup = json.loads(await call_tool_function(
+                "keytao_lookup_by_word", {"word": req.word}, ctx.platform, ctx.user_id,
+            ))
+        except (TypeError, ValueError):
+            lookup = {}
+        raw_phrases = list(lookup.get("phrases") or []) if isinstance(lookup, dict) and lookup.get("success") is True else None
+
+    if raw_phrases is None:
+        return "暂时无法查询当前词库记录，无法构建分类修改计划；本次未写入。"
+
+    candidates = [
+        {
+            "word": str(row.get("word") or req.word).strip(),
+            "code": str(row.get("code") or req.code).strip().lower(),
+            "type": str(row.get("type") or "").strip(),
+        }
+        for row in raw_phrases
+        if isinstance(row, dict)
+        and str(row.get("word") or req.word).strip()
+        and str(row.get("code") or req.code).strip()
+        and str(row.get("type") or "").strip()
+    ]
+    if req.word:
+        candidates = [row for row in candidates if row["word"] == req.word]
+    if req.code:
+        candidates = [row for row in candidates if row["code"] == req.code]
+    if req.source_type:
+        candidates = [row for row in candidates if row["type"] == req.source_type]
+
+    # Disambiguate using quoted reply word(s) when multiple words share the same code.
+    if len(candidates) > 1 and not req.word and ctx.reply_reference.is_reply and ctx.reply_reference.text:
+        reply_text = ctx.reply_reference.text
+        narrowed = [row for row in candidates if row["word"] in reply_text]
+        if narrowed:
+            candidates = narrowed
+
+    if not candidates:
+        target_desc = f"「{req.word}」" if req.word else f"编码 {req.code}"
+        return f"词库中未找到 {target_desc} 的对应记录，无法修改分类；本次未写入。"
+
+    movable = [row for row in candidates if row["type"] != req.target_type]
+    if not movable:
+        only = candidates[0]
+        return f"「{only['word']}」的编码 {only['code']} 已经在「{target_label}」分类下，无需修改；本次未写入。"
+
+    # Deduplicate by (word, code, type).
+    deduped = list({(row["word"], row["code"], row["type"]): row for row in movable}.values())
+    if len(deduped) > 1:
+        listed = "、".join(
+            f"「{row['word']}」{row['code']}（{_LOOKUP_TYPE_LABELS.get(row['type'], row['type'])}）"
+            for row in deduped[:6]
+        )
+        return f"匹配到多条可迁移记录：{listed}。请明确指定具体词条和编码后再修改；本次未写入。"
+
+    chosen = deduped[0]
+    source_label = _LOOKUP_TYPE_LABELS.get(chosen["type"], chosen["type"])
+    set_turn_flow("draft-op")
+    items = [
+        {
+            "action": "Delete",
+            "word": chosen["word"],
+            "code": chosen["code"],
+            "type": chosen["type"],
+            "remark": f"跨分类迁移：从{source_label}移至{target_label}",
+        },
+        {
+            "action": "Create",
+            "word": chosen["word"],
+            "code": chosen["code"],
+            "type": req.target_type,
+            "remark": f"跨分类迁移：从{source_label}移至{target_label}",
+        },
+    ]
+    args: Dict[str, Any] = {"items": items}
+    if req.submit_after:
+        args["_submit_after"] = True
+    return await _execute_confirmed_tool(
+        PendingToolConfirm(
+            function_name="keytao_batch_add_to_draft",
+            args=args,
+            confirmation_source="local_preview",
+        ),
+        ctx.platform,
+        ctx.user_id,
+        ctx.conv_key,
+        ctx.space_key,
+        ctx.owner_label,
+        require_new_confirmation=True,
+    )
+
+
 async def _try_recode_plan(ctx, record):
     from ..harness.recode_plan import (
         CLARIFY, Recodes, direct_clauses, ground_model_recodes, needs_recode_plan, parse_recodes, pending_recodes,
@@ -6797,9 +7022,10 @@ async def _try_recode_plan(ctx, record):
         if (clauses and plan is None and os.getenv("KEYTAO_SEMANTIC_SHADOW") != "1"
                 and (os.getenv("KEYTAO_SEMANTIC_ROUTE_OPS") is None or "recode" in enabled_semantic_routes(message))):
             from ..harness.semantic_parser import parse_operation
-            async with AsyncOpenAI(api_key=OPENAI_API_KEY, base_url=OPENAI_BASE_URL, timeout=8.0, max_retries=1) as client:
+            parse_timeout = _semantic_parse_timeout()
+            async with AsyncOpenAI(api_key=OPENAI_API_KEY, base_url=OPENAI_BASE_URL, timeout=parse_timeout, max_retries=1) as client:
                 parsed = await parse_operation(
-                    message, "", client=client, model=WORD_QUERY_INTENT_MODEL, timeout=8.0, recode_plan=True,
+                    message, "", client=client, model=WORD_QUERY_INTENT_MODEL, timeout=parse_timeout, recode_plan=True,
                 )
             plan = ground_model_recodes(clauses, parsed.raw)
     else:
@@ -6911,6 +7137,14 @@ async def _stage_understand_operation_early(ctx: TurnContext) -> bool:
         ctx.response = preview
         remember_conversation(ctx.conv_key, ctx.memory_context, ctx.normalized_message_text, preview)
         await _finish_ai_chat_response(ctx.bot, ctx.event, ctx.user_id, ctx.memory_context, preview, ctx.QQMessageSegment)
+        return True
+    category_move_reply = await _try_cross_category_move(ctx, record)
+    if category_move_reply is not None:
+        ctx.response = category_move_reply
+        remember_conversation(ctx.conv_key, ctx.memory_context, ctx.normalized_message_text, category_move_reply)
+        await _finish_ai_chat_response(
+            ctx.bot, ctx.event, ctx.user_id, ctx.memory_context, category_move_reply, ctx.QQMessageSegment,
+        )
         return True
     entry_source = _strip_command_message_prefixes(ctx.normalized_message_text)
     from ..harness.entry_targets import ASK_ENTRY, CLARIFY, is_scope_followup, needs_target_resolution
@@ -7716,13 +7950,14 @@ async def _stage_understand_operation(ctx: TurnContext, *, previous=None) -> boo
             if previous is None:
                 previous = _entry_reference(ctx, current_record)
             shadow_v2 = os.getenv("KEYTAO_INTENT_V2_SHADOW") == "1"
+            parse_timeout = _semantic_parse_timeout()
             async with AsyncOpenAI(
                 api_key=OPENAI_API_KEY, base_url=OPENAI_BASE_URL,
-                timeout=8.0, max_retries=1,
+                timeout=parse_timeout, max_retries=1,
             ) as client:
                 parsed = await parse_operation(
                     message, pending_context, client=client,
-                    model=WORD_QUERY_INTENT_MODEL, timeout=8.0,
+                    model=WORD_QUERY_INTENT_MODEL, timeout=parse_timeout,
                     **({"previous_result": previous} if previous else {}),
                     **({"v2": True} if shadow_v2 else {}),
                 )

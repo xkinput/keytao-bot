@@ -1540,5 +1540,100 @@ class SemanticQueryRouteTests(unittest.IsolatedAsyncioTestCase):
                 )
                 self.assertEqual(ctx.response, self.main.return_value)
 
+    async def test_semantic_parse_timeout_defaults_to_15s_and_honors_env(self):
+        with patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("KEYTAO_SEMANTIC_PARSE_TIMEOUT", None)
+            self.assertEqual(self.chat._semantic_parse_timeout(), 15.0)
+        with patch.dict(os.environ, {"KEYTAO_SEMANTIC_PARSE_TIMEOUT": "20"}):
+            self.assertEqual(self.chat._semantic_parse_timeout(), 20.0)
+        with patch.dict(os.environ, {"KEYTAO_SEMANTIC_PARSE_TIMEOUT": "bad"}):
+            self.assertEqual(self.chat._semantic_parse_timeout(), 15.0)
+
+    async def test_parse_cross_category_move_positives_and_negatives(self):
+        cases = (
+            ("修改gxfbi 到词组分类", ("Phrase", "gxfbi", "", "", False)),
+            ("把光追 gxfbi 改到词组分类", ("Phrase", "gxfbi", "光追", "", False)),
+            ("把「光追」gxfbi 从补充词条修改到词组分类并提交", ("Phrase", "gxfbi", "光追", "Supplement", True)),
+            ("把 gxfbi 的光追移到词组", ("Phrase", "gxfbi", "光追", "", False)),
+            ("将光追从补充词条移到词组分类", ("Phrase", "", "光追", "Supplement", False)),
+            ("把光追 gxfbi 的分类改为词组", ("Phrase", "gxfbi", "光追", "", False)),
+        )
+        for message, expected in cases:
+            with self.subTest(message=message):
+                req = self.chat._parse_cross_category_move(message)
+                self.assertIsNotNone(req)
+                self.assertEqual(
+                    (req.target_type, req.code, req.word, req.source_type, req.submit_after),
+                    expected,
+                )
+        for rejected in (
+            "光追 在哪个词条分类",
+            "能把 gxfbi 改到词组分类吗？",
+            "不要把 gxfbi 改到词组分类",
+            "把词组里的光追改为 gmfbi",
+            "修改声笔笔下的编码为 eoo",
+        ):
+            with self.subTest(rejected=rejected):
+                self.assertIsNone(self.chat._parse_cross_category_move(rejected))
+
+    async def test_cross_category_move_stages_delete_and_create_preview(self):
+        self.tool.side_effect = None
+        self.tool.return_value = json.dumps({
+            "success": True,
+            "code": "gxfbi",
+            "phrases": [
+                {"word": "光追", "code": "gxfbi", "weight": 100, "type": "Supplement"},
+                {"word": "光泽", "code": "gxfbi", "weight": 100, "type": "Supplement"},
+            ],
+        }, ensure_ascii=False)
+        execute = AsyncMock(return_value="请确认跨分类迁移预览。")
+        with patch.object(self.chat, "_execute_confirmed_tool", execute):
+            ctx = self.context("修改gxfbi 到词组分类")
+            ctx.reply_reference = harness.ReplyReferenceInfo(
+                is_reply=True, is_to_bot=True,
+                text="「光追」在词库中有 2 条，分类分别是：\n- gmfbi → 词组\n- gxfbi → 补充词条",
+            )
+            await self.assert_finished(ctx)
+        self.client.create.assert_not_awaited()
+        self.tool.assert_awaited_once_with("keytao_lookup_by_code", {"code": "gxfbi"}, "qq", self.author.actor_id)
+        execute.assert_awaited_once()
+        staged_state = execute.await_args.args[0]
+        self.assertEqual(staged_state.function_name, "keytao_batch_add_to_draft")
+        self.assertTrue(execute.await_args.kwargs["require_new_confirmation"])
+        self.assertEqual(
+            [(item["action"], item["word"], item["code"], item["type"]) for item in staged_state.args["items"]],
+            [
+                ("Delete", "光追", "gxfbi", "Supplement"),
+                ("Create", "光追", "gxfbi", "Phrase"),
+            ],
+        )
+        self.assertEqual(ctx.response, "请确认跨分类迁移预览。")
+
+        # Without a reply when multiple words share gxfbi, ask the user to clarify without writing.
+        self.tool.reset_mock()
+        self.finish.reset_mock()
+        self.remember.reset_mock()
+        execute.reset_mock()
+        with patch.object(self.chat, "_execute_confirmed_tool", execute):
+            ctx_ambig = self.context("修改gxfbi 到词组分类")
+            await self.assert_finished(ctx_ambig)
+        execute.assert_not_awaited()
+        self.assertIn("匹配到多条可迁移记录", ctx_ambig.response)
+
+        # Already in target category -> explain clearly without staging a write.
+        self.tool.reset_mock()
+        self.finish.reset_mock()
+        self.remember.reset_mock()
+        self.tool.return_value = json.dumps({
+            "success": True,
+            "code": "gmfbi",
+            "phrases": [{"word": "光追", "code": "gmfbi", "weight": 100, "type": "Phrase"}],
+        }, ensure_ascii=False)
+        with patch.object(self.chat, "_execute_confirmed_tool", execute):
+            ctx_same = self.context("修改gmfbi 到词组分类")
+            await self.assert_finished(ctx_same)
+        execute.assert_not_awaited()
+        self.assertIn("已经在「词组」分类下", ctx_same.response)
+
 if __name__ == "__main__":
     unittest.main()
