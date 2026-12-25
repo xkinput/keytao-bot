@@ -2386,6 +2386,12 @@ def _render_live_batch_record(record: Optional[PendingStateRecord]) -> str:
         record.state.args.get("items"),
         record.state.args.get("_candidate_scopes"),
     )
+    if (
+        not rendered
+        and record.state.confirmation_source == "server_warning"
+        and _state.server_warning_ticket_is_complete(record.state)
+    ):
+        return _chat_render._format_server_bound_confirmation_prompt(record.state)
     if rendered and record.state.args.get("_reviewed_multi_word") is True:
         return "\n\n".join([
             *record.state.args.get("_query_other_blocks", []), rendered,

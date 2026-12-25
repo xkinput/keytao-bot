@@ -1621,6 +1621,29 @@ class SemanticQueryRouteTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("gmfbi", prompt)
         self.assertIn("回复「确认」", prompt)
 
+        # Delivery contract must preserve clean AI confirmation prose AND redraw sealed
+        # details (never "没找到要执行的操作") if the model writes an option question.
+        self.store.set(self.author, sealed)
+        token = self.chat._current_turn_message.set("修改gxfbi 到词组分类")
+        try:
+            clean_reply = (
+                "拟将「光追」的 gxfbi 从补充词条迁移到词组（删除原补充词条并在词组新增），"
+                "注意词库已有 gmfbi。回复「确认」执行，或「取消」。"
+            )
+            self.assertEqual(
+                self.chat._enforce_advertised_reply_contract(clean_reply, self.author),
+                clean_reply,
+            )
+            question_reply = "拟删除补充词条 gxfbi 并在词组新增，是否确认继续？"
+            redrawn = self.chat._enforce_advertised_reply_contract(question_reply, self.author)
+            self.assertNotIn("没找到要执行的操作", redrawn)
+            self.assertIn("删除「光追」@ gxfbi（补充词条）", redrawn)
+            self.assertIn("加词「光追」→ gxfbi（词组）", redrawn)
+            self.assertIn("回复「确认」", redrawn)
+        finally:
+            self.chat._current_turn_message.reset(token)
+            self.store.delete(self.author)
+
         # Semantic route must not hijack category-migration requests as a code-change recode fast path.
         os.environ["KEYTAO_SEMANTIC_ROUTE_OPS"] = "query,chat,help,recode,move,add"
         raw = raw_operation(op="recode", operands=["光追"], codes=["gxfbi"], frame="direct")

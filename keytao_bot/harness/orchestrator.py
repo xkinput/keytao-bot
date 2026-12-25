@@ -1151,6 +1151,16 @@ class AgentOrchestrator:
                     replacement = render_server_backed_batch_candidates(
                         state.args.get("items"), state.args.get("_candidate_scopes"),
                     )
+                if (
+                    not replacement
+                    and isinstance(state, PendingToolConfirm)
+                    and server_warning_ticket_is_complete(state)
+                ):
+                    from keytao_bot.plugins.chat_render import (
+                        _format_server_bound_confirmation_prompt,
+                    )
+
+                    replacement = _format_server_bound_confirmation_prompt(state)
                 return replacement or "没找到要执行的操作，本次未写入。"
             if (
                 is_help_turn
