@@ -3898,7 +3898,8 @@ def _extract_explicit_reviewed_add_word(message_text: str) -> Optional[str]:
 
 
 _CODE_APPENDIX_CONTEXT_RE = re.compile(
-    r"(?:键道|编码|码位|候选|词库|加词|添加|新增|加入|重码|顺延|换码|重排|拆分|字根)"
+    r"(?:键道|编码|码位|候选|词库|加词|添加|新增|加入|重码|顺延|换码|重排|拆分|字根"
+    r"|分类|类型|归类|归属|权重|几重|第几重|顺位|声笔笔|补充词条|词条)"
 )
 _LANGUAGE_ONLY_QUESTION_RE = re.compile(
     r"(?:怎么读|如何读|读什么|读啥|念什么|念啥|读音|发音|读作|念作|拼音|"

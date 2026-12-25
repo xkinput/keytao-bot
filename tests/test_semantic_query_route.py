@@ -1394,5 +1394,102 @@ class SemanticQueryRouteTests(unittest.IsolatedAsyncioTestCase):
             write_advertisement,
         )
 
+    async def test_readonly_query_strips_trailing_polite_control_instead_of_dropping_facts(self):
+        self.tool.side_effect = None
+        self.tool.return_value = json.dumps({
+            "success": True,
+            "word": "光追",
+            "phrases": [
+                {"word": "光追", "code": "gmfbi", "weight": 100, "type": "Phrase", "type_label": "词组"},
+                {"word": "光追", "code": "gxfbi", "weight": 100, "type": "Supplement", "type_label": "补充词条"},
+            ],
+        }, ensure_ascii=False)
+        self.main.return_value = (
+            "「光追」在词库中有两条记录：\n"
+            "1. gmfbi - 词组\n"
+            "2. gxfbi - 补充词条\n"
+            "如需调整编码，可回复「换码」。"
+        )
+        self.set_model(operands=("光追",), query_mode="lookup")
+        ctx = self.context("光追 在哪个词条分类")
+        await self.assert_finished(ctx)
+        self.assertIn("1. gmfbi - 词组", ctx.response)
+        self.assertIn("2. gxfbi - 补充词条", ctx.response)
+        self.assertNotIn("换码", ctx.response)
+        self.assertNotIn("无法绑定", ctx.response)
+
+    async def test_readonly_query_allows_existing_dictionary_state_wording_but_blocks_fake_writes(self):
+        self.tool.side_effect = None
+        self.tool.return_value = json.dumps({
+            "success": True,
+            "word": "光追",
+            "phrases": [
+                {"word": "光追", "code": "gmfbi", "weight": 100, "type": "Phrase", "type_label": "词组"},
+            ],
+        }, ensure_ascii=False)
+        self.main.return_value = "「光追」已加入词库，当前位于词组分类（gmfbi）。"
+        self.set_model(operands=("光追",), query_mode="lookup")
+        ctx = self.context("光追 在哪个词条分类")
+        await self.assert_finished(ctx)
+        self.assertEqual(ctx.response, self.main.return_value)
+
+        # Explicit current-turn fake write claims are still blocked.
+        self.finish.reset_mock()
+        self.remember.reset_mock()
+        self.main.reset_mock()
+        self.main.return_value = "✅ 本次已写入草稿。"
+        ctx2 = self.context("光追 在哪个词条分类")
+        await self.assert_finished(ctx2)
+        self.assertIn("无法确认操作已完成", ctx2.response)
+
+    async def test_clause_level_commonness_strip_keeps_lookup_facts_and_mixed_meaning_category_question(self):
+        self.tool.side_effect = None
+        self.tool.return_value = json.dumps({
+            "success": True,
+            "word": "光追",
+            "phrases": [
+                {"word": "光追", "code": "gmfbi", "weight": 100, "type": "Phrase", "type_label": "词组"},
+                {"word": "光追", "code": "gxfbi", "weight": 100, "type": "Supplement", "type_label": "补充词条"},
+            ],
+        }, ensure_ascii=False)
+        self.main.return_value = (
+            "「光追」指光线追踪。gmfbi 属于词组分类；通常更常用；gxfbi 属于补充词条分类。"
+        )
+        self.set_model(operands=("光追",), query_mode="explain")
+        ctx = self.context("光追是什么意思，在哪个分类")
+        await self.assert_finished(ctx)
+        self.assertIn("光线追踪", ctx.response)
+        self.assertIn("gmfbi 属于词组分类", ctx.response)
+        self.assertIn("gxfbi 属于补充词条分类", ctx.response)
+        self.assertNotIn("更常用", ctx.response)
+        self.assertNotIn("缺少可核验的词频依据", ctx.response)
+
+    async def test_natural_code_question_passes_full_code_lookup_metadata_to_main_model(self):
+        self.tool.side_effect = None
+        self.tool.return_value = json.dumps({
+            "success": True,
+            "code": "eoo",
+            "phrases": [
+                {"word": "实", "code": "eoo", "weight": 10, "type": "CSSSingle", "type_label": "声笔笔单字", "position": 0, "position_label": ""},
+                {"word": "事情", "code": "eoo", "weight": 100, "type": "CSS", "type_label": "声笔笔", "position": 1, "position_label": "二重"},
+            ],
+        }, ensure_ascii=False)
+        self.main.return_value = "编码 eoo 有两条：「实」是声笔笔单字（首选），「事情」是声笔笔（二重）。"
+        for operands, codes in ((("eoo",), ()), ((), ("eoo",))):
+            with self.subTest(operands=operands, codes=codes):
+                for mock in (self.tool, self.finish, self.remember, self.main):
+                    mock.reset_mock()
+                raw = raw_operation(op="query", operands=list(operands), codes=list(codes), frame="none", query_mode="lookup")
+                self.client.create.side_effect = None
+                self.client.create.return_value.choices[0].message.content = json.dumps(raw, ensure_ascii=False)
+                ctx = self.context("eoo 里有哪些词，分别是什么分类")
+                await self.assert_finished(ctx)
+                self.tool.assert_awaited_once_with("keytao_lookup_by_code", {"code": "eoo"}, "qq", self.author.actor_id)
+                self.assert_main(
+                    "eoo 里有哪些词，分别是什么分类",
+                    "编码 eoo", "「实」", "声笔笔单字（CSSSingle）", "「事情」", "声笔笔（CSS）", "重码位置：二重",
+                )
+                self.assertEqual(ctx.response, self.main.return_value)
+
 if __name__ == "__main__":
     unittest.main()

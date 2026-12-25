@@ -181,7 +181,10 @@ async def phrase_history_reply(
         return None
     if target[0] == "reference":
         text = reference() if reference else ""
-        words = set(re.findall(r"(?m)^「([^「」\r\n]{1,50})」(?:已在词库（[^）\r\n]+）。|的词条履历)$", text))
+        words = set(re.findall(
+            r"(?m)^「([^「」\r\n]{1,50})」(?:已在词库(?:（[^）\r\n]+）。|[：:]|有)|在词库|的词条履历)",
+            text,
+        ))
         candidate = advertised_single_word_lookup_word(text)
         if candidate:
             words.add(candidate)

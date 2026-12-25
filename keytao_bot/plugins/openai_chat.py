@@ -2771,7 +2771,7 @@ def _strip_unbacked_commonness_copy(
     text: str,
     evidence_lines: Tuple[str, ...],
 ) -> str:
-    """Remove comparison lines that lack exact same-turn comparator evidence."""
+    """Remove comparison clauses that lack exact same-turn comparator evidence."""
     source = str(text or "")
     kept: List[str] = []
     for line in source.splitlines():
@@ -2779,6 +2779,21 @@ def _strip_unbacked_commonness_copy(
             _COMMONNESS_COMPARISON_COPY_RE.search(line)
             and not _commonness_line_is_backed(line, evidence_lines)
         ):
+            clauses = [part for part in re.split(r"(?<=[。；;！!])", line) if part.strip()]
+            if len(clauses) > 1:
+                kept_clauses = [
+                    part for part in clauses
+                    if not (
+                        _COMMONNESS_COMPARISON_COPY_RE.search(part)
+                        and not _commonness_line_is_backed(part, evidence_lines)
+                    )
+                ]
+                if kept_clauses:
+                    logger.warning(
+                        "[commonness_evidence_guard] branch=strip_unbacked_comparison_clause"
+                    )
+                    kept.append("".join(kept_clauses).strip())
+                    continue
             logger.warning(
                 "[commonness_evidence_guard] branch=strip_unbacked_comparison"
             )
@@ -2875,6 +2890,7 @@ def _enforce_advertised_reply_contract(
     *,
     query_words: Tuple[str, ...] = (),
     verified_lookup_codes: Tuple[str, ...] = (),
+    readonly_query: bool = False,
 ) -> str:
     """Validate commands first, then append this actor's verified account notice."""
     if matches_binding_remediation_reply(response, _current_turn_message.get("")):
@@ -2910,7 +2926,11 @@ def _enforce_advertised_reply_contract(
     elif isinstance(response, UsageHelpReply):
         body = UsageHelpReply(body)
     rendered = _enforce_candidate_reply_contract(
-        body, conv_key, query_words=query_words, verified_lookup_codes=verified_lookup_codes,
+        body,
+        conv_key,
+        query_words=query_words,
+        verified_lookup_codes=verified_lookup_codes,
+        readonly_query=readonly_query,
     )
     record = conversation_state_store.get_record(conv_key) if conv_key is not None else None
     question = _current_turn_message.get("")
@@ -2974,12 +2994,61 @@ def _active_operation_state_record(
     )
 
 
+def _strip_unbacked_control_lines(text: str) -> str:
+    """Strip polite trailing write-control hints from a read-only answer without dropping facts."""
+    kept: List[str] = []
+    for line in str(text or "").splitlines():
+        line_contract = advertised_reply_contract(line)
+        if (
+            line_contract.generic_assent_forms
+            or line_contract.batch_assent_forms
+            or line_contract.candidate_selection
+            or line_contract.deictic_batch_command
+            or line_contract.binding_advertisement
+            or line_contract.word_set_advertisement
+            or line_contract.command_suggestions
+        ):
+            continue
+        kept.append(line)
+    while kept and not kept[-1].strip():
+        kept.pop()
+    return "\n".join(kept).strip()
+
+
+def _is_readonly_verified_code_list(
+    text: str,
+    contract: Any,
+    verified_lookup_codes: Tuple[str, ...],
+) -> bool:
+    return bool(
+        verified_lookup_codes
+        and not (
+            contract.generic_assent_forms
+            or contract.batch_assent_forms
+            or contract.candidate_selection
+            or contract.deictic_batch_command
+            or contract.binding_advertisement
+            or contract.word_set_advertisement
+            or contract.command_suggestions
+        )
+        and (
+            not _reply_copy.numbered_candidate_codes(text)
+            or set(_reply_copy.numbered_candidate_codes(text)).issubset(verified_lookup_codes)
+        )
+        and (
+            not advertised_single_word_candidate_codes(text)
+            or set(advertised_single_word_candidate_codes(text)).issubset(verified_lookup_codes)
+        )
+    )
+
+
 def _enforce_candidate_reply_contract(
     response: str,
     conv_key: Optional[ConversationKey],
     *,
     query_words: Tuple[str, ...] = (),
     verified_lookup_codes: Tuple[str, ...] = (),
+    readonly_query: bool = False,
 ) -> str:
     """Single delivery guard for the advertisement-implies-live-state invariant."""
     server_backed_query = isinstance(response, ServerBackedQueryReply)
@@ -3096,9 +3165,13 @@ def _enforce_candidate_reply_contract(
             return replacement
         logger.warning("[advertised_reply_contract] branch=unbacked_option_question")
         return "没找到要执行的操作，本次未写入。"
-    readonly_verified_code_list = bool(
-        verified_lookup_codes
-        and not (
+    readonly_verified_code_list = _is_readonly_verified_code_list(
+        text, contract, verified_lookup_codes,
+    )
+    if (
+        readonly_query
+        and not readonly_verified_code_list
+        and (
             contract.generic_assent_forms
             or contract.batch_assent_forms
             or contract.candidate_selection
@@ -3107,15 +3180,20 @@ def _enforce_candidate_reply_contract(
             or contract.word_set_advertisement
             or contract.command_suggestions
         )
-        and (
-            not _reply_copy.numbered_candidate_codes(text)
-            or set(_reply_copy.numbered_candidate_codes(text)).issubset(verified_lookup_codes)
-        )
-        and (
-            not advertised_single_word_candidate_codes(text)
-            or set(advertised_single_word_candidate_codes(text)).issubset(verified_lookup_codes)
-        )
-    )
+    ):
+        stripped = _strip_unbacked_control_lines(text)
+        if stripped and stripped != text:
+            stripped_contract = advertised_reply_contract(stripped)
+            if (
+                not stripped_contract.requires_live_state
+                or _is_readonly_verified_code_list(stripped, stripped_contract, verified_lookup_codes)
+            ):
+                if (
+                    _numbered_candidates_match_record(stripped, record)
+                    or _is_readonly_verified_code_list(stripped, stripped_contract, verified_lookup_codes)
+                ):
+                    logger.info("[advertised_reply_contract] branch=strip_readonly_control_lines")
+                    return stripped
     if not readonly_verified_code_list and not _numbered_candidates_match_record(text, record):
         replacement = (
             _render_live_single_candidate_record(record)
@@ -3280,6 +3358,7 @@ def _guard_unverified_operation_claim(
     conv_key: Optional[ConversationKey],
     *,
     platform: Optional[str] = None,
+    readonly_query: bool = False,
 ) -> Optional[str]:
     """Return an honest status receipt if generated copy claims an unexecuted current-turn operation."""
     if not prepared or _is_unverified_operation_receipt(prepared):
@@ -3391,6 +3470,8 @@ def _guard_unverified_operation_claim(
                 kind in {"write", "confirm", "shift", "replace", "recode", "reorder"}
                 and _reply_copy.ENTRY_SUBJECT_CLAIM_PREFIX_RE.fullmatch(prefix) is not None
             )
+            if readonly_query and kind in {"dictionary", "write"} and not current_action:
+                continue
             if current_action or bare_result or entry_mutation:
                 return _unverified_operation_receipt_for_record(record)
     return None
@@ -7391,6 +7472,76 @@ def _format_semantic_query_detail_fallback(lookup_results: List[Dict[str, Any]])
     return "\n".join(lines)
 
 
+def _format_semantic_query_code_lookup_context(
+    code_lookup_results: List[Dict[str, Any]],
+) -> str:
+    """Build complete server-backed code lookup facts so the model can answer any question about a code."""
+    blocks: List[str] = []
+    for entry in code_lookup_results:
+        code = str(entry.get("code") or "").strip().lower()
+        if not code:
+            continue
+        phrases = entry.get("phrases") or []
+        if not phrases:
+            blocks.append(f"编码 {code}：词库未收录。")
+            continue
+        lines = [f"编码 {code} 的词条（共 {len(phrases)} 条）："]
+        for phrase in phrases:
+            if not isinstance(phrase, dict):
+                continue
+            word = str(phrase.get("word") or "").strip()
+            if not word:
+                continue
+            type_label, raw_type = _format_lookup_type_label(phrase)
+            parts = [f"「{word}」"]
+            if type_label:
+                if raw_type and raw_type != type_label:
+                    parts.append(f"分类：{type_label}（{raw_type}）")
+                else:
+                    parts.append(f"分类：{type_label}")
+            weight = phrase.get("weight")
+            if weight is not None:
+                parts.append(f"权重：{weight}")
+            pos_label = str(phrase.get("position_label") or "").strip()
+            if pos_label:
+                parts.append(f"重码位置：{pos_label}")
+            elif phrase.get("position") == 0 and len(phrases) > 1:
+                parts.append("重码位置：首选")
+            lines.append("- " + "｜".join(parts))
+        blocks.append("\n".join(lines))
+    return "\n\n".join(blocks)
+
+
+def _format_semantic_query_code_lookup_fallback(
+    code_lookup_results: List[Dict[str, Any]],
+) -> str:
+    lines: List[str] = []
+    for entry in code_lookup_results:
+        code = str(entry.get("code") or "").strip().lower()
+        if not code:
+            continue
+        phrases = [p for p in (entry.get("phrases") or []) if isinstance(p, dict) and str(p.get("word") or "").strip()]
+        if not phrases:
+            lines.append(f"词库未收录编码 {code}。")
+            continue
+        items = []
+        for phrase in phrases:
+            word = str(phrase.get("word") or "").strip()
+            type_label, _ = _format_lookup_type_label(phrase)
+            weight = phrase.get("weight")
+            meta = []
+            if type_label:
+                meta.append(type_label)
+            if weight is not None:
+                meta.append(f"权重 {weight}")
+            pos_label = str(phrase.get("position_label") or "").strip()
+            if pos_label:
+                meta.append(f"同码{pos_label}")
+            items.append(f"{word}（{'，'.join(meta)}）" if meta else word)
+        lines.append(f"编码 {code} 的词条有：{'、'.join(items)}。")
+    return "\n".join(lines)
+
+
 async def _handle_explicit_single_word_lookup(
     word: str,
     platform: str,
@@ -7874,7 +8025,11 @@ async def _stage_understand_operation(ctx: TurnContext, *, previous=None) -> boo
         if (
             validated.op in {"query", "chat", "help"} & route_ops
             and nonwrite_decision
-            and (validated.op != "query" or validated.operands)
+            and (
+                validated.op != "query"
+                or validated.operands
+                or (validated.codes and not validated.code_scope)
+            )
         ):
             if explicit_lookup_word and validated.op in {"chat", "help"}:
                 return False
@@ -7937,9 +8092,45 @@ async def _stage_understand_operation(ctx: TurnContext, *, previous=None) -> boo
                         and raw_target not in _NON_LEXICAL_LOOKUP_TARGETS
                     ):
                         operands = (raw_target,)
+                code_targets = (
+                    tuple(dict.fromkeys(
+                        token.strip().lower()
+                        for token in (*validated.operands, *validated.codes)
+                        if isinstance(token, str) and re.fullmatch(r"[a-z]{1,6}", token.strip().lower())
+                    ))
+                    if not operands and not validated.code_scope
+                    else ()
+                )
                 if validated.operands == (message,) and re.fullmatch(r"[a-z]{1,6}", message):
                     ctx.response = await _chat_commands._lookup_code_query_reply(message, ctx.platform, ctx.user_id)
-                if not operands and not explicit_lookup and not ctx.response:
+                elif code_targets and not ctx.response:
+                    code_lookup_results: List[Dict[str, Any]] = []
+                    for code_target in code_targets:
+                        try:
+                            code_data = json.loads(await call_tool_function(
+                                "keytao_lookup_by_code", {"code": code_target}, ctx.platform, ctx.user_id,
+                            ))
+                        except (TypeError, ValueError):
+                            code_data = {}
+                        if isinstance(code_data, dict) and code_data.get("success") is True:
+                            code_lookup_results.append({
+                                "code": code_target,
+                                "phrases": list(code_data.get("phrases") or []),
+                            })
+                    if code_lookup_results:
+                        ctx.semantic_query_lookup_codes = tuple(dict.fromkeys(
+                            (*ctx.semantic_query_lookup_codes, *code_targets)
+                        ))
+                        code_context = _format_semantic_query_code_lookup_context(code_lookup_results)
+                        ctx.semantic_query_context = "\n\n".join(
+                            part for part in (ctx.semantic_query_context, code_context) if part
+                        )
+                        code_fallback = _format_semantic_query_code_lookup_fallback(code_lookup_results)
+                        ctx.semantic_query_fallback = "\n\n".join(
+                            part for part in (ctx.semantic_query_fallback, code_fallback) if part
+                        )
+                        ctx.semantic_query_reply = ctx.semantic_query_reply or code_fallback
+                if not operands and not code_targets and not explicit_lookup and not ctx.response:
                     ctx.semantic_nonwrite_route = "chat"
                 ctx.simple_word_query_words = operands
                 replies = []
@@ -7973,19 +8164,30 @@ async def _stage_understand_operation(ctx: TurnContext, *, previous=None) -> boo
                     and "chat" in route_ops and await _is_qq_keyword_only_turn(ctx)
                 ):
                     return await _answer_on_chat_route(ctx, message, card=_author_live_card(ctx))
-                ctx.semantic_query_reply = "\n\n".join(reply for reply in replies if reply)
+                ctx.semantic_query_reply = "\n\n".join(
+                    part for part in (ctx.semantic_query_reply, *(reply for reply in replies if reply)) if part
+                )
                 if lookup_results:
-                    ctx.semantic_query_lookup_codes = tuple(dict.fromkeys(
+                    word_codes = tuple(
                         str(phrase.get("code") or "").strip().lower()
                         for entry in lookup_results
                         for phrase in entry.get("phrases") or []
                         if isinstance(phrase, dict) and str(phrase.get("code") or "").strip()
+                    )
+                    ctx.semantic_query_lookup_codes = tuple(dict.fromkeys(
+                        (*ctx.semantic_query_lookup_codes, *word_codes)
                     ))
-                    ctx.semantic_query_context = _format_semantic_query_lookup_context(
+                    word_context = _format_semantic_query_lookup_context(
                         lookup_results, fallback_reply=ctx.semantic_query_reply,
                     )
+                    ctx.semantic_query_context = "\n\n".join(
+                        part for part in (ctx.semantic_query_context, word_context) if part
+                    )
                     if asks_for_details or (validated.query_mode == "lookup" and not plain_code_lookup):
-                        ctx.semantic_query_fallback = _format_semantic_query_detail_fallback(lookup_results)
+                        word_fallback = _format_semantic_query_detail_fallback(lookup_results)
+                        ctx.semantic_query_fallback = "\n\n".join(
+                            part for part in (ctx.semantic_query_fallback, word_fallback) if part
+                        )
                 if missing_words:
                     keep_live_card = _query_preserves_pending(ctx, current_record)
                     if keep_live_card and len(operands) > 1:
@@ -10255,11 +10457,14 @@ async def _stage_generate_ai_response(ctx: TurnContext) -> bool:
     if ctx.response is None:
         if ctx.history is None:
             ctx.history = get_history(ctx.conv_key)
-        _set_conversational_turn(
-            ctx.normalized_message_text, ctx.history, ctx.generic_command_intent,
-            other_intents=ctx.command_intent_cache.values(),
-            query_words=ctx.simple_word_query_words or ctx.resolved_advertised_words,
-        )
+        if ctx.semantic_nonwrite_route in {"query", "help"} or ctx.semantic_query_context:
+            _current_conversational_turn.set(None)
+        else:
+            _set_conversational_turn(
+                ctx.normalized_message_text, ctx.history, ctx.generic_command_intent,
+                other_intents=ctx.command_intent_cache.values(),
+                query_words=ctx.simple_word_query_words or ctx.resolved_advertised_words,
+            )
         reply_context = await build_reply_context(ctx.bot, ctx.event, ctx.reply_reference)
         if ctx.semantic_query_context:
             reply_context += (
@@ -10456,6 +10661,10 @@ async def _stage_append_ticket_challenge(ctx: TurnContext) -> bool:
 
 async def _stage_enforce_advertised_reply_contract(ctx: TurnContext) -> bool:
     """Persist only the same state-safe text that the delivery guard will send."""
+    readonly_query = bool(
+        ctx.semantic_nonwrite_route in {"query", "help"}
+        and not ctx.semantic_query_candidates_prepared
+    )
     ctx.response = _enforce_advertised_reply_contract(
         ctx.response,
         ctx.conv_key,
@@ -10465,6 +10674,7 @@ async def _stage_enforce_advertised_reply_contract(ctx: TurnContext) -> bool:
             if ctx.semantic_nonwrite_route == "query" and not ctx.semantic_query_candidates_prepared
             else ()
         ),
+        readonly_query=readonly_query,
     )
     raw_claims = current_draft_delivery_claims.get()
     from ..utils import community_vote
@@ -10490,6 +10700,7 @@ async def _stage_enforce_advertised_reply_contract(ctx: TurnContext) -> bool:
             verified_deliveries,
             ctx.conv_key,
             platform=ctx.platform,
+            readonly_query=bool(readonly_query and raw_claims is None and not has_vote_claims),
         )
         if guarded is not None:
             ctx.response = guarded
