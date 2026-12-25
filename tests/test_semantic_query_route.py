@@ -1884,21 +1884,41 @@ class SemanticQueryRouteTests(unittest.IsolatedAsyncioTestCase):
             },
         }
         gz_ctx = {
-            "trusted_word_lookup_codes_by_word": {"光追": frozenset({"gmfbi"})},
-            "trusted_phrase_types_by_key": {("光追", "gmfbi"): frozenset({"Phrase"})},
+            "trusted_word_lookup_codes_by_word": {"光追": frozenset({"gmfbi", "gxfbi"})},
+            "trusted_phrase_types_by_key": {
+                ("光追", "gmfbi"): frozenset({"Phrase"}),
+                ("光追", "gxfbi"): frozenset({"Supplement"}),
+            },
         }
+        # Natural multi-part commonness queries must bypass tools=None readonly lookup.
+        self.assertTrue(
+            self.chat._is_ai_tool_read_query("枉顾和罔顾哪个更常用？顺便简单说下两者的区别")
+        )
+        self.assertFalse(self.chat._is_ai_tool_read_query("光追怎么打"))
+
         for msg, tool, args, extra in (
             ("帮我提审一下草稿", "keytao_submit_batch", {}, {}),
             ("提交草稿", "keytao_submit_batch", {}, {}),
-            ("把光追改到 gmfbiu", "keytao_shift_phrase_code", {"word": "光追", "target_code": "gmfbiu"}, gz_ctx),
-            ("把光追改到 gmfbiu", "keytao_batch_add_to_draft", {"items": [
+            ("把光追改到 gmfbiu", "keytao_shift_phrase_code", {"word": "光追", "target_code": "gmfbiu"}, {
+                "trusted_word_lookup_codes_by_word": {"光追": frozenset({"gmfbi"})},
+                "trusted_phrase_types_by_key": {("光追", "gmfbi"): frozenset({"Phrase"})},
+            }),
+            ("把光追的 gmfbi 改到 gmfbiu", "keytao_shift_phrase_code", {"word": "光追", "target_code": "gmfbiu"}, gz_ctx),
+            ("把光追的 gmfbi 改到 gmfbiu", "keytao_batch_add_to_draft", {"items": [
                 {"action": "Delete", "word": "光追", "code": "gmfbi", "type": "Phrase"},
                 {"action": "Create", "word": "光追", "code": "gmfbiu", "type": "Phrase"},
+            ]}, gz_ctx),
+            ("把光追的 gxfbi 改到 gxfbiu", "keytao_batch_add_to_draft", {"items": [
+                {"action": "Delete", "word": "光追", "code": "gxfbi", "type": "Supplement"},
+                {"action": "Create", "word": "光追", "code": "gxfbiu", "type": "Supplement"},
             ]}, gz_ctx),
             ("把事情排到实前面", "keytao_shift_phrase_code", {
                 "word": "事情", "target_code": "eoo", "ordered_words": ["事情", "实"],
             }, eoo_ctx),
             ("把实和事情互换位置", "keytao_shift_phrase_code", {
+                "word": "事情", "target_code": "eoo", "ordered_words": ["事情", "实"],
+            }, eoo_ctx),
+            ("把 eoo 里的实和事情互换位置", "keytao_shift_phrase_code", {
                 "word": "事情", "target_code": "eoo", "ordered_words": ["事情", "实"],
             }, eoo_ctx),
         ):
@@ -1913,6 +1933,16 @@ class SemanticQueryRouteTests(unittest.IsolatedAsyncioTestCase):
 
         for msg, tool, args, extra in (
             ("不要提审草稿", "keytao_submit_batch", {}, {}),
+            ("不要把 eoo 里的实和事情互换位置", "keytao_shift_phrase_code", {
+                "word": "事情", "target_code": "eoo", "ordered_words": ["事情", "实"],
+            }, eoo_ctx),
+            ("把 eoo 里的实和事情互换位置怎么样？", "keytao_shift_phrase_code", {
+                "word": "事情", "target_code": "eoo", "ordered_words": ["事情", "实"],
+            }, eoo_ctx),
+            # Multi-code word naming gxfbi must not slip into shift_phrase_code (which picks gmfbi).
+            ("把光追的 gxfbi 改到 gxfbiu", "keytao_shift_phrase_code", {
+                "word": "光追", "target_code": "gxfbiu",
+            }, gz_ctx),
             ("把光追改到 gmfbiu", "keytao_batch_add_to_draft", {"items": [
                 {"action": "Delete", "word": "光追", "code": "gmfbi", "type": "Phrase"},
                 {"action": "Create", "word": "光追", "code": "gmfbiu", "type": "Supplement"},

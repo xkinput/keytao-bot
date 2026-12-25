@@ -2326,6 +2326,12 @@ class ToolExecutor:
         reassignments = _find_code_reassignments(arguments.get("items"))
         if not reassignments or not message:
             return None
+        if dictionary_recode_batch_items_bound(
+            message,
+            arguments.get("items"),
+            context,
+        ):
+            return None
 
         blocked = [
             item for item in reassignments

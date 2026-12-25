@@ -4431,6 +4431,11 @@ def _ai_primary_routing_enabled() -> bool:
     return bool(str(OPENAI_API_KEY or "").strip())
 
 
+_COMMONNESS_READ_QUERY_RE = re.compile(
+    r"(?:哪个|哪一个|谁)更?常用|常用度|词频|使用频率|频次|用得更?多|更常用"
+)
+
+
 def _is_ai_tool_read_query(message: str) -> bool:
     """Return True for read queries that have dedicated AI tools (history, status, draft view, commonness)."""
     from ..utils.commonness_query import parse_commonness_query
@@ -4440,6 +4445,7 @@ def _is_ai_tool_read_query(message: str) -> bool:
         or parse_dictionary_status_topic(message) is not None
         or _chat_routing.parse_draft_view_command(message) is not None
         or parse_commonness_query(message) is not None
+        or _COMMONNESS_READ_QUERY_RE.search(str(message or "")) is not None
     )
 
 

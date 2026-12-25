@@ -121,6 +121,7 @@ _NON_POSITIONAL_MUTATION_INTENT_PATTERN = (
     ADD_OPERATION_VERB_PATTERN + r"|提交|提审|送审|发起审核|"
     + _ENTRY_DELETE_VERB_PATTERN + r"|清空|清理|"
     r"撤销|撤回|召回|回退|修改|改成|改为|改到|换到|调整到|替换|顺延|挪开|重新编码|保留|批量处理|"
+    r"互换|对调|交换(?:位置|顺序|编码|码位)|调换(?:位置|顺序|编码|码位)|重排|重新排序|"
     r"调整权重|修改权重|权重调整(?:为|到)?|权重修改(?:为|到)?|权重改(?:为|到)"
     r"|都删|其余删|其他删"
 )
@@ -5978,13 +5979,62 @@ def dictionary_recode_batch_items_bound(
             return False
         if old_type not in trusted_types.get((word, old_code), frozenset()):
             return False
-        if not (_contains_exact_target(source, word) or _contains_exact_target(source, old_code)):
+        word_mentioned = (
+            _contains_exact_target(source, word)
+            if word.isascii()
+            else word in source
+        )
+        if not (word_mentioned or _contains_exact_target(source, old_code)):
             return False
         if not _contains_exact_target(source, new_code):
             return False
         if _is_word_protected(source, word):
             return False
     return True
+
+
+def _single_entry_recode_shift_bound(
+    message: str,
+    word: str,
+    target_code: str,
+    context: Any,
+) -> bool:
+    """Authorize AI-planned single-word keytao_shift_phrase_code recode when server-verified."""
+    if not word or not re.fullmatch(r"[a-z]{1,6}", target_code):
+        return False
+    source = trusted_mutation_source(message or "")
+    if not source or _QUESTION_RE.search(source) or _NEGATIVE_MODAL_RE.search(source):
+        return False
+    if not _SHIFT_TOOL_VERB_RE.search(source):
+        return False
+    word_mentioned = (
+        _contains_exact_target(source, word)
+        if word.isascii()
+        else word in source
+    )
+    if (
+        not word_mentioned
+        or _is_word_protected(source, word)
+        or _has_protection_outside_target(source, word)
+    ):
+        return False
+    if not _contains_exact_target(source, target_code):
+        return False
+    live_codes = set(
+        (getattr(context, "trusted_word_lookup_codes_by_word", None) or {}).get(word, frozenset())
+    )
+    for (known_word, known_code) in (getattr(context, "trusted_phrase_types_by_key", None) or {}):
+        if known_word == word and known_code:
+            live_codes.add(known_code)
+    if not live_codes or target_code in live_codes:
+        return False
+    if len(live_codes) == 1:
+        return True
+    # When a word has multiple live codes, _select_current_phrase picks the shortest/lexicographically-first code.
+    # Only allow shift without explicit source_code when the user explicitly named that exact code.
+    first_live = sorted(live_codes, key=lambda c: (len(c), c))[0]
+    mentioned_live = {c for c in live_codes if _contains_exact_target(source, c)}
+    return mentioned_live == {first_live}
 
 
 def _same_code_reorder_or_swap_bound(
@@ -6835,6 +6885,17 @@ def _validate_current_message_binding(
             arguments.get("ordered_words"),
             arguments.get("expected_codes"),
             context,
+        ):
+            return None
+        if (
+            arguments.get("ordered_words") is None
+            and arguments.get("expected_codes") is None
+            and _single_entry_recode_shift_bound(
+                raw_message,
+                word,
+                target_code,
+                context,
+            )
         ):
             return None
         lookup_codes = context.trusted_word_lookup_codes_by_word or {}
