@@ -2884,6 +2884,17 @@ def _reviewed_selection_reply_matches_live_record(
     )
 
 
+class ReadonlyQueryReply(str):
+    """A verified read-only query reply that retains its lookup grounding across delivery passes."""
+
+    verified_lookup_codes: Tuple[str, ...] = ()
+
+    def __new__(cls, text: str, *, verified_lookup_codes: Tuple[str, ...] = ()):
+        obj = super().__new__(cls, text)
+        obj.verified_lookup_codes = tuple(verified_lookup_codes or ())
+        return obj
+
+
 def _enforce_advertised_reply_contract(
     response: str,
     conv_key: Optional[ConversationKey],
@@ -2893,6 +2904,10 @@ def _enforce_advertised_reply_contract(
     readonly_query: bool = False,
 ) -> str:
     """Validate commands first, then append this actor's verified account notice."""
+    if isinstance(response, ReadonlyQueryReply):
+        readonly_query = True
+        if not verified_lookup_codes:
+            verified_lookup_codes = response.verified_lookup_codes
     if matches_binding_remediation_reply(response, _current_turn_message.get("")):
         return response
     conversational_turn = _current_conversational_turn.get()
@@ -2960,6 +2975,12 @@ def _enforce_advertised_reply_contract(
     ):
         with_notice = _append_unbound_binding_notice(rendered, False)
         return ServerBackedQueryReply(with_notice) if isinstance(rendered, ServerBackedQueryReply) else with_notice
+    if (
+        readonly_query
+        and isinstance(response, ReadonlyQueryReply)
+        and not isinstance(rendered, (ServerBackedQueryReply, UsageHelpReply, ReadonlyQueryReply))
+    ):
+        return ReadonlyQueryReply(rendered, verified_lookup_codes=verified_lookup_codes)
     return rendered
 
 
@@ -3616,12 +3637,14 @@ def _prepare_user_facing_reply(
         )
         prepared = _enforce_advertised_reply_contract(prepared, conv_key)
     prepared = strip_warning_count_copy(prepared)
+    readonly_delivery = isinstance(response, ReadonlyQueryReply) or isinstance(prepared, ReadonlyQueryReply)
     own_deliveries = _current_turn_own_deliveries(memory_context, platform=platform)
     pre_guarded = _guard_unverified_operation_claim(
         prepared,
         [*own_deliveries, *_verified_vote_deliveries(prepared, platform)],
         conv_key,
         platform=platform,
+        readonly_query=bool(readonly_delivery and not own_deliveries),
     )
     if pre_guarded is not None:
         prepared = pre_guarded
@@ -10704,6 +10727,21 @@ async def _stage_enforce_advertised_reply_contract(ctx: TurnContext) -> bool:
         )
         if guarded is not None:
             ctx.response = guarded
+    if (
+        readonly_query
+        and raw_claims is None
+        and not has_vote_claims
+        and ctx.response
+        and not isinstance(ctx.response, (ServerBackedQueryReply, UsageHelpReply, ReadonlyQueryReply))
+    ):
+        ctx.response = ReadonlyQueryReply(
+            str(ctx.response),
+            verified_lookup_codes=(
+                ctx.semantic_query_lookup_codes
+                if ctx.semantic_nonwrite_route == "query" and not ctx.semantic_query_candidates_prepared
+                else ()
+            ),
+        )
     return False
 
 

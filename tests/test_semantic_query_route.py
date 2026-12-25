@@ -1369,7 +1369,11 @@ class SemanticQueryRouteTests(unittest.IsolatedAsyncioTestCase):
             ctx = self.context("光追 在哪个词条分类")
             await self.assert_finished(ctx)
             self.assertEqual(ctx.response, numbered_reply)
-            self.assertNotIn("无法绑定", ctx.response)
+            # Also exercise the final delivery boundary (_prepare_user_facing_reply) as QQ/Web do.
+            delivered = self.chat._prepare_user_facing_reply(ctx.response, self.memory)
+            self.assertEqual(delivered, numbered_reply)
+            self.assertNotIn("无法绑定", delivered)
+            self.assertNotIn("没找到要执行的操作", delivered)
 
         # Numbered occupancy description using verified codes also passes; unverified code or write control is still blocked.
         occupancy_reply = "「光追」查询结果：\n1. gmfbi：已有「光追」（词组）\n2. gxfbi：已有「光追」（补充词条）"
@@ -1413,10 +1417,12 @@ class SemanticQueryRouteTests(unittest.IsolatedAsyncioTestCase):
         self.set_model(operands=("光追",), query_mode="lookup")
         ctx = self.context("光追 在哪个词条分类")
         await self.assert_finished(ctx)
-        self.assertIn("1. gmfbi - 词组", ctx.response)
-        self.assertIn("2. gxfbi - 补充词条", ctx.response)
-        self.assertNotIn("换码", ctx.response)
-        self.assertNotIn("无法绑定", ctx.response)
+        delivered = self.chat._prepare_user_facing_reply(ctx.response, self.memory)
+        self.assertIn("1. gmfbi - 词组", delivered)
+        self.assertIn("2. gxfbi - 补充词条", delivered)
+        self.assertNotIn("换码", delivered)
+        self.assertNotIn("无法绑定", delivered)
+        self.assertNotIn("没找到要执行的操作", delivered)
 
     async def test_readonly_query_allows_existing_dictionary_state_wording_but_blocks_fake_writes(self):
         self.tool.side_effect = None
@@ -1431,7 +1437,8 @@ class SemanticQueryRouteTests(unittest.IsolatedAsyncioTestCase):
         self.set_model(operands=("光追",), query_mode="lookup")
         ctx = self.context("光追 在哪个词条分类")
         await self.assert_finished(ctx)
-        self.assertEqual(ctx.response, self.main.return_value)
+        delivered = self.chat._prepare_user_facing_reply(ctx.response, self.memory)
+        self.assertEqual(delivered, self.main.return_value)
 
         # Explicit current-turn fake write claims are still blocked.
         self.finish.reset_mock()
