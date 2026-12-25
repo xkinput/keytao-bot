@@ -6754,6 +6754,27 @@ def _format_server_warning_confirmation(function_name: str, data: Dict) -> str:
             if batch_url:
                 lines.append(f"草稿地址：{batch_url}")
             return _assert_plain_user_facing_reply("\n".join(lines))
+        item_types = {
+            str(item.get("type") or "").strip()
+            for item in pending_items or []
+            if isinstance(item, dict) and str(item.get("type") or "").strip()
+        }
+        if delete_items and len(item_types) > 1:
+            from .chat_render import _format_pending_entry_action
+
+            lines = ["批量修改："]
+            lines.extend(
+                f"- {_format_pending_entry_action(item, include_type=True)}"
+                for item in pending_items or []
+                if isinstance(item, dict)
+            )
+            warnings = data.get("warnings") if isinstance(data.get("warnings"), list) else []
+            lines.extend(_plain_warning_line(warning) for warning in warnings)
+            lines.append(pending_confirmation_copy_for_tool(function_name))
+            batch_url = _trusted_batch_url(data)
+            if batch_url:
+                lines.append(f"草稿地址：{batch_url}")
+            return _assert_plain_user_facing_reply("\n".join(lines))
 
     if function_name == "keytao_recall_batch":
         batch_url = _trusted_batch_url(data)

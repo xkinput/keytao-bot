@@ -1549,91 +1549,86 @@ class SemanticQueryRouteTests(unittest.IsolatedAsyncioTestCase):
         with patch.dict(os.environ, {"KEYTAO_SEMANTIC_PARSE_TIMEOUT": "bad"}):
             self.assertEqual(self.chat._semantic_parse_timeout(), 15.0)
 
-    async def test_parse_cross_category_move_positives_and_negatives(self):
-        cases = (
-            ("修改gxfbi 到词组分类", ("Phrase", "gxfbi", "", "", False)),
-            ("把光追 gxfbi 改到词组分类", ("Phrase", "gxfbi", "光追", "", False)),
-            ("把「光追」gxfbi 从补充词条修改到词组分类并提交", ("Phrase", "gxfbi", "光追", "Supplement", True)),
-            ("把 gxfbi 的光追移到词组", ("Phrase", "gxfbi", "光追", "", False)),
-            ("将光追从补充词条移到词组分类", ("Phrase", "", "光追", "Supplement", False)),
-            ("把光追 gxfbi 的分类改为词组", ("Phrase", "gxfbi", "光追", "", False)),
+    async def test_cross_category_move_authorization_and_ai_controlled_preview(self):
+        from keytao_bot.harness.authorization_grammar import cross_category_move_items_bound
+        from keytao_bot.harness.state import server_warning_pending_state
+        from keytao_bot.harness.tools import ToolContext, ToolExecutor
+        from keytao_bot.plugins.chat_render import _format_server_bound_confirmation_prompt
+
+        items = [
+            {"action": "Delete", "word": "光追", "code": "gxfbi", "type": "Supplement"},
+            {"action": "Create", "word": "光追", "code": "gxfbi", "type": "Phrase"},
+        ]
+        trusted_ctx = ToolContext(
+            platform="qq", user_id=self.author.actor_id,
+            current_message="修改gxfbi 到词组分类",
+            writes_allowed=True,
+            trusted_entries_by_code={"gxfbi": (("光追", 100),)},
+            trusted_phrase_types_by_key={("光追", "gxfbi"): frozenset({"Supplement"})},
         )
-        for message, expected in cases:
-            with self.subTest(message=message):
-                req = self.chat._parse_cross_category_move(message)
-                self.assertIsNotNone(req)
-                self.assertEqual(
-                    (req.target_type, req.code, req.word, req.source_type, req.submit_after),
-                    expected,
+        # Positive: arbitrary natural phrasing authorized once backed by live lookup.
+        for msg in ("修改gxfbi 到词组分类", "把gxfbi挪到词组分区", "把光追 gxfbi 改到词组分类"):
+            with self.subTest(authorized_msg=msg):
+                ctx_msg = ToolContext(
+                    platform="qq", user_id=self.author.actor_id,
+                    current_message=msg, writes_allowed=True,
+                    trusted_entries_by_code={"gxfbi": (("光追", 100),)},
+                    trusted_phrase_types_by_key={("光追", "gxfbi"): frozenset({"Supplement"})},
                 )
-        for rejected in (
-            "光追 在哪个词条分类",
-            "能把 gxfbi 改到词组分类吗？",
-            "不要把 gxfbi 改到词组分类",
-            "把词组里的光追改为 gmfbi",
-            "修改声笔笔下的编码为 eoo",
-        ):
-            with self.subTest(rejected=rejected):
-                self.assertIsNone(self.chat._parse_cross_category_move(rejected))
+                self.assertTrue(cross_category_move_items_bound(msg, items, ctx_msg))
+                executor = ToolExecutor(lambda _name: None, frozenset())
+                canonical = executor.canonicalize_arguments(
+                    "keytao_batch_add_to_draft", {"items": copy.deepcopy(items)}, ctx_msg,
+                )
+                self.assertIsNone(executor._validate_policy("keytao_batch_add_to_draft", canonical, ctx_msg))
+                self.assertEqual(
+                    [(i["action"], i["word"], i["code"], i["type"]) for i in canonical["items"]],
+                    [("Delete", "光追", "gxfbi", "Supplement"), ("Create", "光追", "gxfbi", "Phrase")],
+                )
 
-    async def test_cross_category_move_stages_delete_and_create_preview(self):
-        self.tool.side_effect = None
-        self.tool.return_value = json.dumps({
-            "success": True,
-            "code": "gxfbi",
-            "phrases": [
-                {"word": "光追", "code": "gxfbi", "weight": 100, "type": "Supplement"},
-                {"word": "光泽", "code": "gxfbi", "weight": 100, "type": "Supplement"},
-            ],
-        }, ensure_ascii=False)
-        execute = AsyncMock(return_value="请确认跨分类迁移预览。")
-        with patch.object(self.chat, "_execute_confirmed_tool", execute):
-            ctx = self.context("修改gxfbi 到词组分类")
-            ctx.reply_reference = harness.ReplyReferenceInfo(
-                is_reply=True, is_to_bot=True,
-                text="「光追」在词库中有 2 条，分类分别是：\n- gmfbi → 词组\n- gxfbi → 补充词条",
-            )
-            await self.assert_finished(ctx)
-        self.client.create.assert_not_awaited()
-        self.tool.assert_awaited_once_with("keytao_lookup_by_code", {"code": "gxfbi"}, "qq", self.author.actor_id)
-        execute.assert_awaited_once()
-        staged_state = execute.await_args.args[0]
-        self.assertEqual(staged_state.function_name, "keytao_batch_add_to_draft")
-        self.assertTrue(execute.await_args.kwargs["require_new_confirmation"])
-        self.assertEqual(
-            [(item["action"], item["word"], item["code"], item["type"]) for item in staged_state.args["items"]],
-            [
-                ("Delete", "光追", "gxfbi", "Supplement"),
-                ("Create", "光追", "gxfbi", "Phrase"),
-            ],
+        # Negative security boundaries: unverified live type, unmentioned category, unmentioned target, protected word.
+        unverified_ctx = ToolContext(
+            platform="qq", user_id=self.author.actor_id,
+            current_message="修改gxfbi 到词组分类", writes_allowed=True,
+            trusted_phrase_types_by_key={},
         )
-        self.assertEqual(ctx.response, "请确认跨分类迁移预览。")
+        self.assertFalse(cross_category_move_items_bound("修改gxfbi 到词组分类", items, unverified_ctx))
+        self.assertFalse(cross_category_move_items_bound("修改gxfbi 到英文分类", items, trusted_ctx))
+        self.assertFalse(cross_category_move_items_bound("修改abcd 到词组分类", items, trusted_ctx))
+        self.assertFalse(cross_category_move_items_bound("不要动光追，修改gxfbi 到词组分类", items, trusted_ctx))
 
-        # Without a reply when multiple words share gxfbi, ask the user to clarify without writing.
-        self.tool.reset_mock()
-        self.finish.reset_mock()
-        self.remember.reset_mock()
-        execute.reset_mock()
-        with patch.object(self.chat, "_execute_confirmed_tool", execute):
-            ctx_ambig = self.context("修改gxfbi 到词组分类")
-            await self.assert_finished(ctx_ambig)
-        execute.assert_not_awaited()
-        self.assertIn("匹配到多条可迁移记录", ctx_ambig.response)
+        # Server-bound confirmation prompt shows exact Delete + Create actions with Chinese categories + warnings.
+        preview_payload = {
+            "success": False,
+            "requiresConfirmation": True,
+            "batchId": "911f3a53-34a9-4b00-a4ac-601507abbc69",
+            "contentVersion": 0,
+            "warningDigest": "a" * 64,
+            "warnings": [{
+                "warningType": "duplicate_code",
+                "message": "词条 \"光追\" 已存在于编码 \"gmfbi\"，将创建多编码词条",
+                "item": {"word": "光追", "code": "gxfbi", "action": "Create", "type": "Phrase"},
+                "existing": {"word": "光追", "code": "gmfbi", "weight": 100},
+            }],
+        }
+        sealed = server_warning_pending_state(
+            PendingToolConfirm("keytao_batch_add_to_draft", {"items": items}),
+            preview_payload,
+        )
+        prompt = _format_server_bound_confirmation_prompt(sealed)
+        self.assertIn("删除「光追」@ gxfbi（补充词条）", prompt)
+        self.assertIn("加词「光追」→ gxfbi（词组）", prompt)
+        self.assertIn("gmfbi", prompt)
+        self.assertIn("回复「确认」", prompt)
 
-        # Already in target category -> explain clearly without staging a write.
-        self.tool.reset_mock()
-        self.finish.reset_mock()
-        self.remember.reset_mock()
-        self.tool.return_value = json.dumps({
-            "success": True,
-            "code": "gmfbi",
-            "phrases": [{"word": "光追", "code": "gmfbi", "weight": 100, "type": "Phrase"}],
-        }, ensure_ascii=False)
-        with patch.object(self.chat, "_execute_confirmed_tool", execute):
-            ctx_same = self.context("修改gmfbi 到词组分类")
-            await self.assert_finished(ctx_same)
-        execute.assert_not_awaited()
-        self.assertIn("已经在「词组」分类下", ctx_same.response)
+        # Semantic route must not hijack category-migration requests as a code-change recode fast path.
+        os.environ["KEYTAO_SEMANTIC_ROUTE_OPS"] = "query,chat,help,recode,move,add"
+        raw = raw_operation(op="recode", operands=["光追"], codes=["gxfbi"], frame="direct")
+        self.client.create.side_effect = None
+        self.client.create.return_value.choices[0].message.content = json.dumps(raw, ensure_ascii=False)
+        ctx_route = self.context("把光追 gxfbi 修改到词组分类")
+        self.assertFalse(await self.chat._stage_understand_operation(ctx_route))
+        self.finish.assert_not_awaited()
 
 if __name__ == "__main__":
     unittest.main()

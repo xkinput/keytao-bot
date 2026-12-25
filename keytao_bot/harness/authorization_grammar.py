@@ -5755,6 +5755,76 @@ def _find_code_reassignments(items: object) -> List[Dict[str, str]]:
                     reassignments.append({"word": word, "oldCode": old_code, "newCode": new_code})
     return reassignments
 
+def cross_category_move_items_bound(
+    message: str,
+    items: Any,
+    context: Any,
+) -> bool:
+    """Authorize AI-planned paired Delete(old_type)+Create(new_type) category migrations."""
+    if not isinstance(items, list) or len(items) < 2 or len(items) % 2 != 0:
+        return False
+    source = trusted_mutation_source(message or "")
+    if not source:
+        return False
+    mentioned_types = {
+        canonical
+        for alias, canonical in _TYPE_HINTS
+        if re.search(
+            rf"(?<![A-Za-z]){re.escape(alias)}(?![A-Za-z])"
+            if alias.isascii()
+            else re.escape(alias),
+            source,
+            re.IGNORECASE,
+        )
+    }
+    if not mentioned_types:
+        return False
+
+    trusted_types = getattr(context, "trusted_phrase_types_by_key", None) or {}
+    deletes: Dict[Tuple[str, str], List[str]] = {}
+    creates: Dict[Tuple[str, str], List[str]] = {}
+    for raw in items:
+        if not isinstance(raw, dict):
+            return False
+        action = str(raw.get("action") or "Create").strip()
+        word = str(raw.get("word") or "").strip()
+        code = str(raw.get("code") or "").strip().lower()
+        phrase_type = str(raw.get("type") or "").strip()
+        if (
+            action not in {"Delete", "Create"}
+            or not word
+            or not code
+            or phrase_type not in _PHRASE_TYPES
+        ):
+            return False
+        if action == "Delete":
+            deletes.setdefault((word, code), []).append(phrase_type)
+        else:
+            creates.setdefault((word, code), []).append(phrase_type)
+
+    if not deletes or set(deletes) != set(creates):
+        return False
+    for (word, code), old_types in deletes.items():
+        new_types = creates.get((word, code), [])
+        if len(old_types) != 1 or len(new_types) != 1:
+            return False
+        old_type, new_type = old_types[0], new_types[0]
+        if old_type == new_type:
+            return False
+        # Require same-turn server lookup proof for the live source entry and type.
+        live_types = trusted_types.get((word, code), frozenset())
+        if old_type not in live_types:
+            return False
+        # Require the user to have named either the code or the word, and the target category.
+        if not (_contains_exact_target(source, code) or _contains_exact_target(source, word)):
+            return False
+        if _is_word_protected(source, word):
+            return False
+        if new_type not in mentioned_types:
+            return False
+    return True
+
+
 def _validate_current_message_binding(
     tool_name: str,
     arguments: Dict,
@@ -6114,6 +6184,9 @@ def _validate_current_message_binding(
         dictionary_delete_is_bound = False
         dictionary_recode_is_bound = False
         replace_at_code_is_bound = False
+        cross_category_move_is_bound = cross_category_move_items_bound(
+            message, items, context,
+        )
         if replace_at_code is not None:
             trusted_type = ToolExecutor._trusted_phrase_type(
                 context,
@@ -6271,6 +6344,7 @@ def _validate_current_message_binding(
                 or dictionary_delete_is_bound
                 or dictionary_recode_is_bound
                 or replace_at_code_is_bound
+                or cross_category_move_is_bound
                 or _code_word_changes_match(code_word_changes, items, context)
             )
             else items

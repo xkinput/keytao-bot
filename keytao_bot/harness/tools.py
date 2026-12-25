@@ -905,6 +905,7 @@ from .authorization_grammar import (
     _parse_complete_add_clause,
     _multi_add_authorization_contract,
     authorized_multi_add_items,
+    cross_category_move_items_bound,
     _multi_add_items_match_authorized_set,
     _PositionalDestination,
     _PositionalCreateBinding,
@@ -2076,6 +2077,25 @@ class ToolExecutor:
             return sanitize_item(call_args)
 
         if tool_name == "keytao_batch_add_to_draft" and isinstance(call_args.get("items"), list):
+            if cross_category_move_items_bound(message, call_args["items"], context):
+                sanitized_items = []
+                for item in call_args["items"]:
+                    if not isinstance(item, dict):
+                        sanitized_items.append(item)
+                        continue
+                    sanitized = dict(item)
+                    sanitized.pop("_reviewed_pinyin", None)
+                    sanitized.pop("_reviewed_candidate_codes", None)
+                    sanitized.pop("needsManualReview", None)
+                    sanitized.pop("needs_manual_review", None)
+                    sanitized.pop("weight", None)
+                    sanitized["word"] = str(sanitized.get("word") or "").strip()
+                    sanitized["code"] = str(sanitized.get("code") or "").strip().lower()
+                    sanitized["action"] = str(sanitized.get("action") or "Create").strip()
+                    sanitized["type"] = str(sanitized.get("type") or "").strip()
+                    sanitized_items.append(sanitized)
+                call_args["items"] = sanitized_items
+                return call_args
             sanitized_items = []
             for item in call_args["items"]:
                 if not isinstance(item, dict):

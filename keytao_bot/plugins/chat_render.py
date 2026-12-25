@@ -619,17 +619,35 @@ def _format_pending_item_line(
     return line
 
 
-def _format_pending_entry_action(item: Dict[str, Any]) -> str:
-    """Keep the operation and both replacement identities visible."""
+_PENDING_ENTRY_TYPE_LABELS = {
+    "Single": "单字",
+    "Phrase": "词组",
+    "Supplement": "补充词条",
+    "Symbol": "符号",
+    "Link": "链接",
+    "CSS": "声笔笔",
+    "CSSSingle": "声笔笔单字",
+    "English": "英文",
+}
+
+
+def _format_pending_entry_action(item: Dict[str, Any], *, include_type: bool = False) -> str:
+    """Keep the operation, replacement identities, and category visible."""
     action = str(item.get("action") or "Create")
     word = str(item.get("word") or "").strip()
     code = str(item.get("code") or "").strip().lower()
+    raw_type = str(item.get("type") or "").strip()
+    type_suffix = (
+        f"（{_PENDING_ENTRY_TYPE_LABELS.get(raw_type, raw_type)}）"
+        if include_type and raw_type
+        else ""
+    )
     if action == "Change":
         old_word = str(item.get("oldWord") or item.get("old_word") or "").strip()
-        return f"替换「{old_word}」→「{word}」@ {code}"
+        return f"替换「{old_word}」→「{word}」@ {code}{type_suffix}"
     if action == "Delete":
-        return f"删除「{word}」@ {code}"
-    return f"加词「{word}」→ {code}"
+        return f"删除「{word}」@ {code}{type_suffix}"
+    return f"加词「{word}」→ {code}{type_suffix}"
 
 
 def _format_pending_candidate_review_details(state: PendingAddWord) -> str:
@@ -711,9 +729,15 @@ def _format_pending_state_details(state: PendingState) -> str:
             label = {frozenset({"Delete"}): "批量删除", frozenset({"Change"}): "批量替换"}.get(
                 frozenset(actions), "批量修改",
             )
+            entry_types = {
+                str(item.get("type") or "").strip()
+                for item in entry_items
+                if isinstance(item, dict) and str(item.get("type") or "").strip()
+            }
+            show_types = len(entry_types) > 1 or bool(entry_types - {"Phrase"})
             lines.append(f"{label}：")
             lines.extend(
-                f"- {_format_pending_entry_action(item)}"
+                f"- {_format_pending_entry_action(item, include_type=show_types)}"
                 for item in entry_items if isinstance(item, dict)
             )
     elif function_name == "keytao_create_phrase":
