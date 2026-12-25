@@ -47,6 +47,7 @@ class SemanticQueryRouteTests(unittest.IsolatedAsyncioTestCase):
             patch.dict(os.environ, {
                 "KEYTAO_SEMANTIC_ROUTE_OPS": "query,chat,help",
                 "KEYTAO_SEMANTIC_SHADOW": "0",
+                "KEYTAO_AI_PRIMARY_ROUTING": "0",
             }),
             patch.object(self.chat, "AsyncOpenAI", return_value=self.client),
             patch.object(self.chat, "WORD_QUERY_INTENT_MODEL", "offline-model"),
@@ -1660,6 +1661,146 @@ class SemanticQueryRouteTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(await self.chat._stage_understand_operation_early(ctx_early))
         self.assertIsNone(ctx_early.response)
         self.finish.assert_not_awaited()
+
+    async def test_step2_ai_primary_routes_queries_draft_ops_and_replace_char_to_ai(self):
+        from keytao_bot.harness.tools import MUTATING_TOOL_NAMES, ToolContext, ToolExecutor
+
+        with patch.dict(os.environ, {
+            "KEYTAO_AI_PRIMARY_ROUTING": "1",
+            "KEYTAO_SEMANTIC_ROUTE_OPS": "query,chat,help,delete,batch_replace,draft_view,draft_clear,draft_keep_only,draft_recall",
+        }), patch.object(self.chat, "OPENAI_API_KEY", "offline-key"):
+            self.assertTrue(self.chat._ai_primary_routing_enabled())
+
+            # 1. Bare code lookup (`eoo`) routes to main AI with complete metadata instead of fixed template.
+            self.tool.side_effect = None
+            self.tool.return_value = json.dumps({
+                "success": True, "phrases": [
+                    {"word": "实", "code": "eoo", "type": "CSSSingle", "weight": 10},
+                    {"word": "事情", "code": "eoo", "type": "CSS", "weight": 100},
+                ],
+            }, ensure_ascii=False)
+            self.main.return_value = "编码 eoo 对应「实」（声笔笔单字）和「事情」（声笔笔）。"
+            ctx_code = self.context("eoo")
+            self.set_model(operands=("eoo",))
+            await self.assert_finished(ctx_code)
+            self.main.assert_awaited_once()
+            self.assertIn("声笔笔单字（CSSSingle）", ctx_code.semantic_query_context)
+            self.assertIn("声笔笔（CSS）", ctx_code.semantic_query_context)
+            self.assertEqual(ctx_code.response, self.main.return_value)
+
+            # 2. Explicit existing-word lookup (`查词 光追`) routes to main AI with full categories.
+            self.main.reset_mock()
+            self.finish.reset_mock()
+            self.tool.return_value = json.dumps({
+                "success": True, "word": "光追", "phrases": [
+                    {"word": "光追", "code": "gmfbi", "weight": 100, "type": "Phrase"},
+                    {"word": "光追", "code": "gxfbi", "weight": 100, "type": "Supplement"},
+                ],
+            }, ensure_ascii=False)
+            self.main.return_value = "「光追」有两条：gmfbi（词组）和 gxfbi（补充词条）。"
+            ctx_word = self.context("查词 光追")
+            self.assertTrue(await self.chat._stage_understand_operation_early(ctx_word))
+            self.main.assert_awaited_once()
+            self.assertIn("补充词条（Supplement）", ctx_word.semantic_query_context)
+            self.assertEqual(ctx_word.response, self.main.return_value)
+
+            # 3. Tool-backed read queries (status, history, draft view) bypass early templates & simple word lookup.
+            for read_msg in ("词库动态", "光追的修改记录", "查看草稿"):
+                with self.subTest(ai_tool_read=read_msg):
+                    self.finish.reset_mock()
+                    ctx_read = self.context(read_msg)
+                    self.set_model(op="query", operands=("词库",) if "词库" in read_msg else ())
+                    self.assertFalse(await self.chat._stage_understand_operation_early(ctx_read))
+                    self.assertFalse(await self.chat._stage_handle_draft_management(ctx_read))
+                    self.assertFalse(await self.chat._stage_handle_simple_word_query(ctx_read))
+                    self.assertIsNone(ctx_read.response)
+                    self.finish.assert_not_awaited()
+
+            # 4. Migrated write ops bypass legacy hardcoded stages so AgentOrchestrator controls them.
+            for write_msg, sem_op in (
+                ("清空草稿", "draft_clear"),
+                ("草稿里只保留测试一", "draft_keep_only"),
+                ("撤回刚提交的草稿", "draft_recall"),
+                ("把 防粘 fpnm、胶粘 jcnm 里的粘改成黏", "batch_replace"),
+                ("删除词库里的 光追 gxfbi", "delete"),
+            ):
+                with self.subTest(ai_write_route=write_msg):
+                    self.finish.reset_mock()
+                    ctx_w = self.context(write_msg)
+                    self.client.create.side_effect = None
+                    self.client.create.return_value.choices[0].message.content = json.dumps(
+                        raw_operation(op=sem_op, operands=[], codes=[], frame="direct"),
+                        ensure_ascii=False,
+                    )
+                    self.assertFalse(await self.chat._stage_understand_operation(ctx_w))
+                    self.assertFalse(await self.chat._stage_handle_draft_management(ctx_w))
+                    self.assertFalse(await self.chat._stage_handle_replace_character(ctx_w))
+                    self.assertIsNone(ctx_w.response)
+                    self.finish.assert_not_awaited()
+
+        # 5. ToolExecutor positive & negative security boundaries for migrated AI write tools.
+        async def fake_ok(**kwargs):
+            return {"success": True, "received": kwargs}
+
+        executor = ToolExecutor(lambda _name: fake_ok, MUTATING_TOOL_NAMES)
+        draft_ctx = {
+            "trusted_draft_words_by_id": {"101": "测试一", "102": "测试二"},
+            "trusted_draft_items_by_id": {
+                "101": {"word": "测试一", "code": "csyi", "type": "Phrase", "action": "Create"},
+                "102": {"word": "测试二", "code": "cser", "type": "Phrase", "action": "Create"},
+            },
+        }
+        lookup_ctx = {
+            "trusted_phrase_types_by_key": {("光追", "gxfbi"): frozenset({"Supplement"})},
+            "trusted_entries_by_code": {"gxfbi": (("光追", 100),)},
+        }
+        for msg, tool, args, extra in (
+            ("把 防粘 fpnm、胶粘 jcnm 里的粘改成黏", "keytao_batch_add_to_draft", {"items": [
+                {"action": "Change", "old_word": "防粘", "word": "防黏", "code": "fpnm"},
+                {"action": "Change", "old_word": "胶粘", "word": "胶黏", "code": "jcnm"},
+            ]}, {}),
+            ("清空草稿", "keytao_batch_remove_draft_items", {"ids": [101, 102]}, draft_ctx),
+            ("草稿里只保留测试一", "keytao_batch_remove_draft_items", {"ids": [102]}, draft_ctx),
+            ("撤回刚提交的草稿", "keytao_recall_batch", {}, {}),
+            ("删除词库里的 光追 gxfbi", "keytao_batch_add_to_draft", {
+                "items": [{"action": "Delete", "word": "光追", "code": "gxfbi", "type": "Supplement"}],
+            }, lookup_ctx),
+            ("删除 gxfbi", "keytao_batch_add_to_draft", {
+                "items": [{"action": "Delete", "word": "光追", "code": "gxfbi", "type": "Supplement"}],
+            }, lookup_ctx),
+        ):
+            with self.subTest(pos_tool=tool, msg=msg):
+                res = json.loads(await executor.call(
+                    tool, args, ToolContext(
+                        platform="qq", user_id=self.author.actor_id,
+                        current_message=msg, writes_allowed=True, **extra,
+                    ),
+                ))
+                self.assertIsNone(res.get("policyBlocked"), res)
+
+        for msg, tool, args, extra in (
+            ("不要清空草稿", "keytao_batch_remove_draft_items", {"ids": [101, 102]}, draft_ctx),
+            ("清空草稿吗？", "keytao_batch_remove_draft_items", {"ids": [101, 102]}, draft_ctx),
+            ("草稿里只保留测试一", "keytao_batch_remove_draft_items", {"ids": [101]}, draft_ctx),
+            ("清空草稿", "keytao_batch_remove_draft_items", {"ids": [999]}, draft_ctx),
+            ("把 防粘 fpnm 里的粘改成黏", "keytao_batch_add_to_draft", {"items": [
+                {"action": "Change", "old_word": "胶粘", "word": "胶黏", "code": "jcnm"},
+            ]}, {}),
+            ("不要删光追，删除 gxfbi", "keytao_batch_add_to_draft", {
+                "items": [{"action": "Delete", "word": "光追", "code": "gxfbi", "type": "Supplement"}],
+            }, lookup_ctx),
+            ("删除 gxfbi", "keytao_batch_add_to_draft", {
+                "items": [{"action": "Delete", "word": "不存在", "code": "gxfbi", "type": "Supplement"}],
+            }, lookup_ctx),
+        ):
+            with self.subTest(neg_tool=tool, msg=msg):
+                res = json.loads(await executor.call(
+                    tool, args, ToolContext(
+                        platform="qq", user_id=self.author.actor_id,
+                        current_message=msg, writes_allowed=True, **extra,
+                    ),
+                ))
+                self.assertTrue(res.get("policyBlocked"), res)
 
 if __name__ == "__main__":
     unittest.main()

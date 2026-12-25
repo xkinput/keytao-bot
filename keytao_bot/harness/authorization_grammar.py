@@ -3462,6 +3462,8 @@ def _message_authorizes_mutation_rule(message: str) -> bool:
         return True
     if _positive_bare_entry_mutation(message):
         return True
+    if _is_explicit_draft_keep_only_command(message):
+        return True
     complete_add_multiclause = _positive_complete_add_multiclause(message)
     if complete_add_multiclause is not None:
         return complete_add_multiclause
@@ -3784,11 +3786,36 @@ _DELETE_VERB_RE = re.compile(
 )
 _SUBMIT_VERB_RE = re.compile(r"提交|提审|送审|发起审核")
 _RECALL_VERB_RE = re.compile(r"撤回|撤销|召回|回退|取消")
+_DRAFT_BATCH_REMOVE_VERB_RE = re.compile(
+    _ENTRY_DELETE_VERB_PATTERN + r"|清空|清理|清掉|清除|删空|只保留|仅保留|只留"
+)
+_DRAFT_CLEAR_COMMAND_RE = re.compile(
+    r"(?:清空|清理|清掉|清除|删空|全部删(?:除|掉)?|都删(?:除|掉)?)(?:当前|我的|全部|所有)?草稿"
+    r"|(?:把|将)?(?:当前|我的|全部|所有)?草稿(?:里|中)?(?:的)?(?:内容|词条|条目|全部|所有)?(?:清空|清理|清掉|清除|删空|全部删(?:除|掉)?|都删(?:除|掉)?)"
+)
+_DRAFT_KEEP_ONLY_MARKER_RE = re.compile(r"(?:只保留|仅保留|只留)")
+_REPLACE_CHAR_PAIR_RE = re.compile(
+    r"(?:把|将)?(?:其中|里面|里|中)?(?:的)?[「“\"']?(?P<old>[\u3400-\u9fff])[」”\"']?(?:字)?"
+    r"(?:全部|统一|全都|都)?(?:改(?:成|为|作)|替换(?:成|为)|换(?:成|为))[「“\"']?(?P<new>[\u3400-\u9fff])[」”\"']?(?:字)?"
+)
+
+
+def _is_explicit_draft_keep_only_command(message: str) -> bool:
+    """Authorize explicit non-interrogative, non-negated draft keep-only commands."""
+    source = trusted_mutation_source(message or "")
+    if not source or _QUESTION_RE.search(source) or _NEGATIVE_MODAL_RE.search(source):
+        return False
+    compact = re.sub(r"\s+", "", source)
+    if not _DRAFT_KEEP_ONLY_MARKER_RE.search(compact):
+        return False
+    return bool("草稿" in compact or re.search(r"(?:其余|其他|剩下)(?:的)?(?:都)?(?:删|清|移除|去掉)", compact))
+
+
 _TOOL_INTENT_PATTERNS = {
     "keytao_shift_phrase_code": _CHANGE_VERB_RE,
     "keytao_remove_draft_item": _DELETE_VERB_RE,
     "keytao_update_draft_item_weight": _WEIGHT_ADJUST_VERB_RE,
-    "keytao_batch_remove_draft_items": _DELETE_VERB_RE,
+    "keytao_batch_remove_draft_items": _DRAFT_BATCH_REMOVE_VERB_RE,
     "keytao_submit_batch": _SUBMIT_VERB_RE,
     "keytao_recall_batch": _RECALL_VERB_RE,
 }
@@ -4661,14 +4688,14 @@ def _explicit_recall_command_matches(compact: str) -> bool:
         r"(?:请|麻烦|帮我|给我|现在|立即|直接|确认|那就|可以|就|我要|我想|替我|为我|"
         r"能不能|可不可以|能否|可否|可以帮我|可以请你)*"
     )
-    scope = r"(?:(?:最近|上次|刚才)(?:一次|的)?)?"
+    scope = r"(?:(?:最近|上次|刚才|刚刚|刚)(?:一次|的)?)?"
     recall = (
         rf"(?:(?:撤回|撤销|召回|回退)(?:"
         rf"{scope}(?:提交|提审|送审|审核|批次)?|"
-        rf"{scope}(?:提交|提审|送审)(?:的)?批次)"
+        rf"{scope}(?:提交|提审|送审)(?:的)?(?:批次|草稿(?:批次)?))"
         rf"|取消{scope}(?:提审|送审)"
-        rf"|(?:最近|上次|刚才)(?:那次|一次|的)?"
-        rf"(?:提交|提审|送审)(?:撤回|撤销|召回|回退))"
+        rf"|(?:最近|上次|刚才|刚刚|刚)(?:那次|一次|的)?"
+        rf"(?:提交|提审|送审)(?:的)?(?:批次|草稿(?:批次)?)?(?:撤回|撤销|召回|回退))"
     )
     return bool(re.fullmatch(rf"{prefix}{recall}(?:一下)?(?:吧|啦|了)?", compact))
 
@@ -5755,6 +5782,154 @@ def _find_code_reassignments(items: object) -> List[Dict[str, str]]:
                     reassignments.append({"word": word, "oldCode": old_code, "newCode": new_code})
     return reassignments
 
+def _draft_clear_ids_bound(
+    message: str,
+    ids: Any,
+    trusted_draft_items: Dict[str, Dict[str, Any]],
+) -> bool:
+    """Authorize clearing all live draft IDs verified in the same turn."""
+    if not isinstance(ids, list) or not ids or not trusted_draft_items:
+        return False
+    source = trusted_mutation_source(message or "")
+    if not source or _QUESTION_RE.search(source) or _NEGATIVE_MODAL_RE.search(source):
+        return False
+    compact = re.sub(r"\s+", "", source)
+    if not _DRAFT_CLEAR_COMMAND_RE.search(compact):
+        return False
+    requested_ids = {str(item).strip() for item in ids if str(item).strip()}
+    if not requested_ids or requested_ids != set(trusted_draft_items.keys()):
+        return False
+    for draft_id in requested_ids:
+        word = str((trusted_draft_items.get(draft_id) or {}).get("word") or "").strip()
+        if word and _is_word_protected(source, word):
+            return False
+    return True
+
+
+def _draft_keep_only_ids_bound(
+    message: str,
+    ids: Any,
+    trusted_draft_items: Dict[str, Dict[str, Any]],
+) -> bool:
+    """Authorize removing the exact complement of explicitly named kept draft items."""
+    if not isinstance(ids, list) or not ids or not trusted_draft_items:
+        return False
+    if not _is_explicit_draft_keep_only_command(message):
+        return False
+    source = trusted_mutation_source(message or "")
+    requested_ids = {str(item).strip() for item in ids if str(item).strip()}
+    all_ids = set(trusted_draft_items.keys())
+    if not requested_ids or not requested_ids.issubset(all_ids):
+        return False
+    kept_ids = all_ids - requested_ids
+    if not kept_ids:
+        return False
+    # Every kept item must be grounded in the user's message, and no deleted item may be protected.
+    for draft_id in kept_ids:
+        item = trusted_draft_items.get(draft_id) or {}
+        word = str(item.get("word") or "").strip()
+        code = str(item.get("code") or "").strip().lower()
+        if not (
+            (word and _contains_exact_target(source, word))
+            or (code and _contains_exact_target(source, code))
+        ):
+            return False
+    for draft_id in requested_ids:
+        item = trusted_draft_items.get(draft_id) or {}
+        word = str(item.get("word") or "").strip()
+        if word and _is_word_protected(source, word):
+            return False
+    return True
+
+
+def replace_char_change_items_bound(
+    message: str,
+    items: Any,
+    context: Any,
+) -> bool:
+    """Authorize AI-planned batch character-replacement Change items grounded in message or lookup."""
+    if not isinstance(items, list) or not items:
+        return False
+    source = trusted_mutation_source(message or "")
+    if not source or _QUESTION_RE.search(source) or _NEGATIVE_MODAL_RE.search(source):
+        return False
+    pairs = [
+        (m.group("old"), m.group("new"))
+        for m in _REPLACE_CHAR_PAIR_RE.finditer(source)
+        if m.group("old") != m.group("new")
+    ]
+    if not pairs:
+        return False
+    trusted_entries = getattr(context, "trusted_entries_by_code", None) or {}
+    trusted_types = getattr(context, "trusted_phrase_types_by_key", None) or {}
+    for old_char, new_char in pairs:
+        matched_all = True
+        for raw in items:
+            if not isinstance(raw, dict):
+                matched_all = False
+                break
+            action = str(raw.get("action") or "Create").strip()
+            old_word = str(raw.get("old_word") or "").strip()
+            word = str(raw.get("word") or "").strip()
+            code = str(raw.get("code") or "").strip().lower()
+            if (
+                action != "Change"
+                or not old_word
+                or not word
+                or not re.fullmatch(r"[a-z]{1,6}", code)
+                or old_char not in old_word
+                or word != old_word.replace(old_char, new_char)
+                or _is_word_protected(source, old_word)
+                or not _contains_exact_target(source, code)
+            ):
+                matched_all = False
+                break
+            word_in_msg = _contains_exact_target(source, old_word)
+            word_in_lookup = (
+                (old_word, code) in trusted_types
+                or any(entry_word == old_word for entry_word, _w in trusted_entries.get(code, ()))
+            )
+            if not (word_in_msg or word_in_lookup):
+                matched_all = False
+                break
+        if matched_all:
+            return True
+    return False
+
+
+def dictionary_code_delete_items_bound(
+    message: str,
+    items: Any,
+    context: Any,
+) -> bool:
+    """Authorize AI-planned dictionary Delete items grounded by same-turn server lookup."""
+    if not isinstance(items, list) or not items:
+        return False
+    source = trusted_mutation_source(message or "")
+    if not source or _QUESTION_RE.search(source) or _NEGATIVE_MODAL_RE.search(source):
+        return False
+    if not _DELETE_VERB_RE.search(source):
+        return False
+    trusted_types = getattr(context, "trusted_phrase_types_by_key", None) or {}
+    for raw in items:
+        if not isinstance(raw, dict):
+            return False
+        action = str(raw.get("action") or "Create").strip()
+        word = str(raw.get("word") or "").strip()
+        code = str(raw.get("code") or "").strip().lower()
+        phrase_type = str(raw.get("type") or "").strip()
+        if action != "Delete" or not word or not code or phrase_type not in _PHRASE_TYPES:
+            return False
+        live_types = trusted_types.get((word, code), frozenset())
+        if phrase_type not in live_types:
+            return False
+        if not (_contains_exact_target(source, code) or _contains_exact_target(source, word)):
+            return False
+        if _is_word_protected(source, word):
+            return False
+    return True
+
+
 def cross_category_move_items_bound(
     message: str,
     items: Any,
@@ -5942,6 +6117,10 @@ def _validate_current_message_binding(
             )
     if tool_name == "keytao_batch_remove_draft_items":
         ids = arguments.get("ids")
+        if _draft_clear_ids_bound(message, ids, trusted_draft_items) or _draft_keep_only_ids_bound(
+            message, ids, trusted_draft_items,
+        ):
+            return None
         missing_ids = [
             str(item) for item in ids or []
             if not (
@@ -5964,7 +6143,7 @@ def _validate_current_message_binding(
                 )
             )
         ] if isinstance(ids, list) else ["(missing ids)"]
-        if missing_ids or not re.search(r"(?:删除|删掉|移除|只保留|仅保留)", message):
+        if missing_ids or not re.search(r"(?:删除|删掉|移除|只保留|仅保留|只留|清空|清理|清掉|清除|删空)", message):
             return policy_block(
                 BLOCK_REASON_BINDING_INCOMPLETE,
                 f"{POLICY_BLOCK_TEMPLATE_PREFIX}批量删除 ID 未全部出现在用户本轮原始文字中。",
@@ -6187,6 +6366,12 @@ def _validate_current_message_binding(
         cross_category_move_is_bound = cross_category_move_items_bound(
             message, items, context,
         )
+        replace_char_is_bound = replace_char_change_items_bound(
+            message, items, context,
+        )
+        dictionary_code_delete_is_bound = dictionary_code_delete_items_bound(
+            message, items, context,
+        )
         if replace_at_code is not None:
             trusted_type = ToolExecutor._trusted_phrase_type(
                 context,
@@ -6254,9 +6439,16 @@ def _validate_current_message_binding(
             delete_word = str(delete_item.get("word") or "").strip()
             delete_code = str(delete_item.get("code") or "").strip().lower()
             delete_type = str(delete_item.get("type") or "").strip()
-            lookup_codes = trusted_word_lookup_codes.get(
-                dictionary_delete.word,
-                frozenset(),
+            lookup_codes = set(
+                trusted_word_lookup_codes.get(
+                    dictionary_delete.word,
+                    frozenset(),
+                )
+            )
+            lookup_codes.update(
+                known_code
+                for (known_word, known_code) in (context.trusted_phrase_types_by_key or {})
+                if known_word == dictionary_delete.word
             )
             trusted_type = ToolExecutor._trusted_phrase_type(
                 context,
@@ -6342,9 +6534,11 @@ def _validate_current_message_binding(
             if (
                 pending_batch_is_bound
                 or dictionary_delete_is_bound
+                or dictionary_code_delete_is_bound
                 or dictionary_recode_is_bound
                 or replace_at_code_is_bound
                 or cross_category_move_is_bound
+                or replace_char_is_bound
                 or _code_word_changes_match(code_word_changes, items, context)
             )
             else items

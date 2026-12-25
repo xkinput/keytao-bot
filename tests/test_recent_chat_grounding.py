@@ -53,6 +53,7 @@ class RecentChatGroundingTests(unittest.IsolatedAsyncioTestCase):
         with ExitStack() as stack:
             for context in replay.patches():
                 stack.enter_context(context)
+            stack.enter_context(patch.dict(os.environ, {"KEYTAO_AI_PRIMARY_ROUTING": "0"}))
             if env:
                 stack.enter_context(patch.dict(os.environ, env))
             if tool_override is not None:
@@ -839,7 +840,7 @@ class RecentChatGroundingTests(unittest.IsolatedAsyncioTestCase):
             patch.object(openai_chat, "WORD_QUERY_INTENT_MODEL", "offline-model"),
             patch.object(semantic_parser, "parse_operation", AsyncMock(return_value=parsed)) as parse,
             patch.object(chat_commands, "call_tool_function", lookup),
-            patch.object(openai_chat, "get_ai_response_core", AsyncMock(return_value="Offline fallback")) as generate,
+            patch.object(openai_chat, "get_ai_response_core", AsyncMock(return_value="「辫」的编码是 bbau（单字）。")) as generate,
             patch.object(openai_chat, "handle_pending_message_core", AsyncMock(return_value=None)) as pending,
             patch.object(openai_chat, "remember_conversation") as remember,
             patch.object(openai_chat, "schedule_memory_compaction"),
@@ -864,9 +865,11 @@ class RecentChatGroundingTests(unittest.IsolatedAsyncioTestCase):
             )
             self.assertEqual(response.status_code, 200, response.text)
             parse.assert_awaited_once()
-            generate.assert_not_awaited()
+            generate.assert_awaited_once()
+            self.assertIn("bbau", generate.await_args.args[4])
+            self.assertIn("单字（Single）", generate.await_args.args[4])
             pending.assert_not_awaited()
-            self.assertEqual(response.json()["reply"], "「辫」已在词库（bbau）。")
+            self.assertEqual(response.json()["reply"], "「辫」的编码是 bbau（单字）。")
             self.assertEqual(
                 [call.args for call in lookup.await_args_list],
                 [
@@ -882,6 +885,7 @@ class RecentChatGroundingTests(unittest.IsolatedAsyncioTestCase):
                 op="chat", operands=[], codes=[], frame="none",
             ))
             lookup.reset_mock()
+            generate.reset_mock()
             generate.return_value = "键道的规则挺直观，练熟字根会更顺手。"
             chat = client.post(
                 "/api/chat", json={"message": "键道简单", "session_id": "session-two"}, headers=headers,

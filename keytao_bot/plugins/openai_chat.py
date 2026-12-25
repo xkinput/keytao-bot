@@ -69,9 +69,15 @@ from ..harness.tools import (
 from ..utils.history_store import HistoryGenerationToken, get_history_store
 from ..utils import intent_gate as _intent_gate
 from ..utils.conversational_reply import enforce_conversational_reply
-from ..utils.dictionary_status import dictionary_status_reply
+from ..utils.dictionary_status import (
+    dictionary_status_reply,
+    parse_dictionary_status_topic,
+)
 from ..utils.qq_health import qq_health_reply
-from ..utils.phrase_history import phrase_history_reply
+from ..utils.phrase_history import (
+    parse_phrase_history_query,
+    phrase_history_reply,
+)
 from ..utils.draft_mutation_store import (
     get_default_draft_mutation_claim_store,
 )
@@ -4383,6 +4389,22 @@ _current_conversational_turn: ContextVar[Optional[Tuple[str, List[Dict]]]] = Con
 )
 
 
+def _ai_primary_routing_enabled() -> bool:
+    """Route user-facing features through the main AI whenever an LLM key is configured."""
+    if os.getenv("KEYTAO_AI_PRIMARY_ROUTING", "1").strip().lower() in {"0", "false", "no", "off"}:
+        return False
+    return bool(str(OPENAI_API_KEY or "").strip())
+
+
+def _is_ai_tool_read_query(message: str) -> bool:
+    """Return True for read queries that have dedicated AI tools (history, status, draft view)."""
+    return bool(
+        parse_phrase_history_query(message) is not None
+        or parse_dictionary_status_topic(message) is not None
+        or _chat_routing.parse_draft_view_command(message) is not None
+    )
+
+
 def _set_conversational_turn(message, history, intent, *, other_intents=(), query_words=()):
     """No-intent metadata alone cannot override positive query grammar."""
     _current_conversational_turn.set(None)
@@ -4391,6 +4413,7 @@ def _set_conversational_turn(message, history, intent, *, other_intents=(), quer
         and intent.intent == "none"
         and not any(item.intent != "none" or item.has_operation_intent is True for item in other_intents)
         and not query_words
+        and not _is_ai_tool_read_query(message)
         and not _authorization_grammar.is_orthography_question(message)
         and _chat_routing.is_conversational_text(_strip_command_message_prefixes(message))
         and not message_authorizes_mutation(message)
@@ -6862,13 +6885,14 @@ async def _stage_understand_operation_early(ctx: TurnContext) -> bool:
             return ctx.reply_reference.text if ctx.reply_reference.is_to_bot else ""
         return _chat_commands._get_latest_assistant_message(ctx.history if ctx.history is not None else get_history(ctx.conv_key))
 
+    ai_primary = _ai_primary_routing_enabled()
     read_reply = (
         (ctx.memory_context and _private_help_reply(ctx.message_text, ctx.memory_context.space_type))
-        or await phrase_history_reply(ctx.normalized_message_text, reference=phrase_reference)
-        or await dictionary_status_reply(ctx.normalized_message_text)
+        or (None if ai_primary else await phrase_history_reply(ctx.normalized_message_text, reference=phrase_reference))
+        or (None if ai_primary else await dictionary_status_reply(ctx.normalized_message_text))
         or qq_health_reply(ctx.normalized_message_text)
     )
-    if read_reply is None:
+    if read_reply is None and not ai_primary:
         draft_view = _chat_routing.parse_draft_view_command(ctx.normalized_message_text)
         if draft_view is not None:
             set_turn_flow("draft-op")
@@ -6980,6 +7004,7 @@ async def _stage_understand_operation_early(ctx: TurnContext) -> bool:
     if explicit_lookup_word:
         from ..harness.operation_request import OperationRequest
 
+        lookup_results: List[Dict[str, Any]] = []
         lookup_reply = await _handle_explicit_single_word_lookup(
             explicit_lookup_word,
             ctx.platform,
@@ -6987,6 +7012,7 @@ async def _stage_understand_operation_early(ctx: TurnContext) -> bool:
             ctx.conv_key,
             ctx.space_key,
             ctx.owner_label,
+            _lookup_results=lookup_results,
         )
         if lookup_reply is not None:
             ctx.operation_request = OperationRequest(
@@ -6998,6 +7024,24 @@ async def _stage_understand_operation_early(ctx: TurnContext) -> bool:
             ctx.simple_word_query_words = (explicit_lookup_word,)
             ctx.semantic_nonwrite_route = "query"
             ctx.operation_understood_early = True
+            has_live_phrases = any(entry.get("phrases") for entry in lookup_results)
+            if _ai_primary_routing_enabled() and has_live_phrases:
+                ctx.semantic_query_reply = str(lookup_reply)
+                ctx.semantic_query_lookup_codes = tuple(dict.fromkeys(
+                    str(phrase.get("code") or "").strip().lower()
+                    for entry in lookup_results
+                    for phrase in entry.get("phrases") or []
+                    if isinstance(phrase, dict) and str(phrase.get("code") or "").strip()
+                ))
+                ctx.semantic_query_context = _format_semantic_query_lookup_context(
+                    lookup_results, fallback_reply=str(lookup_reply),
+                )
+                ctx.semantic_query_fallback = _format_semantic_query_detail_fallback(lookup_results)
+                ctx.released_pending_turn = ctx.semantic_pending_released = True
+                for stage in RESPONSE_STAGES:
+                    if await stage(ctx):
+                        return True
+                return True
             ctx.response = _prepare_user_facing_reply(lookup_reply, ctx.memory_context)
             remember_conversation(ctx.conv_key, ctx.memory_context, ctx.normalized_message_text, ctx.response)
             await _finish_ai_chat_response(
@@ -7051,7 +7095,8 @@ async def _stage_understand_operation_early(ctx: TurnContext) -> bool:
         response = await _chat_commands.try_handle_advertised_shift(
             ctx.normalized_message_text, ctx.platform, ctx.user_id, ctx.conv_key,
             ctx.space_key, ctx.owner_label, reply_reference=ctx.reply_reference,
-            require_bound_operand=True, history=ctx.history if ctx.history is not None else get_history(ctx.conv_key),
+            require_bound_operand=True,
+            history=ctx.history if ctx.history is not None else (get_history(ctx.conv_key) if ctx.conv_key is not None else []),
         )
     if response is not None:
         ctx.operation_understood_early = True
@@ -8090,6 +8135,16 @@ async def _stage_understand_operation(ctx: TurnContext, *, previous=None) -> boo
             validated = replace(validated, op="help", frame="none")
             ctx.operation_request = validated
         if (
+            _ai_primary_routing_enabled()
+            and _is_ai_tool_read_query(message)
+            and not message_authorizes_mutation(message)
+        ):
+            # Let tool-backed read queries (phrase history, dictionary status, draft view)
+            # reach the main AI agent with full tool access instead of tools=None lookup.
+            ctx.released_pending_turn = ctx.semantic_pending_released = True
+            ctx.current_pending_record = current_record
+            return False
+        if (
             validated.op in {"query", "chat", "help"} & route_ops
             and nonwrite_decision
             and (
@@ -8168,7 +8223,11 @@ async def _stage_understand_operation(ctx: TurnContext, *, previous=None) -> boo
                     if not operands and not validated.code_scope
                     else ()
                 )
-                if validated.operands == (message,) and re.fullmatch(r"[a-z]{1,6}", message):
+                if (
+                    not _ai_primary_routing_enabled()
+                    and validated.operands == (message,)
+                    and re.fullmatch(r"[a-z]{1,6}", message)
+                ):
                     ctx.response = await _chat_commands._lookup_code_query_reply(message, ctx.platform, ctx.user_id)
                 elif code_targets and not ctx.response:
                     code_lookup_results: List[Dict[str, Any]] = []
@@ -8322,6 +8381,16 @@ async def _stage_understand_operation(ctx: TurnContext, *, previous=None) -> boo
                         or (operands and message.strip() == " ".join(operands))
                         or (operands and len(operands) < len(validated.operands))
                     )
+                has_live_lookup_phrases = any(entry.get("phrases") for entry in lookup_results)
+                if (
+                    _ai_primary_routing_enabled()
+                    and has_live_lookup_phrases
+                    and not missing_words
+                    and not inline_reading_map
+                ):
+                    direct_lookup_reply = False
+                    if not ctx.semantic_query_fallback:
+                        ctx.semantic_query_fallback = _format_semantic_query_detail_fallback(lookup_results)
                 if ctx.semantic_query_reply and direct_lookup_reply:
                     ctx.response = ServerBackedQueryReply(ctx.semantic_query_reply)
             for stage in RESPONSE_STAGES:
@@ -8480,6 +8549,20 @@ async def _stage_understand_operation(ctx: TurnContext, *, previous=None) -> boo
                 and _TARGET_CATEGORY_CLAUSE_RE.search(message) is not None
             ):
                 # Category-migration requests belong to the tool-using AI agent, not code-change fast paths.
+                return False
+            if (
+                _ai_primary_routing_enabled()
+                and validated.op in {
+                    "draft_view",
+                    "draft_clear",
+                    "draft_keep_only",
+                    "draft_recall",
+                    "batch_replace",
+                    "delete",
+                }
+            ):
+                # Hand migrated draft-management, batch character replacement, and delete intents
+                # to the main AI agent + ToolExecutor CAS preview pipeline.
                 return False
             if mixed_operations and _intent_gate.intent_gate(
                 message, current_record, validated, rule="G7.mixed_operations", outcome="veto",
@@ -10302,13 +10385,14 @@ async def _stage_handle_draft_management(ctx: TurnContext) -> bool:
             ctx.space_key,
             ctx.owner_label,
             ctx.generic_command_intent,
+            ai_primary=_ai_primary_routing_enabled(),
         )
     return False
 
 
 async def _stage_handle_replace_character(ctx: TurnContext) -> bool:
     """Production scenario: exact character replacement uses its dedicated state path."""
-    if getattr(ctx, "semantic_pending_released", False):
+    if getattr(ctx, "semantic_pending_released", False) or _ai_primary_routing_enabled():
         return False
     if ctx.response is None:
         ctx.response = await _try_handle_replace_char(
@@ -10371,6 +10455,8 @@ async def _stage_handle_simple_word_query(ctx: TurnContext) -> bool:
             )
             return True
     _preserve_pending_on_semantic_failure(ctx, record)
+    if _ai_primary_routing_enabled() and _is_ai_tool_read_query(ctx.normalized_message_text):
+        return False
     semantic_op = getattr(ctx.operation_request, "op", "")
     model_chat_or_help = bool(
         not ctx.semantic_failure

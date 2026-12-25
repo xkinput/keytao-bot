@@ -76,11 +76,23 @@ class DictionaryStatusTests(unittest.IsolatedAsyncioTestCase):
             self.assertIn(fact, reply)
         self.assertNotIn("private-looking prose", reply)
 
-    async def test_qq_routes_pending_status_without_the_model_or_draft_lookup(self):
+    async def test_qq_routes_pending_status_to_ai_when_enabled_and_falls_back_offline(self):
         message = "近期有多少待审草稿？"
+        # AI-primary default: let the main AI call keytao_dictionary_status directly.
+        ctx_ai = chat.TurnContext(bot=object(), event=object(), platform="qq", user_id="fixture-user",
+                                  normalized_message_text=message)
+        with patch.object(chat, "OPENAI_API_KEY", "offline-key"), patch.object(
+            chat, "enabled_semantic_routes", return_value=frozenset(),
+        ), patch.object(status, "_public_json") as read:
+            self.assertFalse(await chat._stage_understand_operation_early(ctx_ai))
+        read.assert_not_called()
+
+        # Offline fallback (OPENAI_API_KEY empty): deterministic reply still works.
         ctx = chat.TurnContext(bot=object(), event=object(), platform="qq", user_id="fixture-user",
                                normalized_message_text=message)
-        with patch.object(status, "_public_json", return_value={"pagination": {"total": 7}}) as read, patch.object(
+        with patch.object(chat, "OPENAI_API_KEY", ""), patch.object(
+            status, "_public_json", return_value={"pagination": {"total": 7}},
+        ) as read, patch.object(
             chat, "_finish_ai_chat_response", new_callable=AsyncMock,
         ) as deliver, patch.object(chat, "remember_conversation"):
             self.assertTrue(await chat._stage_understand_operation_early(ctx))

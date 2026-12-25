@@ -3,6 +3,7 @@
 from contextlib import ExitStack
 import copy
 import json
+import os
 import socket
 import tempfile
 import time
@@ -161,6 +162,7 @@ class RecallAndUndoRegressionTests(unittest.IsolatedAsyncioTestCase):
             for context in replay.patches():
                 stack.enter_context(context)
             stack.enter_context(patch.object(socket.socket, "connect", side_effect=AssertionError("Offline only")))
+            stack.enter_context(patch.dict(os.environ, {"KEYTAO_AI_PRIMARY_ROUTING": "0"}))
             completed_draft_undo.start_operation_turn(self.key)
             await replay.turn(
                 {"message": "取消", "to_me": True},
@@ -194,6 +196,7 @@ class RecallAndUndoRegressionTests(unittest.IsolatedAsyncioTestCase):
             for context in replay.patches():
                 stack.enter_context(context)
             stack.enter_context(patch.object(socket.socket, "connect", side_effect=AssertionError("Offline only")))
+            stack.enter_context(patch.dict(os.environ, {"KEYTAO_AI_PRIMARY_ROUTING": "0"}))
             completed_draft_undo.start_operation_turn(self.key)
             await replay.turn(
                 {"message": "撤销", "to_me": True},

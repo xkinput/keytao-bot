@@ -79,13 +79,27 @@ class PhraseHistoryTests(unittest.IsolatedAsyncioTestCase):
         for unverified in ("stale", "ignored remark", "hidden", "已发布"):
             self.assertNotIn(unverified, reply)
 
-    async def test_qq_followup_binds_only_to_one_word_in_the_bot_lookup_reply(self):
+    async def test_qq_followup_routes_to_ai_when_enabled_and_binds_offline_fallback(self):
         message = "这个词以前是什么码？"
+        # AI-primary default: let the main AI call keytao_phrase_history using quoted context.
+        ctx_ai = CHAT.TurnContext(bot=object(), event=object(), platform="qq", user_id="user",
+                                  normalized_message_text=message,
+                                  reply_reference=CHAT.ReplyReferenceInfo(is_reply=True, is_to_bot=True,
+                                      text="「吃席」已在词库（jjes）。"))
+        with patch.object(CHAT, "OPENAI_API_KEY", "offline-key"), patch.object(
+            CHAT, "enabled_semantic_routes", return_value=frozenset(),
+        ), patch.object(history, "keytao_phrase_history") as read:
+            self.assertFalse(await CHAT._stage_understand_operation_early(ctx_ai))
+        read.assert_not_called()
+
+        # Offline fallback (OPENAI_API_KEY empty): deterministic single-word binding still works.
         ctx = CHAT.TurnContext(bot=object(), event=object(), platform="qq", user_id="user",
                                normalized_message_text=message,
                                reply_reference=CHAT.ReplyReferenceInfo(is_reply=True, is_to_bot=True,
                                    text="「吃席」已在词库（jjes）。"))
-        with patch.object(history, "keytao_phrase_history", return_value={"summary": "公开履历"}) as read, patch.object(
+        with patch.object(CHAT, "OPENAI_API_KEY", ""), patch.object(
+            history, "keytao_phrase_history", return_value={"summary": "公开履历"},
+        ) as read, patch.object(
             CHAT, "_finish_ai_chat_response", new_callable=AsyncMock,
         ) as deliver, patch.object(CHAT, "remember_conversation"):
             self.assertTrue(await CHAT._stage_understand_operation_early(ctx))

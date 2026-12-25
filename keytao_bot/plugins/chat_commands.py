@@ -12858,11 +12858,19 @@ async def _try_handle_draft_management_command(
     space_key: Optional[Tuple[str, str]] = None,
     owner_label: str = "",
     command_intent: Optional[MessageCommandIntent] = None,
+    *,
+    ai_primary: bool = False,
 ) -> Optional[str]:
     conv_key = normalize_conversation_key((platform, user_id), space_key)
     previous = conversation_state_store.get_record(conv_key)
     response = await _try_handle_draft_management_command_core(
-        message_text, platform, user_id, space_key, owner_label, command_intent,
+        message_text,
+        platform,
+        user_id,
+        space_key,
+        owner_label,
+        command_intent,
+        ai_primary=ai_primary,
     )
     return _announce_replaced_submit(previous, conv_key, response)
 
@@ -12874,6 +12882,8 @@ async def _try_handle_draft_management_command_core(
     space_key: Optional[Tuple[str, str]] = None,
     owner_label: str = "",
     command_intent: Optional[MessageCommandIntent] = None,
+    *,
+    ai_primary: bool = False,
 ) -> Optional[str]:
     from ..utils.same_code_reorder import try_handle_same_code_reorder
     reorder_reply = await try_handle_same_code_reorder(
@@ -12938,16 +12948,17 @@ async def _try_handle_draft_management_command_core(
     if response is not None:
         return response
 
-    response = await _try_handle_dictionary_delete_command(
-        message_text,
-        command_intent,
-        platform,
-        user_id,
-        space_key,
-        owner_label,
-    )
-    if response is not None:
-        return response
+    if not ai_primary:
+        response = await _try_handle_dictionary_delete_command(
+            message_text,
+            command_intent,
+            platform,
+            user_id,
+            space_key,
+            owner_label,
+        )
+        if response is not None:
+            return response
 
     response = await _try_handle_entry_move_plan_command(
         message_text,
@@ -13015,27 +13026,28 @@ async def _try_handle_draft_management_command_core(
     if response is not None:
         return response
 
-    response = await _try_handle_draft_recall_command(
-        message_text,
-        command_intent,
-        platform,
-        user_id,
-        space_key,
-        owner_label,
-    )
-    if response is not None:
-        return response
+    if not ai_primary:
+        response = await _try_handle_draft_recall_command(
+            message_text,
+            command_intent,
+            platform,
+            user_id,
+            space_key,
+            owner_label,
+        )
+        if response is not None:
+            return response
 
-    response = await _try_handle_draft_clear_command(
-        message_text,
-        command_intent,
-        platform,
-        user_id,
-        space_key,
-        owner_label,
-    )
-    if response is not None:
-        return response
+        response = await _try_handle_draft_clear_command(
+            message_text,
+            command_intent,
+            platform,
+            user_id,
+            space_key,
+            owner_label,
+        )
+        if response is not None:
+            return response
 
     response = await _try_handle_draft_submit_command(
         command_intent if _is_explicit_draft_submit_request(message_text) else MessageCommandIntent(),
@@ -13046,6 +13058,9 @@ async def _try_handle_draft_management_command_core(
     )
     if response is not None:
         return response
+
+    if ai_primary:
+        return None
 
     response = await _try_handle_keep_only_draft_items_command(
         message_text,

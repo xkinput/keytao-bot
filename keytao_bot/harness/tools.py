@@ -905,7 +905,10 @@ from .authorization_grammar import (
     _parse_complete_add_clause,
     _multi_add_authorization_contract,
     authorized_multi_add_items,
+    _DRAFT_BATCH_REMOVE_VERB_RE,
     cross_category_move_items_bound,
+    dictionary_code_delete_items_bound,
+    replace_char_change_items_bound,
     _multi_add_items_match_authorized_set,
     _PositionalDestination,
     _PositionalCreateBinding,
@@ -2296,7 +2299,10 @@ class ToolExecutor:
                 return binding_error
         if tool_name == "keytao_batch_remove_draft_items" and message:
             ids = arguments.get("ids")
-            if isinstance(ids, list) and len(ids) > 3 and not _DELETE_INTENT_RE.search(message):
+            if isinstance(ids, list) and len(ids) > 3 and not (
+                _DELETE_INTENT_RE.search(message)
+                or _DRAFT_BATCH_REMOVE_VERB_RE.search(message)
+            ):
                 return {
                     "success": False,
                     "policyBlocked": True,
