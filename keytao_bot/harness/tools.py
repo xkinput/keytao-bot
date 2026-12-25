@@ -2189,10 +2189,13 @@ class ToolExecutor:
         dictionary_delete = (
             parse_dictionary_delete_command(message) if message else None
         )
-        if dictionary_delete is not None and tool_name in {
-            "keytao_create_phrase",
-            "keytao_shift_phrase_code",
-        }:
+        if dictionary_delete is not None and (
+            tool_name == "keytao_shift_phrase_code"
+            or (
+                tool_name == "keytao_create_phrase"
+                and str(arguments.get("action") or "Create").strip() != "Delete"
+            )
+        ):
             selected_action = (
                 "新增" if tool_name == "keytao_create_phrase" else "改码"
             )

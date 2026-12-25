@@ -6155,6 +6155,11 @@ def _validate_current_message_binding(
         code = str(arguments.get("code") or "").strip()
         action = str(arguments.get("action") or "Create")
         old_word = str(arguments.get("old_word") or "").strip()
+        if (
+            (action == "Change" and replace_char_change_items_bound(message, [arguments], context))
+            or (action == "Delete" and dictionary_code_delete_items_bound(message, [arguments], context))
+        ):
+            return None
         binding_message, _marker_found = (
             _normalize_positional_same_code_markers(message)
         )

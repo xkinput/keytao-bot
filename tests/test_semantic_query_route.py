@@ -1768,6 +1768,12 @@ class SemanticQueryRouteTests(unittest.IsolatedAsyncioTestCase):
             ("删除 gxfbi", "keytao_batch_add_to_draft", {
                 "items": [{"action": "Delete", "word": "光追", "code": "gxfbi", "type": "Supplement"}],
             }, lookup_ctx),
+            ("把 光追 gxfbi 里的追改成锥", "keytao_create_phrase", {
+                "action": "Change", "old_word": "光追", "word": "光锥", "code": "gxfbi", "type": "Supplement",
+            }, lookup_ctx),
+            ("删除词库里的 光追 gxfbi", "keytao_create_phrase", {
+                "action": "Delete", "word": "光追", "code": "gxfbi", "type": "Supplement",
+            }, lookup_ctx),
         ):
             with self.subTest(pos_tool=tool, msg=msg):
                 res = json.loads(await executor.call(
