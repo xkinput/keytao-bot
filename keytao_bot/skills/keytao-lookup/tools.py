@@ -905,9 +905,9 @@ TOOLS = [
         "function": {
             "name": "keytao_dictionary_status",
             "description": (
-                "实时查询键道词库公开动态，回答近期更新、方案包、Git 同步或待审数量时必须调用。"
-                "overview=概况，updates=近期同步记录及最新发布，sync=最近同步及关联批次，"
-                "pending=当前已提交待审的公开批次总数。按 summary 引用日期、状态和链接，"
+                "实时查询键道词库公开动态与 KeyTao 最新版本，回答最新版、版本号、方案包、客户端版本、近期更新、Git 同步或待审数量时必须调用。"
+                "release=KeyTao 方案包及 App 客户端最新版本与下载链接，overview=概况，updates=近期同步记录及最新发布，"
+                "sync=最近同步及关联批次，pending=当前已提交待审的公开批次总数。按 summary 引用日期、状态和链接，"
                 "区分批次提案统计、同步完成与方案包发布。"
             ),
             "parameters": {

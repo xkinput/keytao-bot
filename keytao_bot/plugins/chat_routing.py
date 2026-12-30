@@ -3470,6 +3470,8 @@ async def _classify_message_command_intent(
         or parse_parenthesised_readings(message_text)
     ):
         return MessageCommandIntent()
+    if pending_state is None and re.search(r"https?://\S+", command_source, re.I):
+        return MessageCommandIntent(intent="none", has_operation_intent=True)
     if not OPENAI_API_KEY or not AsyncOpenAI:
         logger.warning("Command intent model unavailable; falling through to main AI flow")
         return MessageCommandIntent()

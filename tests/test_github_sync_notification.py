@@ -9,6 +9,7 @@ assert SPEC and SPEC.loader
 MODULE = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(MODULE)
 build_github_sync_notification = MODULE.build_github_sync_notification
+build_manual_release_notification = MODULE.build_manual_release_notification
 
 
 class GithubSyncNotificationTest(unittest.TestCase):
@@ -67,6 +68,37 @@ class GithubSyncNotificationTest(unittest.TestCase):
         self.assertIn("Release：v1.3.5", result)
         self.assertNotIn("本次更新：", result)
         self.assertIn("本次触发时待同步批次：28 个", result)
+
+    def test_formats_manual_release_notification(self) -> None:
+        result = build_manual_release_notification({
+            "tagName": "v1.4.11",
+            "releaseUrl": "https://github.com/xkinput/KeyTao/releases/tag/v1.4.11",
+            "message": "修复双拼提示与词库同步",
+            "commits": [f"feat: change {i}" for i in range(10)],
+            "contributors": ["Rea", "GarthTB"],
+        })
+
+        self.assertIn("KeyTao 新版本 v1.4.11 已发布！", result)
+        self.assertIn("发布说明：https://github.com/xkinput/KeyTao/releases/tag/v1.4.11", result)
+        self.assertIn("版本说明：修复双拼提示与词库同步", result)
+        self.assertIn("• feat: change 0", result)
+        self.assertIn("• feat: change 7", result)
+        self.assertNotIn("• feat: change 8", result)
+        self.assertIn("其余 2 条更新详见发布页", result)
+        self.assertIn("本次参与贡献（2 位）：", result)
+        self.assertIn("Rea、GarthTB", result)
+        self.assertIn("keytao-v1.4.11.zip", result)
+        self.assertIn("https://keytao.rea.ink/install", result)
+
+    def test_manual_release_hides_default_release_message(self) -> None:
+        result = build_manual_release_notification({
+            "tagName": "v1.4.11",
+            "message": "Release v1.4.11",
+        })
+
+        self.assertIn("KeyTao 新版本 v1.4.11 已发布！", result)
+        self.assertNotIn("版本说明：", result)
+        self.assertIn("https://github.com/xkinput/KeyTao/releases/tag/v1.4.11", result)
 
 
 if __name__ == "__main__":

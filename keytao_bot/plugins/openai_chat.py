@@ -4437,7 +4437,7 @@ _COMMONNESS_READ_QUERY_RE = re.compile(
 
 
 def _is_ai_tool_read_query(message: str) -> bool:
-    """Return True for read queries that have dedicated AI tools (history, status, draft view, commonness)."""
+    """Return True for read queries that have dedicated AI tools (history, status, draft view, commonness, URLs)."""
     from ..utils.commonness_query import parse_commonness_query
 
     return bool(
@@ -4446,6 +4446,7 @@ def _is_ai_tool_read_query(message: str) -> bool:
         or _chat_routing.parse_draft_view_command(message) is not None
         or parse_commonness_query(message) is not None
         or _COMMONNESS_READ_QUERY_RE.search(str(message or "")) is not None
+        or re.search(r"https?://\S+", str(message or ""), re.I) is not None
     )
 
 

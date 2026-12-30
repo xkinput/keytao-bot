@@ -1,11 +1,12 @@
 """
-Web API plugin — exposes HTTP endpoints for the Live2D chat frontend.
+Web API plugin — exposes HTTP endpoints for the Live2D chat frontend and keytao-next.
 
 Routes:
   POST /api/chat          — send a message, get AI reply
   POST /api/keytao/batches/review — run LLM-backed KeyTao batch review
   POST /api/keytao/commonness-order — rank draft editor chains offline
   POST /api/keytao/pronunciation — infer a meaning-backed pronunciation
+  POST /api/keytao/releases/notify — broadcast a published KeyTao release to QQ groups
   DELETE /api/chat/history — clear session history
 
 Auth: Bearer token via WEB_API_KEY, plus a signed identity for logged-in users.
@@ -35,7 +36,9 @@ from .openai_chat import (
     memory_store,
 )
 from ..harness.conversation import ConversationAddress
+from ..utils import group_notify
 from ..utils import keytao_batch_review as batch_review
+from ..utils.github_sync_notification import build_manual_release_notification
 from ..utils.keytao_batch_review import review_keytao_batch_with_llm
 from ..utils.keytao_review import (
     SEMANTIC_PRONUNCIATION_GATE,
@@ -198,6 +201,44 @@ class KeyTaoPronunciationRequest(BaseModel):
         max_length=12,
         pattern=r"^[\u3400-\u9fff]+$",
     )
+
+
+class KeyTaoReleaseNotifyRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    tagName: str = Field(
+        min_length=2,
+        max_length=64,
+        pattern=r"^v\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$",
+    )
+    previousTag: Optional[str] = Field(default=None, max_length=64)
+    releaseUrl: Optional[str] = Field(default=None, max_length=300)
+    message: Optional[str] = Field(default=None, max_length=500)
+    commits: list[str] = Field(default_factory=list, max_length=30)
+    contributors: list[str] = Field(default_factory=list, max_length=50)
+    operator: Optional[str] = Field(default=None, max_length=80)
+    source: Literal["manual_tag", "auto_sync"] = "manual_tag"
+
+    @field_validator("releaseUrl")
+    @classmethod
+    def check_release_url(cls, value: Optional[str]) -> Optional[str]:
+        if value is None:
+            return None
+        cleaned = value.strip()
+        if not cleaned:
+            return None
+        if not cleaned.startswith("https://github.com/xkinput/KeyTao/releases/"):
+            raise ValueError("releaseUrl must point to xkinput/KeyTao GitHub Releases")
+        return cleaned
+
+
+def _notify_group_ids_from_config() -> list[str]:
+    raw = (
+        getattr(config, "keytao_sync_notify_group_ids", None)
+        or getattr(config, "KEYTAO_SYNC_NOTIFY_GROUP_IDS", None)
+        or os.getenv("KEYTAO_SYNC_NOTIFY_GROUP_IDS", "")
+    )
+    return group_notify.parse_group_ids(raw)
 
 
 def _delivery_claims_var():
@@ -402,6 +443,48 @@ try:
         finally:
             SEMANTIC_PRONUNCIATION_GATE.release()
 
+    @_app.post("/api/keytao/releases/notify")
+    async def keytao_release_notify(
+        request: KeyTaoReleaseNotifyRequest,
+        authorization: Optional[str] = Header(None),
+    ) -> dict:
+        _check_auth(authorization)
+        group_ids = _notify_group_ids_from_config()
+        if not group_ids:
+            logger.warning("[release_notify] KEYTAO_SYNC_NOTIFY_GROUP_IDS is empty, skip group notification")
+            return {
+                "success": False,
+                "skipped": True,
+                "reason": "未配置通知群（KEYTAO_SYNC_NOTIFY_GROUP_IDS 为空）",
+                "tagName": request.tagName,
+                "sent": [],
+                "failed": [],
+                "chunks": 0,
+            }
+
+        text = build_manual_release_notification(request.model_dump(exclude_none=True))
+        result = await group_notify.send_group_notification(
+            text,
+            group_ids,
+            log_prefix="[release_notify]",
+        )
+        sent = result.get("sent", [])
+        failed = result.get("failed", [])
+        chunks = result.get("chunks", 0)
+        if not sent:
+            raise HTTPException(
+                status_code=503,
+                detail="QQ 机器人未连接或群消息发送失败",
+            )
+        return {
+            "success": True,
+            "skipped": False,
+            "tagName": request.tagName,
+            "sent": sent,
+            "failed": failed,
+            "chunks": chunks,
+        }
+
     @_app.delete("/api/chat/history")
     async def clear_history(
         request: HistoryClearRequest,
@@ -447,7 +530,8 @@ try:
 
     logger.info(
         f"web_api: routes registered  POST /api/chat  POST /api/keytao/batches/review  "
-        f"POST /api/keytao/commonness-order  POST /api/keytao/pronunciation  DELETE /api/chat/history  "
+        f"POST /api/keytao/commonness-order  POST /api/keytao/pronunciation  "
+        f"POST /api/keytao/releases/notify  DELETE /api/chat/history  "
         f"(auth={'enabled' if WEB_API_KEY else 'disabled'})"
     )
 

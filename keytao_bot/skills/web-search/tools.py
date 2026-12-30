@@ -1032,11 +1032,20 @@ def _github_api_target(url: str) -> Tuple[str, str]:
         return prefix, "repo"
     if len(segments) >= 4 and segments[2] == "issues" and segments[3].isdigit():
         return f"{prefix}/issues/{segments[3]}", "issue"
+    if len(segments) >= 4 and segments[2] == "pull" and segments[3].isdigit():
+        return f"{prefix}/pulls/{segments[3]}", "pull"
+    if len(segments) >= 5 and segments[2] == "releases" and segments[3] == "tag":
+        tag = "/".join(segments[4:])
+        return f"{prefix}/releases/tags/{quote(tag, safe='')}", "release"
+    if len(segments) == 4 and segments[2] == "releases" and segments[3] == "latest":
+        return f"{prefix}/releases/latest", "release"
+    if len(segments) == 3 and segments[2] == "releases":
+        return f"{prefix}/releases?per_page=5", "releases"
     if len(segments) >= 5 and segments[2] in {"blob", "tree"}:
         ref = segments[3]
         path = "/".join(segments[4:])
         return f"{prefix}/contents/{quote(path, safe='/')}?ref={quote(ref, safe='')}", "file"
-    raise EmptyBackendResult("GitHub URL 不是仓库、文件、README 或 issue 形态")
+    raise EmptyBackendResult("GitHub URL 不是仓库、文件、README、issue、PR 或 release 形态")
 
 
 def _decode_github_content(payload: Dict[str, Any]) -> str:
@@ -1051,6 +1060,16 @@ def _decode_github_content(payload: Dict[str, Any]) -> str:
 
 def _render_github_payload(payload: Any, shape: str, max_chars: int) -> Tuple[str, str, str]:
     if isinstance(payload, list):
+        if shape == "releases":
+            rows = []
+            for item in payload[:10]:
+                if not isinstance(item, dict):
+                    continue
+                tag = str(item.get("tag_name") or item.get("name") or "").strip()
+                published = str(item.get("published_at") or "").strip()
+                url = str(item.get("html_url") or "").strip()
+                rows.append(" | ".join(part for part in (tag, published, url) if part))
+            return "GitHub releases", "", "\n".join(rows)[:max_chars]
         rows = [
             f"{item.get('type', 'item')}: {item.get('name', '')} {item.get('html_url', '')}".strip()
             for item in payload[:100]
@@ -1060,6 +1079,25 @@ def _render_github_payload(payload: Any, shape: str, max_chars: int) -> Tuple[st
         return "GitHub directory", "", text[:max_chars]
     if not isinstance(payload, dict):
         return "", "", ""
+    if shape == "release" or (payload.get("tag_name") and "assets" in payload):
+        tag = str(payload.get("tag_name") or "")
+        name = str(payload.get("name") or tag or "GitHub release")
+        assets = payload.get("assets") if isinstance(payload.get("assets"), list) else []
+        asset_lines = [
+            f"- {item.get('name', '')}: {item.get('browser_download_url', '')}".strip()
+            for item in assets[:10]
+            if isinstance(item, dict) and item.get("name")
+        ]
+        lines = [
+            f"Tag: {tag}" if tag else "",
+            f"Published: {payload.get('published_at')}" if payload.get("published_at") else "",
+            "Prerelease: true" if payload.get("prerelease") else "",
+            str(payload.get("body") or "").strip(),
+            "Assets:\n" + "\n".join(asset_lines) if asset_lines else "",
+            str(payload.get("html_url") or ""),
+        ]
+        text = "\n".join(part for part in lines if part)
+        return name, f"Release {tag}".strip(), text[:max_chars]
     if shape == "repo" or payload.get("full_name"):
         title = str(payload.get("full_name") or payload.get("name") or "")
         description = str(payload.get("description") or "")
@@ -1072,6 +1110,26 @@ def _render_github_payload(payload: Any, shape: str, max_chars: int) -> Tuple[st
             str(payload.get("html_url") or ""),
         ]))
         return title, description[:360], text[:max_chars]
+    if shape == "pull":
+        title = f"PR #{payload.get('number')} {payload.get('title', '')}".strip()
+        state = "merged" if payload.get("merged_at") else str(payload.get("state") or "")
+        user = payload.get("user") if isinstance(payload.get("user"), dict) else {}
+        stats_parts = [
+            f"commits={payload.get('commits')}" if payload.get("commits") is not None else "",
+            f"changed_files={payload.get('changed_files')}" if payload.get("changed_files") is not None else "",
+            f"+{payload.get('additions')}/-{payload.get('deletions')}"
+            if payload.get("additions") is not None and payload.get("deletions") is not None else "",
+        ]
+        stats_line = ", ".join(part for part in stats_parts if part)
+        text = "\n".join(filter(None, [
+            f"State: {state}" if state else "",
+            f"Author: {user.get('login')}" if user.get("login") else "",
+            f"Merged: {payload.get('merged_at')}" if payload.get("merged_at") else "",
+            f"Stats: {stats_line}" if stats_line else "",
+            str(payload.get("body") or "").strip(),
+            str(payload.get("html_url") or ""),
+        ]))
+        return title, "", text[:max_chars]
     if shape == "issue" or (payload.get("number") is not None and payload.get("title")):
         title = f"#{payload.get('number')} {payload.get('title', '')}".strip()
         labels = payload.get("labels") if isinstance(payload.get("labels"), list) else []
