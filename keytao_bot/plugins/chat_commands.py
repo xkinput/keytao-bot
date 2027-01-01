@@ -685,13 +685,18 @@ def _protected_eviction_response(
         and assessment.get("occupantWord") in occupants
         and assessment.get("occupantCode") == code
     )
+    tail = (
+        "改用空码可直接发送上述空码，或回复「取消」。"
+        if available_codes
+        else "回复「取消」。"
+    )
     return (
         "、".join(f"「{word}」" for word in occupants)
         + f"不弱于「{state.word}」，{code} 保留原位，未写入。\n"
         + (comparisons + "\n" if comparisons else "")
         + (f"候选空码：{'、'.join(available_codes)}。\n" if available_codes else "")
         + ("要顶替回复：\n" + suggestions + "\n" if suggestions else "")
-        + "回复「取消」。"
+        + tail
     )
 
 
@@ -3672,10 +3677,27 @@ async def _prepare_multi_word_query(
     exclude_existing_words: bool = False,
 ) -> str:
     """Collect the single-word pipeline into one durable candidate capability."""
-    if len(words) == 1 and not (preserve_pending or explicit_add or reading_requests or query_other_blocks):
-        return await _try_handle_simple_single_word_query(
-            words[0], platform, user_id, conv_key, space_key, owner_label, _literal_word=True,
+    if len(words) == 1 and not (explicit_add or reading_requests or query_other_blocks):
+        if not preserve_pending:
+            return await _try_handle_simple_single_word_query(
+                words[0], platform, user_id, conv_key, space_key, owner_label, _literal_word=True,
+            )
+        target_key = conv_key or (
+            current_memory_context.get().conversation_address
+            if current_memory_context.get() is not None
+            else ConversationAddress.private(platform, user_id)
         )
+        preserved_record = _active_preserved_card_record(target_key, space_key)
+        if (
+            preserved_record is not None
+            and not preserved_record.execution_id
+            and isinstance(preserved_record.state, PendingAddWord)
+            and preserved_record.state.word == words[0]
+        ):
+            return await _try_handle_simple_single_word_query(
+                words[0], platform, user_id, conv_key, space_key, owner_label,
+                _literal_word=True, preserve_pending=True,
+            )
     if len(words) > _MAX_BARE_MULTI_WORD_QUERY_ITEMS:
         return f"一次最多查询 {_MAX_BARE_MULTI_WORD_QUERY_ITEMS} 个词，请拆分后重新发送。"
     previous_scopes = (
@@ -4397,14 +4419,29 @@ async def _try_handle_simple_single_word_query(
                 if current_memory_context.get() is not None
                 else ConversationAddress.private(platform, user_id)
             )
-            if preserve_pending:
+            preserved_record = (
+                _active_preserved_card_record(target_key, space_key)
+                if preserve_pending
+                else None
+            )
+            same_word_live_card = bool(
+                preserve_pending
+                and not query_only
+                and not explicit_add_word
+                and preserved_record is not None
+                and not preserved_record.execution_id
+                and isinstance(preserved_record.state, PendingAddWord)
+                and preserved_record.state.word == pending.word
+                and preserved_record.state.server_candidates == pending.server_candidates
+                and preserved_record.state.recommended_code == pending.recommended_code
+            )
+            if preserve_pending and not same_word_live_card:
                 response = _render_pending_preserving_lookup(
                     pending.word, pending.recommended_code, pending.server_candidates,
                     pending.server_occupied_words,
                     pending.server_ordering_assessments,
                     reviewed_prompt=reviewed_prompt,
                 )
-                preserved_record = _active_preserved_card_record(target_key, space_key)
                 if not explicit_add_word and preserved_record is not None:
                     record_preserved_readonly_lookup(
                         target_key,
@@ -4417,21 +4454,7 @@ async def _try_handle_simple_single_word_query(
                 if include_char_split:
                     response = await _append_single_char_query_split(response, word, platform, user_id)
                 return ServerBackedQueryReply(response)
-            if explicit_add_word and not _void_card_for_new_add(target_key, (word,)):
-                return "原候选无法安全释放，本次未执行。"
-            # Every displayed candidate selector is an executable contract.
-            # Persist the exact shared inventory before rendering any form of
-            # it, including a plain lexical lookup.
-            if not conversation_state_store.set(
-                target_key,
-                pending,
-                space_key=space_key,
-                owner_label=owner_label,
-            ):
-                return (
-                    f"「{word}」的候选编码暂时无法保存，请重新查询后再选择。"
-                )
-            if not explicit_add_word:
+            if same_word_live_card:
                 read_only_candidates = render_server_backed_single_word_lookup(
                     pending.word,
                     pending.recommended_code,
@@ -4444,9 +4467,37 @@ async def _try_handle_simple_single_word_query(
                 reviewed_prompt = ServerBackedQueryReply(prepend_pending_word_reminders(
                     read_only_candidates, pending_items, words=(word,),
                 ))
-                if not reviewed_prompt:
-                    conversation_state_store.delete(target_key)
-                    raise ValueError("persisted candidate inventory could not be rendered")
+            else:
+                if explicit_add_word and not _void_card_for_new_add(target_key, (word,)):
+                    return "原候选无法安全释放，本次未执行。"
+                # Every displayed candidate selector is an executable contract.
+                # Persist the exact shared inventory before rendering any form of
+                # it, including a plain lexical lookup.
+                if not conversation_state_store.set(
+                    target_key,
+                    pending,
+                    space_key=space_key,
+                    owner_label=owner_label,
+                ):
+                    return (
+                        f"「{word}」的候选编码暂时无法保存，请重新查询后再选择。"
+                    )
+                if not explicit_add_word:
+                    read_only_candidates = render_server_backed_single_word_lookup(
+                        pending.word,
+                        pending.recommended_code,
+                        pending.server_candidates,
+                        pending.server_occupied_words,
+                        ordering_assessments=pending.server_ordering_assessments,
+                        reviewed_prompt=reviewed_prompt,
+                        actionable_controls=True,
+                    )
+                    reviewed_prompt = ServerBackedQueryReply(prepend_pending_word_reminders(
+                        read_only_candidates, pending_items, words=(word,),
+                    ))
+                    if not reviewed_prompt:
+                        conversation_state_store.delete(target_key)
+                        raise ValueError("persisted candidate inventory could not be rendered")
         if _prepared_binding_notices is not None:
             _prepared_binding_notices.append(True)
             return reviewed_prompt

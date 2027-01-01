@@ -2509,6 +2509,7 @@ def _pending_card_text(record: PendingStateRecord, history: Optional[List[Dict[s
     if card and (
         not advertised_reply_contract(card).requires_live_state
         or _guard_unverified_operation_claim(card, [], None) is not None
+        or (isinstance(record.state, PendingAddWord) and "保留原位，未写入。" in card)
     ):
         card = ""
     card = card or (
@@ -2640,7 +2641,12 @@ def _reply_carries_live_candidate_state(
     record: Optional[PendingStateRecord],
 ) -> bool:
     """Recognize a candidate display whose live affordance trailer was removed."""
-    if record is None or record.execution_id or not _reply_copy.has_candidate_card(response):
+    if (
+        record is None
+        or record.execution_id
+        or "保留原位，未写入。" in str(response or "")
+        or not _reply_copy.has_candidate_card(response)
+    ):
         return False
     state = record.state
     if (
@@ -6637,7 +6643,7 @@ async def _try_stale_displacement_reply(ctx: TurnContext) -> bool:
             candidate = _parse_pending_add_word(quoted)
             compared_word = _reply_copy.protected_occupant_comparison_word(quoted, occupant)
             word = (candidate.word if candidate else advertised_single_word_lookup_word(quoted))
-            if not word and compared_word:
+            if (not word or word == occupant) and compared_word:
                 word = compared_word
             if word and word != occupant:
                 occupied_codes = {

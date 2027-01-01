@@ -209,12 +209,18 @@ def parse_explicit_code_request(message: str, word: str):
     )
     if match is None:
         return None
-    if match.group("code").isdigit() and not re.match(
+    code = match.group("code")
+    if (
+        re.search(rf"[{HAN_CHAR_CLASS}]", code) is not None
+        or re.search(r"[A-Za-z0-9]", code) is None
+    ):
+        return None
+    if code.isdigit() and not re.match(
         rf"(?:(?:加入|添加|新增|补充|追加|加)\s*编码|再\s*加\s*(?:一个\s*)?|添加\s+{re.escape(word)}\s+)",
         message.strip(),
     ):
         return None
-    return ExplicitCodeRequest(match.group("code"), bool(match.group("submit")), force=forced)
+    return ExplicitCodeRequest(code, bool(match.group("submit")), force=forced)
 
 
 def readings_match(left: str, right: str) -> bool:

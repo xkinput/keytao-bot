@@ -1108,6 +1108,15 @@ def _faithful_remediation_command(
     return ""
 
 
+_NON_EVICT_ADD_REPLY_RE = re.compile(
+    r"^(?:加入|添加|新增|补充|追加)(?:\s*(?P<submit>并提交))?"
+    r"[\s，,、；;]*"
+    r"(?:不|不要|别)(?:再)?(?:顶替|顶掉|挤掉|顺延|替换|挪开)"
+    r"(?:[\s，,]*(?:已有词|原词|其他词条?))?"
+    r"[。.!！]*$"
+)
+
+
 def _pending_assent_rejection_response(
     state: PendingState,
     message_text: str,
@@ -1119,9 +1128,10 @@ def _pending_assent_rejection_response(
     if complete_add is not None and isinstance(state, PendingAddWord) and not state.pronunciation_codes:
         return None
     if isinstance(state, PendingAddWord):
-        explicit = parse_explicit_code_request(
-            _strip_command_message_prefixes(trusted_mutation_source(message_text)), state.word,
-        )
+        stripped_trusted = _strip_command_message_prefixes(
+            trusted_mutation_source(message_text)
+        ).strip()
+        explicit = parse_explicit_code_request(stripped_trusted, state.word)
         if explicit is not None:
             validation = validate_explicit_code(
                 state,
@@ -1130,6 +1140,33 @@ def _pending_assent_rejection_response(
                 force=force_explicit_code or explicit.force or has_add_command_force_modifier(message_text),
             )
             return None if validation.valid else validation.reason + "；本次未写入。"
+        non_evict = _NON_EVICT_ADD_REPLY_RE.fullmatch(stripped_trusted)
+        if non_evict is not None and state.server_candidates:
+            available_codes = [
+                code for code, occupied in state.server_candidates if not occupied
+            ]
+            occupied_codes = [
+                code for code, occupied in state.server_candidates if occupied
+            ]
+            parts = ["未指定要使用的编码，本次未写入。"]
+            if available_codes:
+                preferred_empty = (
+                    state.recommended_code
+                    if state.recommended_code and state.recommended_code in available_codes
+                    else available_codes[0]
+                )
+                code_labels = "、".join(
+                    f"{candidate}（推荐）" if candidate == state.recommended_code else candidate
+                    for candidate in available_codes
+                )
+                parts.append(
+                    f"候选空码：{code_labels}；改用空码请直接发送目标编码（如 {preferred_empty}）。"
+                )
+            if occupied_codes:
+                parts.append(
+                    "若要在已占编码上添加重码，请同时写明词、编码并注明不顶替。"
+                )
+            return "\n".join(parts)
     if (
         parse_eviction_modified_add(message_text) is not None
         or explicit_complete_add_item(message_text) is not None
