@@ -122,7 +122,8 @@ class PendingNonEvictAndRequeryUnitTests(unittest.TestCase):
         try:
             record = store.get_record(key)
             refusal = chat_commands._protected_eviction_response(state, "bmyv", ("本没有",))
-            self.assertIn("「本没有」不弱于「比目鱼」，bmyv 保留原位，未写入。", refusal)
+            self.assertIn("加入「比目鱼」需点名确认调整「本没有」的占位。bmyv 保留原位，未写入。", refusal)
+            self.assertNotIn("不弱于", refusal)
             self.assertIn("候选空码：bmyvi、bmyviu。", refusal)
             self.assertIn("「加入，顶替 本没有」", refusal)
             self.assertIn("改用空码可直接发送上述空码", refusal)

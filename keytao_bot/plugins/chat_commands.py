@@ -623,6 +623,11 @@ def _server_ordering_snapshot(
             "freeCode": free_code,
             "newCode": new_code,
             "summary": str(assessment.get("summary") or "").strip(),
+            **{
+                key: str(assessment[key]).strip()
+                for key in ("decisionReason", "frontFrequency", "behindFrequency")
+                if assessment.get(key) is not None
+            },
         })
     return snapshot
 
@@ -691,8 +696,9 @@ def _protected_eviction_response(
         else "回复「取消」。"
     )
     return (
-        "、".join(f"「{word}」" for word in occupants)
-        + f"不弱于「{state.word}」，{code} 保留原位，未写入。\n"
+        f"加入「{state.word}」需点名确认调整"
+        + "、".join(f"「{word}」" for word in occupants)
+        + f"的占位。{code} 保留原位，未写入。\n"
         + (comparisons + "\n" if comparisons else "")
         + (f"候选空码：{'、'.join(available_codes)}。\n" if available_codes else "")
         + ("要顶替回复：\n" + suggestions + "\n" if suggestions else "")
@@ -13625,6 +13631,10 @@ async def _execute_pending_add_word(
             reviewed_pinyin=reviewed_pinyin,
             reviewed_candidate_codes=reviewed_candidate_codes,
             auto_confirm_shift_plan=True,
+            expected_occupants_by_code=(
+                {shift_target_code: [source_intent.target_word]}
+                if named_eviction and source_intent is not None else None
+            ),
         )
 
     reorder_recommendation = _pending_add_reorder_recommendation(state)
@@ -13875,6 +13885,10 @@ async def _execute_pending_add_word(
             reviewed_pinyin=reviewed_pinyin,
             reviewed_candidate_codes=reviewed_candidate_codes,
             auto_confirm_shift_plan=True,
+            expected_occupants_by_code=(
+                {shift_target_code: [source_intent.target_word]}
+                if named_eviction and source_intent is not None else None
+            ),
         )
 
     if submit_after_add:

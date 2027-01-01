@@ -496,6 +496,9 @@ def protected_occupant_comparison_word(text, occupant):
     )
     if match is not None:
         return match[1] or match[2]
+    match = re.search(r"加入「([^」\n]+)」需点名确认调整((?:「[^」\n]+」(?:、|的占位))+)", str(text or ""))
+    if match is not None and f"「{occupant}」" in match[2]:
+        return match[1]
     for comparison in FREQUENCY_COMPARISON_RE.finditer(str(text or "")):
         if comparison["first"] == occupant:
             return comparison["second"]

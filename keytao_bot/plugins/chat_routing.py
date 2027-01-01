@@ -1764,7 +1764,7 @@ _PENDING_OCCUPANT_RECODE_RES = (
 
 _PENDING_NUMBERED_EVICTION_RES = (
     re.compile(
-        rf"^(?:添加|加入|加词|加)?\s*"
+        rf"^(?:添加|加入|加词|加|换|选)?\s*"
         rf"(?P<selector>{_PENDING_NUMBERED_SELECTOR_PATTERN})\s*"
         r"[，,；;]?\s*(?:并\s*)?(?:为|把|将)?\s*"
         rf"(?P<occupant>{_PENDING_OCCUPANT_WORD_PATTERN})\s*"
@@ -1772,7 +1772,7 @@ _PENDING_NUMBERED_EVICTION_RES = (
         re.IGNORECASE,
     ),
     re.compile(
-        rf"^(?:添加|加入|加词|加)?\s*"
+        rf"^(?:添加|加入|加词|加|换|选)?\s*"
         rf"(?P<selector>{_PENDING_NUMBERED_SELECTOR_PATTERN})\s*"
         r"[，,；;]?\s*(?:并\s*)?"
         r"(?P<modifier>挤掉|顶替|顶掉|顶下去|挪开|挪走|换下来|顺延)\s*"

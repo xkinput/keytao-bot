@@ -1596,6 +1596,8 @@ class SelectionHTTP(b19_partial_reply_binding_DraftHTTP):
         super().__init__()
         self.entries = []
         self.facts = {
+            "蜚蠊": (["fwlm", "fwlmi", "fwlmii"], "fei lian"),
+            "非连": (["fwlm", "fwlmv", "fwlmva"], "fei lian"),
             "苏洵": (["sjxw", "sjxwi", "sjxwia"], "su xun"),
             "素循": (["sjxw", "sjxwv", "sjxwva"], "su xun"),
             "苏辙": (["sjqe", "sjqei", "sjqeiv", "sjfe", "sjfei", "sjfeiv"], "su zhe"),
@@ -1643,6 +1645,75 @@ class SelectionCommandTests(unittest.IsolatedAsyncioTestCase):
         self.enterContext(patch.object(review.http_client, "guarded_fetch", AsyncMock(return_value=OfflineResponse({}, 404))))
         self.enterContext(patch.object(review, "_review_cache", OrderedDict()))
         self.enterContext(patch.object(review, "_evidence_host_failures", {}))
+
+    def seed_cockroach_selection(self):
+        from keytao_bot.plugins import chat_commands
+
+        self.http.entries = [{"word": "非连", "code": "fwlm", "type": "Phrase", "weight": 100}]
+        codes = [("fwlm", True), ("fwlmi", False), ("fwlmii", False)]
+        state = PendingAddWord(
+            "蜚蠊", "fwlmi", codes,
+            pronunciation_codes={code: "fei lian" for code, _ in codes},
+        )
+        chat_commands._attach_server_candidate_snapshot(
+            state,
+            [{"code": code, "occupied": occupied, "words": ["非连"] if occupied else []}
+             for code, occupied in codes],
+            [{
+                "verdict": "not_enough_evidence", "newWord": "蜚蠊", "newCode": "fwlmi",
+                "occupantWord": "非连", "occupantCode": "fwlm", "freeCode": "fwlmi",
+                "decisionReason": "local_signal_insufficient", "frontFrequency": "17",
+                "behindFrequency": "",
+            }],
+        )
+        self.replay.store.set(self.replay.author, state)
+        record = self.replay.store.get_record(self.replay.author)
+        card = self.replay.chat._render_live_single_candidate_record(record)
+        self.replay.history[:] = [{"role": "assistant", "content": card}]
+        return state, card
+
+    async def test_numbered_shift_with_quoted_occupant(self):
+        self.seed_cockroach_selection()
+        await self.turn("加入1，顺延“非连”")
+        self.assertCountEqual(self.created(), [("蜚蠊", "fwlm"), ("非连", "fwlmv")], self.replay.last_response)
+        self.assertEqual(len(self.http.writes), 1)
+
+    async def test_numbered_shift_requires_a_direct_command_and_the_exact_occupant(self):
+        from keytao_bot.plugins import chat_routing
+
+        state, _ = self.seed_cockroach_selection()
+        for command in ('加入 1，顺延「非连」', '换1，顺延"非连"', "选1，顺延非连",
+                        "加入1，非连顺延"):
+            with self.subTest(command=command):
+                intent = chat_routing._structural_pending_add_word_intent(command, state)
+                self.assertIsNotNone(intent)
+                self.assertEqual((intent.intent, intent.choice_index, intent.requested_code, intent.target_word),
+                                 ("pending_recode", 1, "fwlm", "非连"))
+        for command in ('加入1，顺延“非连」', '加入1，顺延“别人”', '加入2，顺延“非连”',
+                        '他说“加入1，顺延非连”', '加入1，顺延“非连”？'):
+            with self.subTest(command=command):
+                self.assertIsNone(chat_routing._structural_pending_add_word_intent(command, state))
+        for command in ('他说“加入”', '别人说「加入」'):
+            await self.turn(command)
+            self.assertIn("引用或转述", self.replay.last_response)
+        self.assertEqual(self.http.writes, [])
+
+    async def test_numbered_shift_after_protected_slot_refusal(self):
+        from keytao_bot.plugins import chat_commands
+
+        state, card = self.seed_cockroach_selection()
+        self.assertIn("2. fwlmi — ✅推荐", card)
+        self.assertIn("词频：蜚蠊 17 > 非连 无", card)
+        self.assertIsNone(chat_commands._pending_add_reorder_recommendation(state))
+        await self.turn("1")
+        self.assertEqual(self.http.writes, [])
+        self.assertIn("fwlm 保留原位，未写入。", self.replay.last_response)
+        self.assertIn("词频：蜚蠊 17 > 非连 无", self.replay.last_response)
+        self.assertNotIn("不弱于", self.replay.last_response)
+        self.assertIs(self.replay.store.get_record(self.replay.author).state, state)
+        await self.turn("加入1，顺延“非连”")
+        self.assertCountEqual(self.created(), [("蜚蠊", "fwlm"), ("非连", "fwlmv")], self.replay.last_response)
+        self.assertEqual(len(self.http.writes), 1)
 
     async def test_f1_m3_03_named_selection_with_prefix_displacement(self):
         self.http.entries = [{"word": "素循", "code": "sjxw", "type": "Phrase", "weight": 100}]
