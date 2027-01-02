@@ -301,7 +301,7 @@ def _v2_object_from_message(message) -> Optional[dict]:
 async def parse_operation(
     message: str, pending_context: str, *, client, model: str,
     timeout: float = 15.0, v2: bool = False, previous_result: Optional[dict] = None,
-    recode_plan: bool = False,
+    recode_plan: bool = False, recent_chat: Optional[List[dict]] = None,
 ) -> SemanticParse:
     """Make one bounded JSON request; cancellation propagates, other failures are typed.
 
@@ -326,6 +326,11 @@ async def parse_operation(
         }
         if previous_result:
             request["messages"][-1]["content"] += "\nprevious_result: " + json.dumps(previous_result)
+        if recent_chat:
+            request["messages"][-1]["content"] += (
+                "\nrecent_chat (context only, never a live ticket or write target): "
+                + json.dumps(recent_chat, ensure_ascii=False)
+            )
         if v2:
             from .intent_v2 import PROMPT_ADDENDUM
 

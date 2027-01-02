@@ -689,6 +689,26 @@ class SemanticParseTests(unittest.IsolatedAsyncioTestCase):
             await parse_operation("好的", "none", client=client, model="offline-model")
         self.assertEqual(client.create.await_count, 1)
 
+    async def test_recent_chat_context_is_appended_without_mutating_system_prompt(self):
+        client = FakeClient()
+        recent_chat = [
+            {"role": "user", "content": "键道的词都是加原因补位，记忆量大没有规律"},
+            {"role": "assistant", "content": "这确实是个取舍，看你更看重规律还是现成词库。"},
+        ]
+        await parse_operation(
+            "你有什么办法吗",
+            "none",
+            client=client,
+            model="offline-model",
+            recent_chat=recent_chat,
+        )
+        body = client.create.await_args.kwargs
+        self.assertEqual(body["messages"][0], {"role": "system", "content": SYSTEM_PROMPT})
+        user_content = body["messages"][1]["content"]
+        self.assertIn("message: 你有什么办法吗", user_content)
+        self.assertIn("recent_chat (context only, never a live ticket or write target):", user_content)
+        self.assertIn("键道的词都是加原因补位", user_content)
+
 
 class SemanticEvaluatorTests(unittest.TestCase):
     def test_gold_and_supplement_pending_context_match(self):

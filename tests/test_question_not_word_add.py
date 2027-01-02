@@ -446,6 +446,111 @@ class QuestionNotWordAddTests(unittest.IsolatedAsyncioTestCase):
                 if "已加入草稿" not in reply:
                     self.assertEqual(delivered, "没找到要执行的操作，本次未写入。")
 
+    async def test_contextual_followup_passes_recent_chat_to_parser_and_preserves_topic(self):
+        from datetime import datetime, timedelta, timezone
+
+        now = datetime.now(timezone.utc)
+        recent_history = [
+            {
+                "role": "user",
+                "content": "键道的词都是加原因补位，这样的词记忆量大没有规律，并且长期要加词，不如用辅助码的万象和用笔画的声笔",
+                "timestamp": (now - timedelta(minutes=4)).isoformat(),
+            },
+            {
+                "role": "assistant",
+                "content": "这确实是个取舍：键道靠词库加原因补位，万象用辅助码、声笔用笔画。",
+                "timestamp": (now - timedelta(minutes=4)).isoformat(),
+            },
+        ]
+        stale_history = [
+            {
+                "role": "user",
+                "content": "昨天聊过的旧话题",
+                "timestamp": (now - timedelta(hours=2)).isoformat(),
+            },
+        ]
+
+        # 1) Recent history is passed into parse_operation so short follow-ups stay on the chat route.
+        followup_answer = "可以先把高频常用词记熟，生僻词直接打单字或用语句流过渡，不必强行背整个词库。"
+        client = _AsyncFakeClient([harness._FakeAIResponse("stop", followup_answer)])
+        parse_mock = AsyncMock(return_value=SemanticParse.from_raw({
+            "op": "chat",
+            "operands": [],
+            "codes": [],
+            "code_selector": "",
+            "submit_after": False,
+            "refers_to_pending": False,
+            "frame": "none",
+            "confidence": "high",
+            "note": "",
+            "relation": "",
+        }))
+        message = "@喵喵 你有什么办法吗"
+        ctx = self.chat.TurnContext(
+            bot=None,
+            event=None,
+            platform="qq",
+            user_id=self.author.actor_id,
+            message_text=message,
+            normalized_message_text=self.routing._strip_command_message_prefixes(message),
+            conv_key=self.author,
+            space_key=self.author.space_key,
+            memory_context=self.memory,
+            owner_label="止于至善",
+            history=list(recent_history),
+        )
+        ctx.command_intent_cache, ctx.command_intent_for = self.routing.command_intent_memoizer(
+            ctx.message_text, ctx.normalized_message_text,
+        )
+        token = self.chat._current_turn_message.set(ctx.normalized_message_text)
+        try:
+            with (
+                patch.dict(os.environ, {"KEYTAO_SEMANTIC_ROUTE_OPS": "chat,help,query", "KEYTAO_SEMANTIC_SHADOW": "0"}),
+                patch.object(self.chat, "OPENAI_API_KEY", "offline-key"),
+                patch.object(self.chat, "AsyncOpenAI", return_value=client),
+                patch.object(self.routing, "OPENAI_API_KEY", ""),
+                patch.object(self.chat, "to_me", return_value=AsyncMock(return_value=True)),
+                patch.object(self.chat.memory_store, "get_context_block", return_value=""),
+                patch.object(self.chat, "get_group_history_context", return_value=""),
+                patch("keytao_bot.harness.semantic_parser.parse_operation", parse_mock),
+            ):
+                self.assertTrue(await self.chat._stage_understand_operation_early(ctx))
+            delivered = self.chat._prepare_user_facing_reply(ctx.response, self.memory)
+        finally:
+            self.chat._current_turn_message.reset(token)
+
+        parse_mock.assert_awaited_once()
+        passed_recent = parse_mock.await_args.kwargs.get("recent_chat")
+        self.assertIsInstance(passed_recent, list)
+        self.assertEqual(len(passed_recent), 2)
+        self.assertIn("键道的词都是加原因补位", passed_recent[0]["content"])
+        self.assertEqual(ctx.semantic_nonwrite_route, "chat")
+        self.assertEqual(str(delivered), followup_answer)
+        sent_messages = client.completions.calls[0]["messages"]
+        self.assertTrue(any("键道的词都是加原因补位" in str(item.get("content") or "") for item in sent_messages))
+        self.assertFalse(any(item.get("content") == HELP_TURN_GUIDANCE for item in sent_messages))
+
+        # 2) Even if semantic_parser still returns op="help", HELP_TURN_GUIDANCE prioritizes ongoing context.
+        self.assertIn("延续刚才聊的话题", HELP_TURN_GUIDANCE)
+        self.assertIn("不要主动列出喵喵的功能清单", HELP_TURN_GUIDANCE)
+
+        # 3) Stale history (>30 min) is NOT passed into parse_operation.
+        stale_ctx = self.chat.TurnContext(
+            bot=None,
+            event=None,
+            platform="qq",
+            user_id=self.author.actor_id,
+            message_text=message,
+            normalized_message_text=self.routing._strip_command_message_prefixes(message),
+            conv_key=self.author,
+            space_key=self.author.space_key,
+            memory_context=self.memory,
+            owner_label="止于至善",
+            history=list(stale_history),
+        )
+        with patch.object(self.chat, "get_group_history_context", return_value=""):
+            self.assertEqual(self.chat._recent_chat_for_semantic_parse(stale_ctx), [])
+
 
 if __name__ == "__main__":
     unittest.main()

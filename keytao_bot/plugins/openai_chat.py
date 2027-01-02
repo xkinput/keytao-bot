@@ -7782,6 +7782,78 @@ def _entry_reference(ctx: TurnContext, record: Optional[PendingStateRecord]) -> 
     return {"op": "query", "word": state.word, "code": state.code}
 
 
+_SEMANTIC_PARSE_RECENT_CHAT_MAX_AGE_SECONDS = 1800
+_SEMANTIC_PARSE_RECENT_GROUP_MAX_AGE_SECONDS = 900
+_SEMANTIC_PARSE_RECENT_CHAT_LIMIT = 4
+_SEMANTIC_PARSE_RECENT_CHAT_MAX_CHARS = 160
+
+
+def _recent_chat_for_semantic_parse(ctx: TurnContext) -> List[Dict[str, str]]:
+    """Build compact, recent read-only conversation context for semantic parsing."""
+    from ..utils.history_store import _parse_stored_timestamp
+    from ..utils.pending_confirmation import system_reply_template_marker
+
+    def _collect(
+        rows: List[Dict],
+        *,
+        max_age_seconds: int,
+        include_speaker: bool = False,
+    ) -> List[Dict[str, str]]:
+        now = datetime.now(timezone.utc)
+        collected: List[Dict[str, str]] = []
+        for item in rows[-8:]:
+            if not isinstance(item, dict):
+                continue
+            role = str(item.get("role") or "").strip()
+            if role not in {"user", "assistant"}:
+                continue
+            raw_timestamp = item.get("timestamp")
+            if raw_timestamp:
+                parsed_ts = _parse_stored_timestamp(raw_timestamp)
+                if parsed_ts is not None and (now - parsed_ts).total_seconds() > max_age_seconds:
+                    continue
+            content = re.sub(r"\s+", " ", str(item.get("content") or "")).strip()
+            if not content:
+                continue
+            if role == "assistant" and system_reply_template_marker(content):
+                continue
+            if len(content) > _SEMANTIC_PARSE_RECENT_CHAT_MAX_CHARS:
+                content = content[:_SEMANTIC_PARSE_RECENT_CHAT_MAX_CHARS].rstrip() + "..."
+            entry: Dict[str, str] = {"role": role, "content": content}
+            if include_speaker and role == "user":
+                speaker = str(item.get("actor_name") or item.get("actor_id") or "").strip()
+                if speaker:
+                    entry["speaker"] = speaker
+            collected.append(entry)
+        return collected[-_SEMANTIC_PARSE_RECENT_CHAT_LIMIT:]
+
+    history = ctx.history
+    if history is None and ctx.conv_key is not None:
+        history = get_history(ctx.conv_key)
+        ctx.history = history
+    recent = _collect(
+        history or [],
+        max_age_seconds=_SEMANTIC_PARSE_RECENT_CHAT_MAX_AGE_SECONDS,
+    )
+    if recent:
+        return recent
+    if (
+        ctx.memory_context is not None
+        and ctx.memory_context.space_type == "group"
+        and get_group_history_context(ctx.memory_context)
+    ):
+        space_rows = history_store.get_space_history(
+            ctx.memory_context.conversation_address,
+            limit=_SEMANTIC_PARSE_RECENT_CHAT_LIMIT,
+        )
+        return _collect(
+            space_rows,
+            max_age_seconds=_SEMANTIC_PARSE_RECENT_GROUP_MAX_AGE_SECONDS,
+            include_speaker=True,
+        )
+    return []
+
+
 async def _stage_understand_operation(ctx: TurnContext, *, previous=None) -> bool:
     """Understand once before command parsers, then stage author-owned plans."""
     from ..harness.entry_targets import CodeScope, FamilyEdits, FamilyOrder, needs_target_resolution, resolve_entry_target
@@ -7845,6 +7917,7 @@ async def _stage_understand_operation(ctx: TurnContext, *, previous=None) -> boo
             pending_context = _pending_context_for_command_intent(pending_snapshot)
             if previous is None:
                 previous = _entry_reference(ctx, current_record)
+            recent_chat = _recent_chat_for_semantic_parse(ctx)
             shadow_v2 = os.getenv("KEYTAO_INTENT_V2_SHADOW") == "1"
             parse_timeout = _semantic_parse_timeout()
             async with AsyncOpenAI(
@@ -7855,6 +7928,7 @@ async def _stage_understand_operation(ctx: TurnContext, *, previous=None) -> boo
                     message, pending_context, client=client,
                     model=WORD_QUERY_INTENT_MODEL, timeout=parse_timeout,
                     **({"previous_result": previous} if previous else {}),
+                    **({"recent_chat": recent_chat} if recent_chat else {}),
                     **({"v2": True} if shadow_v2 else {}),
                 )
             if shadow_v2:
