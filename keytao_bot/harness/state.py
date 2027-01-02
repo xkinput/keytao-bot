@@ -1774,6 +1774,19 @@ class SQLiteConversationStateStore(MemoryConversationStateStore):
                     updated_at REAL NOT NULL
                 )
             """)
+            conn.execute("""
+                CREATE TABLE IF NOT EXISTS startup_replay_processed_messages (
+                    group_id TEXT NOT NULL,
+                    message_id TEXT NOT NULL,
+                    message_timestamp REAL NOT NULL,
+                    processed_at REAL NOT NULL,
+                    PRIMARY KEY (group_id, message_id)
+                )
+            """)
+            conn.execute("""
+                CREATE INDEX IF NOT EXISTS idx_startup_replay_processed_at
+                ON startup_replay_processed_messages(processed_at)
+            """)
 
     @staticmethod
     def _validated_group_message_marker(
@@ -1817,8 +1830,32 @@ class SQLiteConversationStateStore(MemoryConversationStateStore):
         if marker is None:
             return False
         normalized_group_id, normalized_message_id, timestamp, numeric_id = marker
+        now = float(self._clock())
         try:
             with self._connect() as conn:
+                conn.execute(
+                    """
+                    INSERT INTO startup_replay_processed_messages (
+                        group_id, message_id, message_timestamp, processed_at
+                    ) VALUES (?, ?, ?, ?)
+                    ON CONFLICT(group_id, message_id) DO UPDATE SET
+                        message_timestamp = excluded.message_timestamp,
+                        processed_at = excluded.processed_at
+                    """,
+                    (
+                        normalized_group_id,
+                        normalized_message_id,
+                        timestamp,
+                        now,
+                    ),
+                )
+                conn.execute(
+                    """
+                    DELETE FROM startup_replay_processed_messages
+                    WHERE processed_at < ?
+                    """,
+                    (now - 7 * 86400.0,),
+                )
                 current = conn.execute(
                     """
                     SELECT message_id, message_timestamp
@@ -1845,12 +1882,39 @@ class SQLiteConversationStateStore(MemoryConversationStateStore):
                         normalized_group_id,
                         normalized_message_id,
                         timestamp,
-                        float(self._clock()),
+                        now,
                     ),
                 )
             return True
         except (OSError, sqlite3.Error, TypeError, ValueError) as error:
             logger.error(f"Failed to persist startup replay marker: {error}")
+            return False
+
+    def is_group_message_processed(
+        self,
+        group_id: object,
+        message_id: object,
+    ) -> bool:
+        """Return whether one specific group message was already handled."""
+        normalized_group_id = str(group_id or "").strip()
+        normalized_message_id = str(message_id or "").strip()
+        if (
+            re.fullmatch(r"[1-9][0-9]{4,19}", normalized_group_id) is None
+            or re.fullmatch(r"-?[0-9]{1,20}", normalized_message_id) is None
+        ):
+            return False
+        try:
+            with self._connect() as conn:
+                row = conn.execute(
+                    """
+                    SELECT 1
+                    FROM startup_replay_processed_messages
+                    WHERE group_id = ? AND message_id = ?
+                    """,
+                    (normalized_group_id, normalized_message_id),
+                ).fetchone()
+            return row is not None
+        except (OSError, sqlite3.Error):
             return False
 
     def last_processed_group_message(

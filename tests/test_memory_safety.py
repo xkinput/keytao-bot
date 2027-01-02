@@ -1260,6 +1260,7 @@ class StartupReplayTests(unittest.IsolatedAsyncioTestCase):
                 os.path.join(temp_dir, "pending-confirmations.db"),
                 clock=lambda: 1_000.0,
             )
+            self.assertTrue(store.mark_group_message_processed(group_id, "4", 899.0))
             self.assertTrue(store.mark_group_message_processed(group_id, "5", 900.0))
             history = [
                 {"message_id": 4, "time": 899, "user_id": 100, "addressed": True},
@@ -1351,6 +1352,7 @@ class StartupReplayTests(unittest.IsolatedAsyncioTestCase):
                 os.path.join(temp_dir, "pending-confirmations.db"),
                 clock=lambda: 1_000.0,
             )
+            self.assertTrue(store.mark_group_message_processed(group_id, "4", 899.0))
             self.assertTrue(store.mark_group_message_processed(group_id, "5", 900.0))
             history = [
                 {"message_id": 9, "time": 953, "user_id": 102, "addressed": True},

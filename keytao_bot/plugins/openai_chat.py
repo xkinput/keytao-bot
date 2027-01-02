@@ -11328,10 +11328,14 @@ def _mark_handled_group_message(event: Event) -> None:
 @ai_chat.handle()
 async def handle_ai_chat(bot: Bot, event: Event):
     """Serialize one full conversation while long draft reviews run separately."""
+    from .startup_replay import begin_group_turn, finish_group_turn
+
     platform, user_id = extract_platform_info(bot, event)
     conv_key = get_conversation_key(bot, event)
     metrics_token = begin_turn_metrics(platform, conv_key.space_type)
     commonness_token = keytao_review.begin_commonness_evidence_turn()
+    group_turn_token = begin_group_turn(event) if conv_key.space_type == "group" else None
+    turn_answered = False
     try:
         async with (
             conversation_space_message_locks.lock(
@@ -11366,6 +11370,7 @@ async def handle_ai_chat(bot: Bot, event: Event):
                 current_history_generation.reset(history_token)
                 current_memory_generation.reset(memory_token)
     except FinishedException:
+        turn_answered = True
         _mark_handled_group_message(event)
         raise
     except BaseException:
@@ -11374,8 +11379,10 @@ async def handle_ai_chat(bot: Bot, event: Event):
             emit_turn_metrics(logger)
         raise
     else:
+        turn_answered = True
         _mark_handled_group_message(event)
     finally:
+        finish_group_turn(group_turn_token, answered=turn_answered)
         keytao_review.end_commonness_evidence_turn(commonness_token)
         end_turn_metrics(metrics_token)
 
